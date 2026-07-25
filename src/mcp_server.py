@@ -132,16 +132,11 @@ def get_facts_package(ticker: str, run_id: str) -> dict[str, Any]:
     )
     return package
 
-
 if __name__ == "__main__":
     mcp.run(
         transport="http",
         host=os.getenv("FASTMCP_HOST", "0.0.0.0"),
         port=int(os.getenv("FASTMCP_PORT", "8793")),
-        streamable_http_path=os.getenv(
-            "FASTMCP_STREAMABLE_HTTP_PATH",
-            "/mcp",
-        ),
         stateless_http=os.getenv(
             "FASTMCP_STATELESS_HTTP",
             "true",

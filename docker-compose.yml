@@ -8,14 +8,10 @@ services:
     restart: unless-stopped
 
     environment:
-      FASTMCP_TRANSPORT: "streamable-http"
       FASTMCP_HOST: "0.0.0.0"
       FASTMCP_PORT: "8793"
       FASTMCP_STREAMABLE_HTTP_PATH: "/mcp"
       FASTMCP_STATELESS_HTTP: "true"
-      FASTMCP_LOG_LEVEL: "INFO"
-      FASTMCP_ENABLE_RICH_LOGGING: "false"
-
       FINANCE_DATA_ROOT: "/data"
 
       SEC_USER_AGENT: "${SEC_USER_AGENT:?Set SEC_USER_AGENT in .env}"
