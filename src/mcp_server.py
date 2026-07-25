@@ -9,9 +9,12 @@ from fastmcp import FastMCP
 from src.adapters.a_stock_data import fetch_daily_bars
 from src.adapters.sec_edgar import fetch_company_facts, fetch_submissions
 from src.normalizers.market_bars import normalize_tencent_daily_bars
+from src.normalizers.us_financials import normalize_us_quarterly_financials
 from src.storage import load_canonical, save_run_artifact
 from src.validators.financials import calculate_ttm_cashflow, validate_financials
 from src.validators.source_consistency import validate_bar_series
+from src.raw_archives import RawArchiveError, load_sec_companyfacts_archive
+
 
 mcp = FastMCP(
     name="finance-data",
@@ -52,6 +55,54 @@ def ingest_sec_company_facts(cik: str, ticker: str) -> dict[str, Any]:
         "raw": result["raw"],
         "entity_name": result["payload"].get("entityName"),
         "facts_taxonomies": sorted(result["payload"].get("facts", {}).keys()),
+    }
+
+@mcp.tool()
+def normalize_sec_companyfacts(
+    ticker: str,
+    source_raw_path: str,
+) -> dict[str, Any]:
+    """
+    Convert one archived SEC Company Facts response into canonical US quarterly
+    financials. Only accepts immutable Raw archives under the ticker's SEC
+    companyfacts directory.
+    """
+    normalized_ticker = ticker.strip().upper()
+
+    try:
+        archive, resolved_path = load_sec_companyfacts_archive(
+            ticker=normalized_ticker,
+            source_raw_path=source_raw_path,
+        )
+    except RawArchiveError as exc:
+        return {
+            "status": "BLOCK",
+            "ticker": normalized_ticker,
+            "reason": str(exc),
+        }
+
+    metadata = archive["metadata"]
+    canonical = normalize_us_quarterly_financials(
+        ticker=normalized_ticker,
+        payload=archive["payload"],
+        source_url=metadata.get(
+            "source_url",
+            "https://data.sec.gov/api/xbrl/companyfacts/",
+        ),
+    )
+
+    return {
+        "status": "PASS",
+        "ticker": canonical["ticker"],
+        "market": canonical["market"],
+        "cik": canonical["cik"],
+        "entity_name": canonical["entity_name"],
+        "source_raw_path": str(resolved_path),
+        "source_payload_sha256": metadata.get("sha256"),
+        "source_retrieved_at": metadata.get("retrieved_at"),
+        "quarters_normalized": len(canonical["quarters"]),
+        "canonical_path": canonical["storage_path"],
+        "latest_period_end": canonical["quarters"][-1]["period_end"],
     }
 
 
