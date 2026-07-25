@@ -1,0 +1,11 @@
+financials:
+  ttm_quarters_required: 4
+  fcf_reconciliation_tolerance: 0.02
+
+research_gates:
+  forward_pe_requires_consensus_eps_source: true
+  block_rating_if_status: BLOCK
+
+market_bars:
+  require_strictly_ascending_dates: true
+  require_valid_ohlc_range: true

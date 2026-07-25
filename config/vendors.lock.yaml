@@ -1,0 +1,14 @@
+vendors:
+  a_stock_data:
+    repository: https://github.com/simonlin1212/a-stock-data
+    revision: "06791b5a3159401524c10bd0e28aaebe415ce604"
+    license: Apache-2.0
+    role: cn_market_data_adapter
+    integration:
+      mode: "submodule"
+      path: "vendor/a-stock-data"
+      direct_mcp_exposure: false
+    enabled_endpoints:
+      - "daily_bars"
+      - "announcements"
+      - "financial_statements"

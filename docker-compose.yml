@@ -1,0 +1,53 @@
+services:
+  finance-data-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: local/finance-data-mcp:0.1.0
+    container_name: finance-data-mcp
+    restart: unless-stopped
+
+    environment:
+      FASTMCP_TRANSPORT: "streamable-http"
+      FASTMCP_HOST: "0.0.0.0"
+      FASTMCP_PORT: "8793"
+      FASTMCP_STREAMABLE_HTTP_PATH: "/mcp"
+      FASTMCP_STATELESS_HTTP: "true"
+      FASTMCP_LOG_LEVEL: "INFO"
+      FASTMCP_ENABLE_RICH_LOGGING: "false"
+
+      FINANCE_DATA_ROOT: "/data"
+
+      SEC_USER_AGENT: "${SEC_USER_AGENT:?Set SEC_USER_AGENT in .env}"
+      SEC_TIMEOUT_SECONDS: "30"
+      SEC_MIN_INTERVAL_SECONDS: "0.15"
+
+      CNINFO_TIMEOUT_SECONDS: "30"
+      TENCENT_TIMEOUT_SECONDS: "20"
+
+      TZ: "Asia/Shanghai"
+
+    volumes:
+      - ./data:/data
+      - ./config:/app/config:ro
+
+    expose:
+      - "8793"
+
+    read_only: true
+
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+
+    security_opt:
+      - no-new-privileges:true
+
+    cap_drop:
+      - ALL
+
+    networks:
+      - shared-net
+
+networks:
+  shared-net:
+    external: true

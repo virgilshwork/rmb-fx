@@ -1,0 +1,82 @@
+{
+  "ticker": "000001.SZ",
+  "market": "CN",
+  "basis": "CN_GAAP",
+  "source_id": "fixture:cn_financials:v1",
+  "source_url": "https://example.invalid/fixtures/cn_financials.json",
+  "quarters": [
+    {
+      "period_end": "2025-06-30",
+      "period_type": "quarter",
+      "is_ytd": false,
+      "currency": "CNY",
+      "unit": "CNY",
+      "revenue": 25000000000,
+      "operating_profit": 3600000000,
+      "net_income_parent": 2900000000,
+      "operating_cash_flow": 4200000000,
+      "capex": 900000000,
+      "cash_and_equivalents": 52000000000,
+      "total_debt": 21000000000,
+      "inventory": 5800000000,
+      "accounts_receivable": 6700000000
+    },
+    {
+      "period_end": "2025-09-30",
+      "period_type": "quarter",
+      "is_ytd": false,
+      "currency": "CNY",
+      "unit": "CNY",
+      "revenue": 26700000000,
+      "operating_profit": 3850000000,
+      "net_income_parent": 3070000000,
+      "operating_cash_flow": 4500000000,
+      "capex": 1000000000,
+      "cash_and_equivalents": 54500000000,
+      "total_debt": 21300000000,
+      "inventory": 6010000000,
+      "accounts_receivable": 6840000000
+    },
+    {
+      "period_end": "2025-12-31",
+      "period_type": "quarter",
+      "is_ytd": false,
+      "currency": "CNY",
+      "unit": "CNY",
+      "revenue": 28900000000,
+      "operating_profit": 4120000000,
+      "net_income_parent": 3260000000,
+      "operating_cash_flow": 4800000000,
+      "capex": 1100000000,
+      "cash_and_equivalents": 56800000000,
+      "total_debt": 21600000000,
+      "inventory": 6250000000,
+      "accounts_receivable": 7010000000
+    },
+    {
+      "period_end": "2026-03-31",
+      "period_type": "quarter",
+      "is_ytd": false,
+      "currency": "CNY",
+      "unit": "CNY",
+      "revenue": 27500000000,
+      "operating_profit": 3980000000,
+      "net_income_parent": 3150000000,
+      "operating_cash_flow": 4650000000,
+      "capex": 1050000000,
+      "cash_and_equivalents": 59000000000,
+      "total_debt": 21900000000,
+      "inventory": 6380000000,
+      "accounts_receivable": 7180000000
+    }
+  ],
+  "reported_ttm_free_cash_flow": 13200000000,
+  "notes": [
+    "Synthetic test fixture only.",
+    "All cash-flow fields are quarterly values, not year-to-date cumulative values.",
+    "TTM CFO = 18.15bn CNY.",
+    "TTM Capex = 4.05bn CNY.",
+    "TTM FCF = 14.10bn CNY.",
+    "reported_ttm_free_cash_flow is deliberately 13.20bn CNY to trigger FCF reconciliation BLOCK."
+  ]
+}

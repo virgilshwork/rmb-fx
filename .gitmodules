@@ -1,0 +1,3 @@
+[submodule "vendor/a-stock-data"]
+	path = vendor/a-stock-data
+	url = https://github.com/simonlin1212/a-stock-data.git
