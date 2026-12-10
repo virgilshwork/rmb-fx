@@ -139,6 +139,15 @@ class ViewStore:
         loaded = [self._load_one(d) for d in dirs]  # 任一批坏 → 整次失败，库未动
         obs_values, rel_values = self._merge(loaded)
 
+        # 写库前就把登记快照绑定到本次实际加载的输入（此后不再读清单、不再算哈希）
+        if isinstance(batches[0], BatchRef):
+            snapshot = tuple(batches)
+        else:
+            snapshot = tuple(
+                BatchRef(lb.manifest.dataset, lb.manifest.batch_id, _manifest_sha(Path(d)))
+                for d, lb in zip(dirs, loaded)
+            )
+
         self._conn.execute("BEGIN TRANSACTION")
         try:
             self._conn.execute("CREATE TABLE obs_new AS SELECT * FROM obs WHERE 1=0")
@@ -163,7 +172,7 @@ class ViewStore:
             self._conn.execute("ROLLBACK")
             raise
 
-        self._registry = tuple(self._registry_for(dirs))
+        self._registry = snapshot  # COMMIT 成功后只赋值
         return len(obs_values)
 
     def _resolve_dirs(
@@ -199,12 +208,6 @@ class ViewStore:
                 f"{batch_dir}: object_name={loaded.object_name!r}，视图只接受 {VIEW_OBJECT}",
             )
         return loaded
-
-    def _registry_for(self, dirs: Sequence[Path]) -> list[BatchRef]:
-        return [
-            BatchRef(m.dataset, m.batch_id, _manifest_sha(Path(d)))
-            for d, m in ((Path(d), read_manifest(d)) for d in dirs)
-        ]
 
     def _merge(self, loaded: Sequence[LoadedBatch]) -> tuple[list[list], dict[str, list]]:
         obs: dict[tuple, list] = {}

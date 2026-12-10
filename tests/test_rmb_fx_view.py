@@ -423,6 +423,93 @@ def test_same_version_key_different_payload_rejected_in_both_orders(tmp_path):
 
 
 # --------------------------------------------------------------------------- #
+# 8 · 登记快照绑定提交（错身份 / 写后失败 / 提交后不访问清单）
+# --------------------------------------------------------------------------- #
+def test_registry_and_tables_unchanged_after_error_paths(tmp_path):
+    out = tmp_path / "store"
+    dirs = build_three_vintages(out)
+
+    store = ViewStore()
+    store.load(dirs)
+    before_registry = store.registry
+    before_counts = store.count()
+    before_tables = store.table_names()
+    before_rows = store.select_as_of(datetime(2026, 12, 10, tzinfo=CST))
+    assert len(before_registry) == 3
+
+    # 错身份：登记、表、查询结果都不得变
+    swapped = (
+        BatchRef(before_registry[0].dataset, before_registry[1].batch_id,
+                 before_registry[0].manifest_sha256),
+        BatchRef(before_registry[1].dataset, before_registry[0].batch_id,
+                 before_registry[1].manifest_sha256),
+        before_registry[2],
+    )
+    with pytest.raises(ViewError) as exc:
+        store.load(swapped, batch_dirs=dirs)
+    assert exc.value.code == "REGISTRY_IDENTITY_MISMATCH"
+    assert store.registry == before_registry
+    assert store.count() == before_counts
+    assert store.table_names() == before_tables
+    assert store.select_as_of(datetime(2026, 12, 10, tzinfo=CST)) == before_rows
+
+    # 写后失败：登记同样不得变
+    def boom():
+        raise RuntimeError("写库之后、提交之前失败")
+
+    with pytest.raises(RuntimeError):
+        store.load(dirs, after_insert=boom)
+    assert store.registry == before_registry
+    assert store.count() == before_counts
+    assert store.table_names() == before_tables
+    assert store.select_as_of(datetime(2026, 12, 10, tzinfo=CST)) == before_rows
+
+
+def test_success_path_does_not_read_manifests_after_writes(tmp_path, monkeypatch):
+    import src.domains.rmb_fx.view as view_mod
+
+    out = tmp_path / "store"
+    dirs = build_three_vintages(out)
+    refs = register_batches(dirs)
+
+    calls: list[tuple[str, bool]] = []
+    post_write = {"flag": False}
+    orig_read, orig_sha = view_mod.read_manifest, view_mod._manifest_sha
+
+    def wrapped_read(*args, **kwargs):
+        calls.append(("read_manifest", post_write["flag"]))
+        return orig_read(*args, **kwargs)
+
+    def wrapped_sha(*args, **kwargs):
+        calls.append(("_manifest_sha", post_write["flag"]))
+        return orig_sha(*args, **kwargs)
+
+    monkeypatch.setattr(view_mod, "read_manifest", wrapped_read)
+    monkeypatch.setattr(view_mod, "_manifest_sha", wrapped_sha)
+
+    def mark():
+        post_write["flag"] = True  # 事务已开始、两表都已写入
+
+    path_store = ViewStore()
+    path_store.load(dirs, after_insert=mark)
+    assert len(path_store.registry) == 3
+    assert [c for c in calls if c[1]] == [], "提交阶段仍在读清单/算哈希（路径输入）"
+
+    calls.clear()
+    post_write["flag"] = False
+    ref_store = ViewStore()
+    ref_store.load(refs, batch_dirs=dirs, after_insert=mark)
+    assert ref_store.registry == refs
+    assert [c for c in calls if c[1]] == [], "提交阶段仍在读清单/算哈希（登记输入）"
+
+    # 提交后再查，也不触发清单访问
+    calls.clear()
+    ref_store.select_as_of(datetime(2026, 12, 10, tzinfo=CST))
+    ref_store.count()
+    assert calls == []
+
+
+# --------------------------------------------------------------------------- #
 # 5 · 事务内回滚（事务已开始、已有写入之后失败）
 # --------------------------------------------------------------------------- #
 def test_failure_after_writes_rolls_back_without_temp_tables(tmp_path):
