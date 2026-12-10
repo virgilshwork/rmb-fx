@@ -24,7 +24,17 @@ TZ_LABEL = "UTC+08:00 (Asia/Shanghai, no DST)"
 
 STATE_VALUE = "value"
 STATE_WITHDRAWN = "withdrawn"
+STATE_SUPPRESSED = "suppressed"
 STATE_MISSING = "missing"
+
+
+class MonthlyError(Exception):
+    """月报取值的显式错误（同一 available_at 载荷冲突等）。"""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.message = message
 
 
 @dataclass(frozen=True)
@@ -88,43 +98,79 @@ class MonthlyReport:
     def window(self, month: date) -> MonthWindow:
         return month_window(month)
 
-    def get(self, series_id: str, month: date) -> MonthlyValue:
+    def get(self, series_id: str, month: date, *, as_of: datetime | None = None) -> MonthlyValue:
+        """当月取值。`month` 是报告月份，`as_of` 是显式截面时刻（缺省用月末截止时刻）。"""
         window = month_window(month)
-        rows = [
-            row
-            for row in self._store.select_as_of(window.cutoff)
-            if row["series_id"] == series_id
-            and row["period_start"] == window.period_start
-            and row["period_end"] == window.period_end
-        ]
+        cutoff = as_of or window.cutoff
+        if cutoff.tzinfo is None:
+            raise MonthlyError("AS_OF_NAIVE", "显式 as_of 必须带时区")
+        # 直接取该期间全部可见行（不止选版赢家），才能发现同一 available_at 的不同载荷
+        cur = self._store.conn.execute(
+            """
+            SELECT o.release_id, o.status, o.value, r.available_at_iso, r.available_at_epoch
+            FROM obs o JOIN release r USING (release_id)
+            WHERE o.series_id = ? AND o.period_start = ? AND o.period_end = ?
+              AND r.available_at_epoch <= ?
+            ORDER BY r.available_at_epoch DESC, o.release_id DESC
+            """,
+            [series_id, window.period_start, window.period_end, cutoff.timestamp()],
+        )
+        cols = [d[0] for d in cur.description]
+        rows = [dict(zip(cols, rec)) for rec in cur.fetchall()]
         if not rows:
             return MonthlyValue(
                 series_id=series_id,
                 month=window.month,
-                as_of=window.cutoff,
+                as_of=cutoff,
                 state=STATE_MISSING,
                 value=None,
                 release_id=None,
                 available_at=None,
                 source="no visible release at cutoff; no backfill",
             )
+
+        latest = datetime.fromisoformat(rows[0]["available_at_iso"])
+        tied = [
+            r for r in rows
+            if datetime.fromisoformat(r["available_at_iso"]) == latest
+        ]
+        if len(tied) > 1:
+            payloads = {(r["status"], r["value"], r["release_id"]) for r in tied}
+            if len(payloads) > 1:
+                raise MonthlyError(
+                    "AVAILABLE_AT_AMBIGUOUS",
+                    f"{series_id} {window.month}: 最新可见时点 {latest.isoformat()} 有多个不同载荷"
+                    f"（{sorted(r['release_id'] for r in tied)}），不能靠选版顺序决定",
+                )
+
         row = rows[0]
-        available_at = datetime.fromisoformat(row["available_at_iso"])
+        available_at = latest
         if row["status"] == "withdrawn":
             return MonthlyValue(
                 series_id=series_id,
                 month=window.month,
-                as_of=window.cutoff,
+                as_of=cutoff,
                 state=STATE_WITHDRAWN,
                 value=None,
                 release_id=row["release_id"],
                 available_at=available_at,
                 source="latest visible release withdrawn; no resurrection",
             )
+        if row["status"] == "suppressed":
+            return MonthlyValue(
+                series_id=series_id,
+                month=window.month,
+                as_of=cutoff,
+                state=STATE_SUPPRESSED,
+                value=None,
+                release_id=row["release_id"],
+                available_at=available_at,
+                source="source explicitly suppressed this period; not counted as missing",
+            )
         return MonthlyValue(
             series_id=series_id,
             month=window.month,
-            as_of=window.cutoff,
+            as_of=cutoff,
             state=STATE_VALUE,
             value=row["value"],
             release_id=row["release_id"],
@@ -134,11 +180,13 @@ class MonthlyReport:
 
 
 __all__ = [
+    "MonthlyError",
     "MonthlyReport",
     "MonthlyValue",
     "MonthWindow",
     "STATE_VALUE",
     "STATE_WITHDRAWN",
+    "STATE_SUPPRESSED",
     "STATE_MISSING",
     "TZ",
     "TZ_LABEL",

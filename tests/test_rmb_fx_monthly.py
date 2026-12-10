@@ -9,7 +9,8 @@ from src.domains.rmb_fx.contracts import (
     AvailabilityBasis, MacroObservation, ObservationStatus, Release,
 )
 from src.domains.rmb_fx.monthly import (
-    MonthlyReport, STATE_MISSING, STATE_VALUE, STATE_WITHDRAWN, month_window,
+    MonthlyError, MonthlyReport, STATE_MISSING, STATE_SUPPRESSED, STATE_VALUE, STATE_WITHDRAWN,
+    month_window,
 )
 from src.domains.rmb_fx.parquet_batch import publish_parquet_batch
 from src.domains.rmb_fx.publish import BatchSpec
@@ -186,6 +187,66 @@ def test_withdraw_available_after_cutoff_is_not_yet_visible(tmp_path):
     assert got.state == STATE_VALUE
     assert got.value == 2.3
     assert got.release_id == "rel_oct_keep"
+
+
+# --------------------------------------------------------------------------- #
+# 6 · 同 available_at 冲突 / 源端显式缺数 / 次月零点边界
+# --------------------------------------------------------------------------- #
+def test_same_available_at_with_different_payload_is_ambiguous(tmp_path):
+    same = datetime(2026, 10, 20, 10, 0, tzinfo=CST)
+    report = load_store([
+        publish_month_batch(tmp_path / "s", month=OCT, release_id="rel_oct_a",
+                            available_at=same, value=2.3),
+        publish_month_batch(tmp_path / "s", month=OCT, release_id="rel_oct_b",
+                            available_at=same, value=2.5),
+    ])
+    with pytest.raises(MonthlyError) as exc:
+        report.get("cn_cpi_yoy", OCT)
+    assert exc.value.code == "AVAILABLE_AT_AMBIGUOUS"
+    assert "rel_oct_a" in exc.value.message and "rel_oct_b" in exc.value.message
+
+
+def test_same_available_at_with_identical_payload_is_not_ambiguous(tmp_path):
+    same = datetime(2026, 10, 20, 10, 0, tzinfo=CST)
+    report = load_store([
+        publish_month_batch(tmp_path / "s", month=OCT, release_id="rel_oct_same",
+                            available_at=same, value=2.3),
+    ])
+    got = report.get("cn_cpi_yoy", OCT)
+    assert got.state == STATE_VALUE and got.value == 2.3
+
+
+def test_source_suppressed_is_reported_separately_from_missing(tmp_path):
+    report = load_store([
+        publish_month_batch(tmp_path / "s", month=OCT, release_id="rel_oct_sup",
+                            available_at=datetime(2026, 10, 20, 10, 0, tzinfo=CST),
+                            value=None, status="suppressed"),
+    ])
+    got = report.get("cn_cpi_yoy", OCT)
+    assert got.state == STATE_SUPPRESSED
+    assert got.value is None
+    assert got.release_id == "rel_oct_sup"
+    assert "suppressed" in got.source
+
+    # 与"无记录"区分：另一个月份仍是 missing
+    missing = report.get("cn_cpi_yoy", SEP)
+    assert missing.state == STATE_MISSING
+    assert missing.release_id is None
+
+
+def test_next_month_midnight_is_excluded_from_month_cutoff(tmp_path):
+    boundary = datetime(2026, 11, 1, 0, 0, 0, tzinfo=CST)
+    report = load_store([
+        publish_month_batch(tmp_path / "s", month=OCT, release_id="rel_oct_midnight",
+                            available_at=boundary, value=2.6),
+    ])
+    october = report.get("cn_cpi_yoy", OCT)
+    assert october.state == STATE_MISSING, "次月零点严格晚于月末截止时刻，本月不可见"
+
+    # 同一份数据、同一报告月份，只把 as_of 推到次月零点 → 可见（证明是边界而非数据缺失）
+    after = report.get("cn_cpi_yoy", OCT, as_of=boundary)
+    assert after.state == STATE_VALUE and after.value == 2.6
+    assert after.as_of == boundary
 
 
 # --------------------------------------------------------------------------- #
