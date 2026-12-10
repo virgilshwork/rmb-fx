@@ -23,6 +23,7 @@ from src.domains.rmb_fx.versioning import (
     VersionOrderUnverified,
     select_as_of,
 )
+from src.domains.rmb_fx.gates import check_release
 
 SHANGHAI = "Asia/Shanghai"
 OCT = date(2026, 10, 1)
@@ -85,13 +86,22 @@ def _conversion(release_id: str, scope: Scope, *, settlement: float, sale: float
 # 真实 SAFE 行通过发布边界测试（仅核实日期的发布 → 次日零点可见）
 # --------------------------------------------------------------------------- #
 def test_real_safe_crossborder_row_respects_publication_boundary():
-    rel = _release(
-        "rel_safe_202610",
-        basis=AvailabilityBasis.VERIFIED_DATE_ONLY,
-        available_at="2026-11-17T00:00:00+08:00",
-        published_at="2026-11-16T00:00:00+08:00",
-        fetched_at="2026-11-18T09:12:00+08:00",
+    # 只核实到源站日期：published_date 填，published_at 必须为空
+    rel = Release(
+        release_id="rel_safe_202610",
+        source_url="https://www.safe.gov.cn/fixture/2026-11-16",
+        source_vintage="v1",
+        source_timezone=SHANGHAI,
+        availability_basis=AvailabilityBasis.VERIFIED_DATE_ONLY,
+        available_at=datetime.fromisoformat("2026-11-17T00:00:00+08:00"),
+        fetched_at=datetime.fromisoformat("2026-11-18T09:12:00+08:00"),
+        raw_uri="file://fixture/safe_202610.xlsx",
+        raw_sha256="sha-safe-202610-v1",
+        published_date=date(2026, 11, 16),
+        published_at=None,
     )
+    assert rel.published_at is None
+    assert check_release(rel) is rel  # 先过发布门禁
     row = _crossborder("rel_safe_202610", income=5133000.0, expenditure=4616000.0)
 
     before = datetime.fromisoformat("2026-11-16T18:00:00+08:00")

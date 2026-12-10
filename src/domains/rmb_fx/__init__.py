@@ -42,6 +42,8 @@ from src.domains.rmb_fx.gates import (  # noqa: F401
     check_period,
     check_references,
     check_release,
+    check_safe_conversion_row,
+    check_safe_crossborder_row,
     check_safe_double_column,
     check_status_value_consistency,
 )
@@ -86,6 +88,8 @@ __all__ = [
     "check_references",
     "check_release",
     "check_safe_double_column",
+    "check_safe_crossborder_row",
+    "check_safe_conversion_row",
     "check_status_value_consistency",
     "Selection",
     "SelectionError",

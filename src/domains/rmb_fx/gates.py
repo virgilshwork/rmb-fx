@@ -23,6 +23,9 @@ from src.domains.rmb_fx.contracts import (
     ObservationStatus,
     QuoteDirection,
     Release,
+    SafeCrossborderMonthly,
+    SafeFxConversionMonthly,
+    Scope,
 )
 
 
@@ -178,9 +181,15 @@ def check_safe_double_column(
 def check_fx_price_row(row: FxPriceMonthEnd) -> FxPriceMonthEnd:
     """校验 fx.price_month_end 的类型一致性。"""
     kind = check_enum(row.instrument_kind, InstrumentKind, "instrument_kind")
-    check_status_value_consistency(row.status, row.value)
-    if row.official_mom_pct is not None:
-        check_amount(row.official_mom_pct, "official_mom_pct")
+    status = check_enum(row.status, ObservationStatus, "status")
+    check_status_value_consistency(status, row.value)
+    check_amount(row.official_mom_pct, "official_mom_pct")
+
+    # 撤回/未披露的行不得携带环比：非 reported 的任何数值都是谎报
+    if status is not ObservationStatus.REPORTED and row.official_mom_pct is not None:
+        raise GateError(
+            "FX_MOM_UNEXPECTED", f"{status.value} 行不得携带 official_mom_pct"
+        )
 
     if kind is InstrumentKind.INDEX_LEVEL:
         if row.quote_direction is not None:
@@ -197,6 +206,43 @@ def check_fx_price_row(row: FxPriceMonthEnd) -> FxPriceMonthEnd:
             raise GateError(
                 "FX_KIND_CONFLICT", "official_mom_pct 仅适用于 index_level 的官方公告环比"
             )
+    return row
+
+
+# --------------------------------------------------------------------------- #
+# SAFE 行级门禁：非法 scope / 空字段必须在构造业务键之前被拦
+# --------------------------------------------------------------------------- #
+def _require_text(value: object, field: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise GateError("FIELD_INVALID", f"{field} 必须是非空字符串（收到 {value!r}）")
+    return value
+
+
+def check_safe_crossborder_row(row: SafeCrossborderMonthly) -> SafeCrossborderMonthly:
+    """涉外收付款行：文本口径齐全 + 双金额列自洽。"""
+    _require_text(row.item, "item")
+    _require_text(row.currency, "currency")
+    _require_text(row.scope, "scope")  # 代客/银行自身/全口径等口径标签
+    check_safe_double_column(
+        row.income_mn,
+        row.expenditure_mn,
+        row.status,
+        labels=f"crossborder:{row.item}",
+    )
+    return row
+
+
+def check_safe_conversion_row(row: SafeFxConversionMonthly) -> SafeFxConversionMonthly:
+    """结售汇行：先校验 scope 枚举（先于 business_key），再校验双金额列。"""
+    scope = check_enum(row.scope, Scope, "scope")
+    _require_text(row.item, "item")
+    _require_text(row.currency, "currency")
+    check_safe_double_column(
+        row.settlement_mn,
+        row.sale_mn,
+        row.status,
+        labels=f"conversion:{row.item}:{scope.value}",
+    )
     return row
 
 
@@ -264,6 +310,8 @@ __all__ = [
     "check_period",
     "check_status_value_consistency",
     "check_safe_double_column",
+    "check_safe_crossborder_row",
+    "check_safe_conversion_row",
     "check_fx_price_row",
     "check_business_key_unique",
     "check_references",

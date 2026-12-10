@@ -100,6 +100,13 @@ class InstrumentKind(str, Enum):
     INDEX_LEVEL = "index_level"
 
 
+def _scope_text(scope: object) -> str:
+    """取 scope 的文本值。非法类型抛 ValueError（不是 AttributeError），便于门禁先行拦截。"""
+    if isinstance(scope, Scope):
+        return scope.value
+    raise ValueError(f"scope 非法（需要 Scope 枚举）: {scope!r}")
+
+
 @dataclass(frozen=True)
 class Release:
     """core.release —— 可辨认的发布版本。"""
@@ -266,17 +273,17 @@ class SafeFxConversionMonthly:
     object_name = "safe.fx_conversion_monthly"
 
     def business_key(self) -> tuple[date, str, str, str, str]:
-        return (self.period_month, self.item, self.scope.value, self.currency, self.release_id)
+        return (self.period_month, self.item, _scope_text(self.scope), self.currency, self.release_id)
 
     def logical_key(self) -> tuple[date, str, str, str]:
-        return (self.period_month, self.item, self.scope.value, self.currency)
+        return (self.period_month, self.item, _scope_text(self.scope), self.currency)
 
     def content_signature(self) -> tuple:
         return (
             self.settlement_mn,
             self.sale_mn,
             self.status.value if self.status else None,
-            self.scope.value if self.scope else None,
+            _scope_text(self.scope),
         )
 
     def net_mn(self) -> float | None:

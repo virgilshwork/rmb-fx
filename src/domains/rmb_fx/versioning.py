@@ -142,12 +142,34 @@ def select_one(
     releases: Mapping[str, Release],
     as_of: datetime,
     logical_key: tuple,
+    *,
+    object_name: str | None = None,
 ) -> Selection | None:
-    """按逻辑键取单条；尚不可见或不存在时返回 None（不伪造缺失语义）。"""
-    for sel in select_as_of(objects, releases, as_of):
-        if sel.logical_key == logical_key:
-            return sel
-    return None
+    """按「对象类型 + logical_key」定位单条记录。
+
+    先按类型与键过滤，再在过滤后的池里选版：池内其它类型的版本冲突不会污染结果。
+    同形键命中多个对象类型时报 AMBIGUOUS_LOGICAL_KEY，必须显式给 object_name。
+    """
+    pool: list[Any] = []
+    for obj in objects:
+        name = getattr(obj, "object_name", type(obj).__name__)
+        if object_name is not None and name != object_name:
+            continue
+        pool.append(obj)
+
+    matches = [obj for obj in pool if _logical_key_of(obj) == logical_key]
+    if not matches:
+        return None
+
+    names = {getattr(obj, "object_name", type(obj).__name__) for obj in matches}
+    if len(names) > 1:
+        raise SelectionError(
+            "AMBIGUOUS_LOGICAL_KEY",
+            f"logical_key {logical_key} 命中多个对象类型 {sorted(names)}，请指定 object_name",
+        )
+
+    picked = select_as_of(matches, releases, as_of)
+    return picked[0] if picked else None
 
 
 __all__ = [
