@@ -314,6 +314,49 @@ def test_directory_identity_mismatch_rejected_at_read(tmp_path):
     assert exc.value.code == "RELEASE_REF_DIRECTORY_MISMATCH"
 
 
+def test_nested_same_root_release_batch_is_rejected_at_publish(tmp_path):
+    """同根嵌套：root/archive/core.release/rel-1 末两段仍匹配、也在根内，但不是规范位置。"""
+    import os
+
+    out = tmp_path / "store"
+    ref = publish_release(out)
+    nested = out / "archive" / "core.release" / "rel-1"
+    nested.parent.mkdir(parents=True)
+    os.rename(ref.path, nested)
+
+    with pytest.raises(PublishError) as exc:
+        publish_parquet_batch(
+            obs_spec([safe_conversion()], "safe.fx_conversion_monthly", "safe.fx_conversion_monthly"),
+            out, release_batches=[nested],
+        )
+    assert exc.value.code == "RELEASE_REF_DIRECTORY_MISMATCH"
+    assert "archive" in exc.value.message
+    assert not (out / "safe.fx_conversion_monthly" / "obs-1").exists(), "失败不得留下新观测批次清单"
+
+
+def test_directory_alias_is_not_accepted_as_canonical_batch(tmp_path):
+    """规范位置被换成指向别处同名批次的符号链接 → 读取端拒收，不当成规范批次。"""
+    import os
+    import shutil
+
+    out = tmp_path / "store"
+    ref = publish_release(out)
+    man = publish_parquet_batch(
+        obs_spec([safe_conversion()], "safe.fx_conversion_monthly", "safe.fx_conversion_monthly"),
+        out, release_batches=[ref.path],
+    )
+
+    archive = out / "archive" / "core.release" / "rel-1"
+    archive.parent.mkdir(parents=True)
+    shutil.copytree(ref.path, archive)
+    shutil.rmtree(ref.path)
+    os.symlink(archive, ref.path)  # 规范位置成了别名
+
+    with pytest.raises(BatchReadError) as exc:
+        load_batch(man.path)
+    assert exc.value.code == "RELEASE_REF_DIRECTORY_MISMATCH"
+
+
 def test_covered_safe_batch_still_reads(tmp_path):
     out = tmp_path / "store"
     ref = publish_release(out)
