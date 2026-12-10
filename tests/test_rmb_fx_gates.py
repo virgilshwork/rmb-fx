@@ -98,7 +98,8 @@ def test_verified_timestamp_requires_equal_available_at():
     assert exc.value.code == "AVAILABLE_AT_MISMATCH"
 
 
-def test_first_seen_uses_fetched_at():
+def test_first_seen_requires_explicit_first_seen_at():
+    """首次发现与本次抓取分离：重抓不得推迟历史可见时间。"""
     rel = _releases()["rel_cpi_v1"]
     ts = datetime.fromisoformat("2026-11-12T08:00:00+08:00")
     seen = Release(
@@ -108,10 +109,16 @@ def test_first_seen_uses_fetched_at():
             "published_at": None,
             "published_date": None,
             "available_at": ts,
-            "fetched_at": ts,
+            "first_seen_at": ts,
+            "fetched_at": datetime.fromisoformat("2026-12-01T08:00:00+08:00"),
         }
     )
     assert check_release(seen) is seen
+
+    missing = Release(**{**seen.__dict__, "first_seen_at": None})
+    with pytest.raises(GateError) as exc:
+        check_release(missing)
+    assert exc.value.code == "FIRST_SEEN_MISSING"
 
 
 def test_release_requires_aware_timestamps():

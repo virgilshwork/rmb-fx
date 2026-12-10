@@ -8,6 +8,7 @@ from src.domains.rmb_fx.contracts import (
     REPORT_OBJECTS,
     AvailabilityBasis,
     Frequency,
+    InstrumentKind,
     Layer,
     MacroObservation,
     MacroSeries,
@@ -98,12 +99,12 @@ def test_business_keys_are_shaped_per_spec():
         series_id="cfets_rmb_index",
         report_month=date(2026, 10, 1),
         release_id="r1",
+        instrument_kind=InstrumentKind.INDEX_LEVEL,
         observed_date=date(2026, 10, 30),
-        quote_direction=QuoteDirection.CNY_PER_USD,
-        time_basis="official_close",
         value=103.77,
         status=ObservationStatus.REPORTED,
         source_locator="announcement:3443302",
+        official_mom_pct=0.55,
     )
     assert fx.business_key() == ("cfets_rmb_index", date(2026, 10, 1), "r1")
 

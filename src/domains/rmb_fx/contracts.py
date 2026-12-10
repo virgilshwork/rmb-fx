@@ -1,13 +1,15 @@
 """八个逻辑对象的字段契约与枚举（统一实施规范 §2）。
 
-分层约定（规范更正项）：
+分层约定：
 - 七个 Canonical 事实对象：core.release / ref.trading_calendar /
   fx.price_month_end / safe.crossborder_monthly / safe.fx_conversion_monthly /
   macro.series / macro.observation
 - 一个报告层对象：report.snapshot —— 属报告层，不与 Canonical 事实表一起发布
 
-本模块只描述形状与合法取值，不做校验（校验在 gates.py）。
-所有金额字段按规范统一以百万为单位入库，原始单位与转换依据另存。
+每个对象提供三种键：
+- business_key()       存储主键（含 release_id，唯一标识一行）
+- logical_key()        选版键（同一业务事实的各版本共享它）
+- content_signature()  内容签名（只含影响取值/解释的字段，纯溯源字段不参与）
 """
 
 from __future__ import annotations
@@ -91,6 +93,13 @@ class QuoteDirection(str, Enum):
     CNY_PER_USD = "cny_per_usd"
 
 
+class InstrumentKind(str, Enum):
+    """价格序列的类型。篮子指数点位不是双边汇率，两者不可混用。"""
+
+    BILATERAL_RATE = "bilateral_rate"
+    INDEX_LEVEL = "index_level"
+
+
 @dataclass(frozen=True)
 class Release:
     """core.release —— 可辨认的发布版本。"""
@@ -106,12 +115,26 @@ class Release:
     raw_sha256: str
     published_date: date | None = None
     published_at: datetime | None = None
+    # 首次发现时间与抓取时间分离：重抓不得把历史可见时间往后推。
+    first_seen_at: datetime | None = None
 
     layer = Layer.CANONICAL
     object_name = "core.release"
 
     def business_key(self) -> tuple[str]:
         return (self.release_id,)
+
+    def logical_key(self) -> tuple[str]:
+        return (self.release_id,)
+
+    def content_signature(self) -> tuple:
+        return (
+            self.release_id,
+            self.source_vintage,
+            self.availability_basis.value if self.availability_basis else None,
+            self.available_at,
+            self.published_at,
+        )
 
 
 @dataclass(frozen=True)
@@ -132,26 +155,54 @@ class TradingCalendarEntry:
     def business_key(self) -> tuple[str, str, date]:
         return (self.calendar_version, self.series_id, self.calendar_date)
 
+    def logical_key(self) -> tuple[str, str, date]:
+        return self.business_key()
+
+    def content_signature(self) -> tuple:
+        return (self.expected_value, self.basis, self.coverage_start, self.coverage_end)
+
 
 @dataclass(frozen=True)
 class FxPriceMonthEnd:
-    """fx.price_month_end —— 序列 × 所属月 × 发布版本。"""
+    """fx.price_month_end —— 序列 × 所属月 × 发布版本。
+
+    instrument_kind 区分两类价格：
+    - BILATERAL_RATE：双边汇率，必须有 quote_direction 与 time_basis
+    - INDEX_LEVEL：篮子指数点位（如 CFETS），不得带 quote_direction；
+      官方环比存 official_mom_pct，自算环比仍是派生值
+    """
 
     series_id: str
     report_month: date
     release_id: str
+    instrument_kind: InstrumentKind
     observed_date: date
-    quote_direction: QuoteDirection
-    time_basis: str
     value: float | None
     status: ObservationStatus
     source_locator: str
+    quote_direction: QuoteDirection | None = None
+    time_basis: str | None = None
+    official_mom_pct: float | None = None
 
     layer = Layer.CANONICAL
     object_name = "fx.price_month_end"
 
     def business_key(self) -> tuple[str, date, str]:
         return (self.series_id, self.report_month, self.release_id)
+
+    def logical_key(self) -> tuple[str, date]:
+        return (self.series_id, self.report_month)
+
+    def content_signature(self) -> tuple:
+        return (
+            self.value,
+            self.status.value if self.status else None,
+            self.observed_date,
+            self.instrument_kind.value if self.instrument_kind else None,
+            self.quote_direction.value if self.quote_direction else None,
+            self.time_basis,
+            self.official_mom_pct,
+        )
 
 
 @dataclass(frozen=True)
@@ -175,6 +226,18 @@ class SafeCrossborderMonthly:
 
     def business_key(self) -> tuple[date, str, str, str, str]:
         return (self.period_month, self.item, self.currency, self.scope, self.release_id)
+
+    def logical_key(self) -> tuple[date, str, str, str]:
+        return (self.period_month, self.item, self.currency, self.scope)
+
+    def content_signature(self) -> tuple:
+        return (
+            self.income_mn,
+            self.expenditure_mn,
+            self.status.value if self.status else None,
+            self.scope,
+            self.currency,
+        )
 
     def net_mn(self) -> float | None:
         """净收款 = 收入 − 支出。任一侧缺失则返回 None，绝不按 0 补齐。"""
@@ -204,6 +267,17 @@ class SafeFxConversionMonthly:
 
     def business_key(self) -> tuple[date, str, str, str, str]:
         return (self.period_month, self.item, self.scope.value, self.currency, self.release_id)
+
+    def logical_key(self) -> tuple[date, str, str, str]:
+        return (self.period_month, self.item, self.scope.value, self.currency)
+
+    def content_signature(self) -> tuple:
+        return (
+            self.settlement_mn,
+            self.sale_mn,
+            self.status.value if self.status else None,
+            self.scope.value if self.scope else None,
+        )
 
     def net_mn(self) -> float | None:
         """净结汇 = 结汇 − 售汇。任一侧缺失则返回 None。"""
@@ -235,6 +309,20 @@ class MacroSeries:
     def business_key(self) -> tuple[str]:
         return (self.series_id,)
 
+    def logical_key(self) -> tuple[str]:
+        return (self.series_id,)
+
+    def content_signature(self) -> tuple:
+        return (
+            self.label_zh,
+            self.frequency.value,
+            self.measure.value,
+            self.unit.value,
+            self.seasonal_adjustment.value,
+            self.tenor,
+            self.definition,
+        )
+
 
 @dataclass(frozen=True)
 class MacroObservation:
@@ -254,6 +342,17 @@ class MacroObservation:
 
     def business_key(self) -> tuple[str, date, date, str]:
         return (self.series_id, self.period_start, self.period_end, self.release_id)
+
+    def logical_key(self) -> tuple[str, date, date]:
+        return (self.series_id, self.period_start, self.period_end)
+
+    def content_signature(self) -> tuple:
+        # 观测日会影响取点与解释，必须参与签名；source_locator 等纯溯源字段不参与。
+        return (
+            self.value,
+            self.status.value if self.status else None,
+            self.observation_date,
+        )
 
 
 @dataclass(frozen=True)
@@ -275,6 +374,12 @@ class ReportSnapshot:
 
     def business_key(self) -> tuple[date, str, int]:
         return (self.report_month, self.report_kind, self.report_version)
+
+    def logical_key(self) -> tuple[date, str, int]:
+        return self.business_key()
+
+    def content_signature(self) -> tuple:
+        return (self.as_of, self.manifest_sha256, self.rules_version)
 
 
 # 规范更正项：八个逻辑对象，其中报告层对象单列。

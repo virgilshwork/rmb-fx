@@ -13,6 +13,7 @@ from src.domains.rmb_fx.contracts import (
     Release,
 )
 from src.domains.rmb_fx.versioning import (
+    SelectionError,
     VersionOrderUnverified,
     select_as_of,
     select_one,
@@ -163,14 +164,16 @@ def test_same_available_at_identical_content_is_not_a_conflict():
 # --------------------------------------------------------------------------- #
 def test_as_of_requires_timezone():
     releases = _releases()
-    with pytest.raises(ValueError):
+    with pytest.raises(SelectionError) as exc:
         select_as_of(_cpi(), releases, datetime(2026, 12, 15))
+    assert exc.value.code == "AS_OF_NAIVE"
 
 
 def test_missing_release_is_an_error_not_a_silent_skip():
     observations = _cpi()
-    with pytest.raises(KeyError):
+    with pytest.raises(SelectionError) as exc:
         select_as_of(observations, {}, datetime.fromisoformat("2026-12-15T00:00:00+08:00"))
+    assert exc.value.code == "RELEASE_MISSING"
 
 
 def test_nothing_visible_yet_returns_empty():

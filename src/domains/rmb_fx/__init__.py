@@ -1,28 +1,31 @@
-"""rmb_fx domain: Canonical 字段契约、门禁与（纯内存）选版。
+"""rmb_fx domain: Canonical 字段契约、门禁与（纯内存）共享选版内核。
 
-首批范围（Phase 1a batch 1）：
-- contracts.py   八个逻辑对象的字段契约与枚举
-- gates.py       业务键/引用/枚举/状态-数值/SAFE 双金额列/时点门禁
-- versioning.py  as_of 选版的纯内存实现（不做任何持久化读写）
+本批（Phase 1a batch 1 修订）：
+- contracts.py   八个逻辑对象的字段契约、枚举、逻辑键与内容签名
+- gates.py       枚举/数值/引用登记/状态-数值/SAFE 双金额列/时点门禁
+- versioning.py  FX、SAFE、宏观共用的 as_of 选版内核（不做任何持久化读写）
 
 明确不含：Parquet 发布、批次清单、文件读写、DuckDB、抓取与调度。
 """
 
 from src.domains.rmb_fx.contracts import (  # noqa: F401
     CANONICAL_OBJECTS,
-    REPORT_OBJECTS,
     OBJECT_LAYERS,
+    REPORT_OBJECTS,
     AvailabilityBasis,
     Frequency,
+    InstrumentKind,
     Layer,
-    Measure,
     MacroObservation,
     MacroSeries,
+    Measure,
     ObservationStatus,
+    QuoteDirection,
     Release,
     ReportSnapshot,
     SafeCrossborderMonthly,
     SafeFxConversionMonthly,
+    Scope,
     SeasonalAdjustment,
     TradingCalendarEntry,
     FxPriceMonthEnd,
@@ -30,8 +33,12 @@ from src.domains.rmb_fx.contracts import (  # noqa: F401
 )
 from src.domains.rmb_fx.gates import (  # noqa: F401
     GateError,
+    check_amount,
     check_as_of_order,
     check_business_key_unique,
+    check_enum,
+    check_fx_price_row,
+    check_object_layer,
     check_period,
     check_references,
     check_release,
@@ -40,8 +47,10 @@ from src.domains.rmb_fx.gates import (  # noqa: F401
 )
 from src.domains.rmb_fx.versioning import (  # noqa: F401
     Selection,
+    SelectionError,
     VersionOrderUnverified,
     select_as_of,
+    select_one,
 )
 
 __all__ = [
@@ -50,9 +59,12 @@ __all__ = [
     "OBJECT_LAYERS",
     "AvailabilityBasis",
     "Frequency",
+    "InstrumentKind",
     "Layer",
     "Measure",
     "ObservationStatus",
+    "QuoteDirection",
+    "Scope",
     "SeasonalAdjustment",
     "Unit",
     "Release",
@@ -64,14 +76,20 @@ __all__ = [
     "MacroObservation",
     "ReportSnapshot",
     "GateError",
+    "check_amount",
     "check_as_of_order",
     "check_business_key_unique",
+    "check_enum",
+    "check_fx_price_row",
+    "check_object_layer",
     "check_period",
     "check_references",
     "check_release",
     "check_safe_double_column",
     "check_status_value_consistency",
     "Selection",
+    "SelectionError",
     "VersionOrderUnverified",
     "select_as_of",
+    "select_one",
 ]
