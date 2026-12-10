@@ -1,0 +1,83 @@
+{
+  "_comment": "发布记录夹具。rel_safe_202610 仅核实到源站日期 2026-11-16（Asia/Shanghai），因此 available_at 取次日零点。",
+  "releases": [
+    {
+      "release_id": "rel_cpi_v1",
+      "source_url": "https://www.stats.gov.cn/fixture/cpi-202610",
+      "source_vintage": "v1",
+      "source_timezone": "Asia/Shanghai",
+      "availability_basis": "verified_timestamp",
+      "published_date": "2026-11-09",
+      "published_at": "2026-11-09T09:30:00+08:00",
+      "available_at": "2026-11-09T09:30:00+08:00",
+      "fetched_at": "2026-11-09T10:05:00+08:00",
+      "raw_uri": "file://fixture/cpi_202610_v1.xlsx",
+      "raw_sha256": "sha-cpi-v1"
+    },
+    {
+      "release_id": "rel_cpi_v2_revised",
+      "source_url": "https://www.stats.gov.cn/fixture/cpi-202610-revised",
+      "source_vintage": "v2-revised",
+      "source_timezone": "Asia/Shanghai",
+      "availability_basis": "verified_timestamp",
+      "published_date": "2026-12-09",
+      "published_at": "2026-12-09T10:00:00+08:00",
+      "available_at": "2026-12-09T10:00:00+08:00",
+      "fetched_at": "2026-12-09T10:30:00+08:00",
+      "raw_uri": "file://fixture/cpi_202610_v2.xlsx",
+      "raw_sha256": "sha-cpi-v2"
+    },
+    {
+      "release_id": "rel_cpi_v3_withdrawn",
+      "source_url": "https://www.stats.gov.cn/fixture/cpi-202610-withdrawn",
+      "source_vintage": "v3-withdrawn",
+      "source_timezone": "Asia/Shanghai",
+      "availability_basis": "verified_timestamp",
+      "published_date": "2027-01-10",
+      "published_at": "2027-01-10T10:00:00+08:00",
+      "available_at": "2027-01-10T10:00:00+08:00",
+      "fetched_at": "2027-01-10T11:00:00+08:00",
+      "raw_uri": "file://fixture/cpi_202610_v3_withdrawn.pdf",
+      "raw_sha256": "sha-cpi-v3"
+    },
+    {
+      "release_id": "rel_safe_202610",
+      "source_url": "https://www.safe.gov.cn/fixture/2026-11-16",
+      "source_vintage": "v1",
+      "source_timezone": "Asia/Shanghai",
+      "availability_basis": "verified_date_only",
+      "published_date": "2026-11-16",
+      "published_at": null,
+      "available_at": "2026-11-17T00:00:00+08:00",
+      "fetched_at": "2026-11-18T09:12:00+08:00",
+      "raw_uri": "file://fixture/safe_202610.xlsx",
+      "raw_sha256": "sha-safe-202610-v1"
+    },
+    {
+      "release_id": "rel_dup_a",
+      "source_url": "https://www.stats.gov.cn/fixture/dup-a",
+      "source_vintage": "dup-a",
+      "source_timezone": "Asia/Shanghai",
+      "availability_basis": "verified_timestamp",
+      "published_date": "2026-12-20",
+      "published_at": "2026-12-20T10:00:00+08:00",
+      "available_at": "2026-12-20T10:00:00+08:00",
+      "fetched_at": "2026-12-20T10:30:00+08:00",
+      "raw_uri": "file://fixture/dup-a.xlsx",
+      "raw_sha256": "sha-dup-a"
+    },
+    {
+      "release_id": "rel_dup_b",
+      "source_url": "https://www.stats.gov.cn/fixture/dup-b",
+      "source_vintage": "dup-b",
+      "source_timezone": "Asia/Shanghai",
+      "availability_basis": "verified_timestamp",
+      "published_date": "2026-12-20",
+      "published_at": "2026-12-20T10:00:00+08:00",
+      "available_at": "2026-12-20T10:00:00+08:00",
+      "fetched_at": "2026-12-20T10:31:00+08:00",
+      "raw_uri": "file://fixture/dup-b.xlsx",
+      "raw_sha256": "sha-dup-b"
+    }
+  ]
+}

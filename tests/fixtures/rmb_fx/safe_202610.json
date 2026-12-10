@@ -1,0 +1,72 @@
+{
+  "_comment": "2026 年 10 月 SAFE 夹具。金额以百万为单位入库（1 亿元 = 100 百万），原始单位为亿元人民币。含一条单边缺失与一条 suppressed 样例。",
+  "crossborder": [
+    {
+      "period_month": "2026-10-01",
+      "item": "total",
+      "currency": "all",
+      "scope": "non_bank_private",
+      "release_id": "rel_safe_202610",
+      "income_mn": 5133000.0,
+      "expenditure_mn": 4616000.0,
+      "status": "reported",
+      "source_locator": "sheet:代客涉外收付款!B3:C3",
+      "original_unit": "cny_100mn",
+      "conversion_basis": "1 亿元 = 100 百万"
+    },
+    {
+      "period_month": "2026-10-01",
+      "item": "goods",
+      "currency": "all",
+      "scope": "non_bank_private",
+      "release_id": "rel_safe_202610",
+      "income_mn": 3200000.0,
+      "expenditure_mn": null,
+      "status": "reported",
+      "source_locator": "sheet:代客涉外收付款!B6:C6",
+      "original_unit": "cny_100mn",
+      "conversion_basis": "1 亿元 = 100 百万"
+    },
+    {
+      "period_month": "2026-10-01",
+      "item": "services",
+      "currency": "all",
+      "scope": "non_bank_private",
+      "release_id": "rel_safe_202610",
+      "income_mn": null,
+      "expenditure_mn": null,
+      "status": "suppressed",
+      "source_locator": "sheet:代客涉外收付款!B9:C9",
+      "original_unit": "cny_100mn",
+      "conversion_basis": "1 亿元 = 100 百万"
+    }
+  ],
+  "conversion": [
+    {
+      "period_month": "2026-10-01",
+      "item": "total",
+      "scope": "all",
+      "currency": "all",
+      "release_id": "rel_safe_202610",
+      "settlement_mn": 1816200.0,
+      "sale_mn": 1446500.0,
+      "status": "reported",
+      "source_locator": "sheet:银行结售汇!B3:C3",
+      "original_unit": "cny_100mn",
+      "conversion_basis": "1 亿元 = 100 百万"
+    },
+    {
+      "period_month": "2026-10-01",
+      "item": "total",
+      "scope": "customer",
+      "currency": "all",
+      "release_id": "rel_safe_202610",
+      "settlement_mn": 1680000.0,
+      "sale_mn": null,
+      "status": "reported",
+      "source_locator": "sheet:代客结售汇!B3:C3",
+      "original_unit": "cny_100mn",
+      "conversion_basis": "1 亿元 = 100 百万"
+    }
+  ]
+}

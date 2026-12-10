@@ -1,0 +1,72 @@
+{
+  "_comment": "CPI 同比的三段版本：v1 初值 2.3、v2 修订 2.4、v3 撤回。用于修订/撤回/同时刻冲突的选版测试。",
+  "observations": [
+    {
+      "series_id": "cn_cpi_yoy",
+      "period_start": "2026-10-01",
+      "period_end": "2026-10-31",
+      "release_id": "rel_cpi_v1",
+      "status": "reported",
+      "value": 2.3,
+      "source_locator": "sheet1!B2"
+    },
+    {
+      "series_id": "cn_cpi_yoy",
+      "period_start": "2026-10-01",
+      "period_end": "2026-10-31",
+      "release_id": "rel_cpi_v2_revised",
+      "status": "reported",
+      "value": 2.4,
+      "source_locator": "sheet1!B2"
+    },
+    {
+      "series_id": "cn_cpi_yoy",
+      "period_start": "2026-10-01",
+      "period_end": "2026-10-31",
+      "release_id": "rel_cpi_v3_withdrawn",
+      "status": "withdrawn",
+      "value": null,
+      "source_locator": "notice"
+    }
+  ],
+  "conflicting_same_time": [
+    {
+      "series_id": "cn_cpi_yoy",
+      "period_start": "2026-10-01",
+      "period_end": "2026-10-31",
+      "release_id": "rel_dup_a",
+      "status": "reported",
+      "value": 2.4,
+      "source_locator": "sheet1!B2"
+    },
+    {
+      "series_id": "cn_cpi_yoy",
+      "period_start": "2026-10-01",
+      "period_end": "2026-10-31",
+      "release_id": "rel_dup_b",
+      "status": "reported",
+      "value": 2.5,
+      "source_locator": "sheet1!B2"
+    }
+  ],
+  "identical_same_time": [
+    {
+      "series_id": "cn_cpi_yoy",
+      "period_start": "2026-10-01",
+      "period_end": "2026-10-31",
+      "release_id": "rel_dup_a",
+      "status": "reported",
+      "value": 2.4,
+      "source_locator": "sheet1!B2"
+    },
+    {
+      "series_id": "cn_cpi_yoy",
+      "period_start": "2026-10-01",
+      "period_end": "2026-10-31",
+      "release_id": "rel_dup_b",
+      "status": "reported",
+      "value": 2.4,
+      "source_locator": "sheet1!B2"
+    }
+  ]
+}
