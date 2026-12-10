@@ -357,6 +357,28 @@ def test_directory_alias_is_not_accepted_as_canonical_batch(tmp_path):
     assert exc.value.code == "RELEASE_REF_DIRECTORY_MISMATCH"
 
 
+def test_dataset_parent_symlink_is_rejected(tmp_path):
+    """dataset 层级是符号链接：解析后的位置偏离规范位置 → 拒绝（不对规范位置再 resolve）。"""
+    import os
+    import shutil
+
+    out = tmp_path / "store"
+    ref = publish_release(out)  # 生成 out/core.release/rel-1
+
+    real_parent = tmp_path / "real" / "core.release"
+    real_parent.parent.mkdir(parents=True)
+    shutil.move(str(out / "core.release"), str(real_parent))
+    os.symlink(real_parent, out / "core.release")
+
+    with pytest.raises(PublishError) as exc:
+        publish_parquet_batch(
+            obs_spec([safe_conversion()], "safe.fx_conversion_monthly", "safe.fx_conversion_monthly"),
+            out, release_batches=[out / "core.release" / "rel-1"],
+        )
+    assert exc.value.code == "RELEASE_REF_DIRECTORY_MISMATCH"
+    assert not (out / "safe.fx_conversion_monthly" / "obs-1").exists(), "失败不得留下新观测批次清单"
+
+
 def test_covered_safe_batch_still_reads(tmp_path):
     out = tmp_path / "store"
     ref = publish_release(out)

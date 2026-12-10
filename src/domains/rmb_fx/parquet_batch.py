@@ -421,6 +421,40 @@ def _raise_batch_read_error(code: str, message: str) -> None:
     raise BatchReadError(code, message)
 
 
+def _single_segment(value: str, label: str, fail) -> bool:
+    if (
+        not isinstance(value, str)
+        or not value
+        or value in {".", ".."}
+        or "/" in value
+        or "\\" in value
+    ):
+        fail("RELEASE_REF_DIRECTORY_MISMATCH", f"{label}={value!r} 必须是单一路径段")
+        return False
+    return True
+
+
+def _check_batch_location(root_resolved: Path, batch_dir: Path, fail) -> tuple[str, str] | None:
+    """打开清单前：段合法性 + 实际解析位置 == root/<dataset>/<batch_id>（规范位置不再 resolve）。
+
+    `root_resolved` 必须是**解析后的**发布根；规范化路径由它直接拼接，
+    不再对规范位置调用 resolve()，否则会跟随 dataset 层级的符号链接而误判为合法。
+    """
+    dataset = Path(batch_dir).parent.name
+    batch_id = Path(batch_dir).name
+    if not _single_segment(dataset, "dataset", fail) or not _single_segment(batch_id, "batch_id", fail):
+        return None
+    canonical = root_resolved / dataset / batch_id
+    actual = Path(batch_dir).resolve()
+    if actual != canonical:
+        fail(
+            "RELEASE_REF_DIRECTORY_MISMATCH",
+            f"{batch_dir} 实际解析到 {actual}，规范位置应为 {canonical}",
+        )
+        return None
+    return dataset, batch_id
+
+
 def _canonical_batch_dir(root: Path, dataset: str, batch_id: str) -> Path:
     """发布与回放共用：由 dataset/batch_id 构造唯一规范位置。"""
     for label, value in (("dataset", dataset), ("batch_id", batch_id)):
@@ -429,26 +463,6 @@ def _canonical_batch_dir(root: Path, dataset: str, batch_id: str) -> Path:
         if value in {".", ".."} or "/" in value or "\\" in value:
             raise ValueError(f"{label}={value!r} 必须是单一路径段")
     return root / dataset / batch_id
-
-
-def _check_batch_location(root: Path, batch_dir: Path, dataset: str, batch_id: str, fail) -> None:
-    """实际解析位置必须就是规范位置（不只看是否位于根内或末两段相同）。"""
-    try:
-        canonical = _canonical_batch_dir(root, dataset, batch_id)
-    except ValueError as exc:
-        fail("RELEASE_REF_DIRECTORY_MISMATCH", f"{batch_dir}: {exc}")
-        return
-    actual = Path(batch_dir)
-    if actual.is_symlink():
-        fail("RELEASE_REF_DIRECTORY_MISMATCH", f"{batch_dir} 是指向别处的符号链接，不是规范批次目录")
-        return
-    actual_resolved = actual.resolve()
-    canonical_resolved = canonical.resolve()
-    if actual_resolved != canonical_resolved:
-        fail(
-            "RELEASE_REF_DIRECTORY_MISMATCH",
-            f"{batch_dir} 实际解析到 {actual_resolved}，规范位置应为 {canonical_resolved}",
-        )
 
 
 def _collect_release_refs(
@@ -466,6 +480,18 @@ def _collect_release_refs(
 
     for item in release_batches or ():
         base = Path(item)
+        # 先判同根（按字面路径，不跟随符号链接），再判规范位置（按解析路径）
+        lexical = Path(os.path.abspath(Path(item)))
+        if not lexical.is_relative_to(Path(os.path.abspath(out))):
+            _fail(
+                "RELEASE_REF_NOT_SAME_ROOT",
+                f"{item} 不在发布根 {root} 下，观测批次只能引用同根 release 批次",
+            )
+        ident = _check_batch_location(root, base, _fail)
+        if ident is None:
+            continue
+        dataset, batch_id = ident
+
         # 身份/清单/数据：走与读取端同一套校验（结构、列契约、SHA-256、行数、暂存目录）
         ref_manifest = read_manifest(base)
         if ref_manifest.object_name != RELEASE_OBJECT:
@@ -473,13 +499,12 @@ def _collect_release_refs(
                 "RELEASE_REF_MISMATCH",
                 f"{base} 的 object_name={ref_manifest.object_name!r}，不是 {RELEASE_OBJECT}",
             )
-        # 先判同根，再判规范位置：跨根单独报 RELEASE_REF_NOT_SAME_ROOT
-        if not base.resolve().is_relative_to(root):
+        if ref_manifest.dataset != dataset or ref_manifest.batch_id != batch_id:
             _fail(
-                "RELEASE_REF_NOT_SAME_ROOT",
-                f"{base} 不在发布根 {root} 下，观测批次只能引用同根 release 批次",
+                "RELEASE_REF_DIRECTORY_MISMATCH",
+                f"{base} 的目录身份 ({dataset}/{batch_id}) 与清单声明"
+                f" ({ref_manifest.dataset}/{ref_manifest.batch_id}) 不一致",
             )
-        _check_batch_location(root, base, ref_manifest.dataset, ref_manifest.batch_id, _fail)
         for row in _read_parquet_rows(Path(ref_manifest.data_file)):
             rel = _release(row, Path(ref_manifest.data_file))
             if rel.release_id in releases and signatures[rel.release_id] != _release_signature(rel):
@@ -788,15 +813,23 @@ def load_releases(batch_dir: str | Path) -> dict[str, Release]:
             f"{manifest.path}: 批次未引用任何 core.release 批次，无法还原 available_at",
         )
 
-    root = manifest.path.parent.parent  # <root>/<dataset>/<batch_id>
+    root = manifest.path.parent.parent.resolve()  # <root>/<dataset>/<batch_id>，用解析后的根
     releases: dict[str, Release] = {}
     signatures: dict[str, str] = {}
 
     for ref in manifest.release_batches:
+        if not _single_segment(ref.get("dataset", ""), "dataset", _raise_batch_read_error):
+            continue
+        if not _single_segment(ref.get("batch_id", ""), "batch_id", _raise_batch_read_error):
+            continue
         ref_dir = root / ref["dataset"] / ref["batch_id"]
         ref_manifest_path = ref_dir / MANIFEST_NAME
         if not ref_manifest_path.is_file():
             raise BatchReadError("RELEASE_REF_MISSING", f"{ref_manifest_path} 不存在（引用自 {manifest.path}）")
+        # 打开清单之前：目标解析位置必须就是规范位置
+        ident = _check_batch_location(root, ref_dir, _raise_batch_read_error)
+        if ident is None:
+            continue
         actual = _sha256(ref_manifest_path)
         if actual != ref["manifest_sha256"]:
             raise BatchReadError(
@@ -809,14 +842,12 @@ def load_releases(batch_dir: str | Path) -> dict[str, Release]:
                 "RELEASE_REF_MISMATCH",
                 f"{ref_dir}: object_name={ref_manifest.object_name!r}，不是 {RELEASE_OBJECT}",
             )
-        # 引用条目与目标清单的身份必须一致，且解析位置必须就是规范位置（防目录别名/嵌套）
         if ref_manifest.batch_id != ref["batch_id"] or ref_manifest.dataset != ref["dataset"]:
             raise BatchReadError(
                 "RELEASE_REF_DIRECTORY_MISMATCH",
                 f"{ref_dir}: 目录解析到 {ref['dataset']}/{ref['batch_id']}，"
                 f"但清单声明 {ref_manifest.dataset}/{ref_manifest.batch_id}",
             )
-        _check_batch_location(root, ref_dir, ref["dataset"], ref["batch_id"], _raise_batch_read_error)
         for row in _read_parquet_rows(Path(ref_manifest.data_file)):
             rel = _release(row, Path(ref_manifest.data_file))
             if rel.release_id in releases:
