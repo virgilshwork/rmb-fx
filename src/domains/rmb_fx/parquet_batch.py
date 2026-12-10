@@ -439,6 +439,13 @@ def _collect_release_refs(
                 "RELEASE_REF_MISMATCH",
                 f"{base} 的 object_name={ref_manifest.object_name!r}，不是 {RELEASE_OBJECT}",
             )
+        # 同根不等于同一批次目录：声明的 dataset/batch_id 必须与真实目录一一对应
+        if base.name != ref_manifest.batch_id or base.parent.name != ref_manifest.dataset:
+            _fail(
+                "RELEASE_REF_DIRECTORY_MISMATCH",
+                f"{base} 的目录（{base.parent.name}/{base.name}）与清单声明的身份"
+                f"（{ref_manifest.dataset}/{ref_manifest.batch_id}）不一致",
+            )
         if not base.resolve().is_relative_to(root):
             _fail(
                 "RELEASE_REF_NOT_SAME_ROOT",
@@ -637,8 +644,37 @@ def read_manifest(batch_dir: str | Path) -> ParquetManifest:
     )
 
 
-def read_rows(batch_dir: str | Path) -> list[dict]:
+@dataclass(frozen=True)
+class LoadedBatch:
+    """单一口径的批次视图：行数据与已校验 release 映射一起交付。"""
+
+    object_name: str
+    manifest: ParquetManifest
+    rows: list[dict]
+    releases: dict[str, Release]
+
+
+def load_batch(batch_dir: str | Path) -> LoadedBatch:
+    """视图唯一入口：行数据与已校验 release 映射同时返回，坏批次整次失败。"""
     manifest = read_manifest(batch_dir)
+    rows = _read_parquet_rows(Path(manifest.data_file))
+    if manifest.object_name in REQUIRES_RELEASE:
+        releases = load_releases(batch_dir)  # 缺引用/覆盖缺口/身份不符都在这里整次失败
+    else:
+        releases = {}
+    return LoadedBatch(
+        object_name=manifest.object_name,
+        manifest=manifest,
+        rows=rows,
+        releases=releases,
+    )
+
+
+def read_rows(batch_dir: str | Path) -> list[dict]:
+    """取行数据。观测对象会先走 load_batch，避免绕过引用校验。"""
+    manifest = read_manifest(batch_dir)
+    if manifest.object_name in REQUIRES_RELEASE:
+        return load_batch(batch_dir).rows
     return _read_parquet_rows(Path(manifest.data_file))
 
 
@@ -744,6 +780,18 @@ def load_releases(batch_dir: str | Path) -> dict[str, Release]:
                 "RELEASE_REF_MISMATCH",
                 f"{ref_dir}: object_name={ref_manifest.object_name!r}，不是 {RELEASE_OBJECT}",
             )
+        # 引用条目与目标清单的身份必须一致（目录名也要对得上）
+        if ref_manifest.batch_id != ref["batch_id"] or ref_manifest.dataset != ref["dataset"]:
+            raise BatchReadError(
+                "RELEASE_REF_DIRECTORY_MISMATCH",
+                f"{ref_dir}: 目录解析到 {ref['dataset']}/{ref['batch_id']}，"
+                f"但清单声明 {ref_manifest.dataset}/{ref_manifest.batch_id}",
+            )
+        if Path(ref_dir).name != ref_manifest.batch_id or Path(ref_dir).parent.name != ref_manifest.dataset:
+            raise BatchReadError(
+                "RELEASE_REF_DIRECTORY_MISMATCH",
+                f"{ref_dir}: 实际目录与清单声明身份不一致",
+            )
         for row in _read_parquet_rows(Path(ref_manifest.data_file)):
             rel = _release(row, Path(ref_manifest.data_file))
             if rel.release_id in releases:
@@ -807,6 +855,8 @@ __all__ = [
     "read_manifest",
     "read_rows",
     "read_macro_observations",
+    "load_batch",
+    "LoadedBatch",
     "load_releases",
     "load_replay",
 ]

@@ -20,9 +20,11 @@ from src.domains.rmb_fx.contracts import (
 from src.domains.rmb_fx.parquet_batch import (
     MANIFEST_NAME,
     BatchReadError,
+    load_batch,
     load_releases,
     publish_parquet_batch,
     read_manifest,
+    read_rows,
 )
 from src.domains.rmb_fx.publish import BatchSpec, PublishError
 
@@ -196,15 +198,16 @@ def test_release_data_identity_must_be_core_release(tmp_path):
 # --------------------------------------------------------------------------- #
 # 读取已有坏批次：引用存在但缺该 release_id
 # --------------------------------------------------------------------------- #
-def test_reading_existing_bad_safe_batch_is_rejected(tmp_path):
-    out = tmp_path / "store"
+def _bad_safe_batch(out: Path) -> Path:
+    """发布一个合法 SAFE 批次后，向数据文件追加一行引用未发布的 release_id。"""
+    import hashlib
+    import json
+
     ref = publish_release(out)
     man = publish_parquet_batch(
         obs_spec([safe_conversion()], "safe.fx_conversion_monthly", "safe.fx_conversion_monthly"),
         out, release_batches=[ref.path],
     )
-
-    # 在数据文件里追加一行引用了未随批次发布的 release_id，并同步哈希与行数
     data = Path(man.data_file)
     con = duckdb.connect()
     try:
@@ -218,19 +221,97 @@ def test_reading_existing_bad_safe_batch_is_rejected(tmp_path):
     finally:
         con.close()
 
-    import hashlib
-    import json
-
     manifest_path = Path(man.path) / MANIFEST_NAME
     payload = json.loads(manifest_path.read_text(encoding="utf-8"))
     payload["data_sha256"] = hashlib.sha256(data.read_bytes()).hexdigest()
     payload["row_count"] = 2
     manifest_path.write_text(json.dumps(payload), encoding="utf-8")
+    return man.path
 
+
+def test_reading_existing_bad_safe_batch_is_rejected(tmp_path):
+    man_path = _bad_safe_batch(tmp_path / "store")
     with pytest.raises(BatchReadError) as exc:
-        load_releases(man.path)
+        load_releases(man_path)
     assert exc.value.code == "RELEASE_COVERAGE_MISSING"
     assert "rel_not_published" in exc.value.message
+
+
+def test_view_entry_fails_whole_load_on_bad_safe_batch(tmp_path):
+    """视图入口 load_batch 必须整次失败，不得返回部分行或静默漏行。"""
+    man_path = _bad_safe_batch(tmp_path / "store")
+
+    with pytest.raises(BatchReadError) as exc:
+        load_batch(man_path)
+    assert exc.value.code == "RELEASE_COVERAGE_MISSING"
+
+    # 单独调用 read_rows 也不能绕过引用校验
+    with pytest.raises(BatchReadError) as exc2:
+        read_rows(man_path)
+    assert exc2.value.code == "RELEASE_COVERAGE_MISSING"
+
+
+def test_view_entry_returns_rows_and_validated_releases(tmp_path):
+    out = tmp_path / "store"
+    ref = publish_release(out)
+    man = publish_parquet_batch(
+        obs_spec([safe_conversion()], "safe.fx_conversion_monthly", "safe.fx_conversion_monthly"),
+        out, release_batches=[ref.path],
+    )
+    loaded = load_batch(man.path)
+    assert loaded.object_name == "safe.fx_conversion_monthly"
+    assert len(loaded.rows) == 1
+    assert set(loaded.releases) == {"rel_safe_202610"}
+
+
+# --------------------------------------------------------------------------- #
+# 目录身份：同根、清单与文件都有效，但目录与声明身份不一致
+# --------------------------------------------------------------------------- #
+def test_directory_identity_mismatch_rejected_at_publish(tmp_path):
+    import os
+
+    out = tmp_path / "store"
+    ref = publish_release(out)
+    renamed = Path(ref.path).parent / "rel-renamed"
+    os.rename(ref.path, renamed)
+
+    with pytest.raises(PublishError) as exc:
+        publish_parquet_batch(
+            obs_spec([safe_conversion()], "safe.fx_conversion_monthly", "safe.fx_conversion_monthly"),
+            out, release_batches=[renamed],
+        )
+    assert exc.value.code == "RELEASE_REF_DIRECTORY_MISMATCH"
+    assert "rel-renamed" in exc.value.message
+    assert not (out / "safe.fx_conversion_monthly" / "obs-1").exists(), "失败不得留下新观测批次清单"
+
+
+def test_directory_identity_mismatch_rejected_at_read(tmp_path):
+    import hashlib
+    import json
+
+    out = tmp_path / "store"
+    ref = publish_release(out)
+    man = publish_parquet_batch(
+        obs_spec([safe_conversion()], "safe.fx_conversion_monthly", "safe.fx_conversion_monthly"),
+        out, release_batches=[ref.path],
+    )
+
+    # 改 release 清单里的 batch_id（目录名与清单身份不一致），并同步观测清单里记录的哈希
+    ref_manifest = Path(ref.path) / MANIFEST_NAME
+    payload = json.loads(ref_manifest.read_text(encoding="utf-8"))
+    payload["batch_id"] = "rel-declared-other"
+    ref_manifest.write_text(json.dumps(payload), encoding="utf-8")
+
+    obs_manifest = Path(man.path) / MANIFEST_NAME
+    obs_payload = json.loads(obs_manifest.read_text(encoding="utf-8"))
+    obs_payload["release_batches"][0]["manifest_sha256"] = hashlib.sha256(
+        ref_manifest.read_bytes()
+    ).hexdigest()
+    obs_manifest.write_text(json.dumps(obs_payload), encoding="utf-8")
+
+    with pytest.raises(BatchReadError) as exc:
+        load_batch(man.path)
+    assert exc.value.code == "RELEASE_REF_DIRECTORY_MISMATCH"
 
 
 def test_covered_safe_batch_still_reads(tmp_path):
