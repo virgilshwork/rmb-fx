@@ -21,7 +21,7 @@ from src.domains.rmb_fx.parquet_batch import (
     publish_parquet_batch,
 )
 from src.domains.rmb_fx.publish import BatchSpec
-from src.domains.rmb_fx.view import ViewStore
+from src.domains.rmb_fx.view import BatchRef, ViewError, ViewStore, register_batches
 
 CST = timezone(timedelta(hours=8))
 
@@ -45,9 +45,9 @@ def _release(release_id, available_at, published_at=None, basis=AvailabilityBasi
     )
 
 
-def publish_release(out, rel):
+def publish_release(out, rel, batch_id=None):
     return publish_parquet_batch(
-        BatchSpec(batch_id=f"rel-{rel.release_id}", dataset="core.release",
+        BatchSpec(batch_id=batch_id or f"rel-{rel.release_id}", dataset="core.release",
                   object_name="core.release", schema_version="v1", rows=[rel],
                   published_at=datetime(2026, 12, 10, 9, 0, tzinfo=CST)),
         out,
@@ -203,3 +203,169 @@ def test_failed_load_on_empty_view_keeps_it_empty(tmp_path):
 
     assert store.count() == {"obs": 0, "release": 0}
     assert store.select_as_of(datetime(2027, 1, 1, tzinfo=CST)) == []
+
+
+# --------------------------------------------------------------------------- #
+# 3 · 显式批次集合登记
+# --------------------------------------------------------------------------- #
+def test_registry_records_identity_and_manifest_sha(tmp_path):
+    out = tmp_path / "store"
+    refs = register_batches(build_three_vintages(out))
+
+    assert [r.batch_id for r in refs] == ["obs-initial", "obs-revised", "obs-withdrawn"]
+    assert all(r.dataset == "macro.observation" for r in refs)
+    assert all(len(r.manifest_sha256) == 64 for r in refs)
+
+    store = ViewStore()
+    dirs = build_three_vintages(tmp_path / "store2")
+    refs2 = register_batches(dirs)
+    assert store.load(refs2, batch_dirs=dirs) == 3
+    assert store.registry == refs2
+
+
+def test_tampered_manifest_after_registration_is_rejected(tmp_path):
+    out = tmp_path / "store"
+    dirs = build_three_vintages(out)
+    refs = register_batches(dirs)
+
+    manifest = Path(dirs[0]) / MANIFEST_NAME
+    payload = json.loads(manifest.read_text(encoding="utf-8"))
+    payload["published_at"] = "2026-12-10T10:00:00+08:00"  # 改了清单内容
+    manifest.write_text(json.dumps(payload), encoding="utf-8")
+
+    store = ViewStore()
+    with pytest.raises(ViewError) as exc:
+        store.load(refs, batch_dirs=dirs)
+    assert exc.value.code == "REGISTRY_MISMATCH"
+    assert store.count() == {"obs": 0, "release": 0}
+
+
+def test_batch_order_does_not_change_result(tmp_path):
+    dirs = build_three_vintages(tmp_path / "store")
+
+    forward = ViewStore()
+    forward.load(dirs)
+    backward = ViewStore()
+    backward.load(list(reversed(dirs)))
+
+    for as_of in ("2026-11-01T00:00:00+08:00", "2026-11-10T00:00:00+08:00",
+                  "2026-12-10T00:00:00+08:00", "2027-01-20T00:00:00+08:00"):
+        at = datetime.fromisoformat(as_of)
+        assert forward.select_as_of(at) == backward.select_as_of(at)
+    assert forward.count() == backward.count() == {"obs": 3, "release": 3}
+
+
+# --------------------------------------------------------------------------- #
+# 4 · 范围与合并冲突
+# --------------------------------------------------------------------------- #
+def build_good_safe(out: Path) -> Path:
+    """完全合法的 SAFE 批次（不是坏批次）：用于范围错误。"""
+    ref = publish_release(out, _release("rel_safe_ok", datetime(2026, 11, 17, 0, 0, tzinfo=CST)))
+    row = SafeFxConversionMonthly(
+        period_month=date(2026, 10, 1), item="total", scope=Scope.ALL, currency="all",
+        release_id="rel_safe_ok", settlement_mn=1816200.0, sale_mn=1446500.0,
+        status=ObservationStatus.REPORTED, source_locator="synthetic",
+    )
+    return publish_parquet_batch(
+        BatchSpec(batch_id="safe-ok", dataset="safe.fx_conversion_monthly",
+                  object_name="safe.fx_conversion_monthly", schema_version="v1", rows=[row],
+                  published_at=datetime(2026, 12, 10, 9, 5, tzinfo=CST)),
+        out, release_batches=[ref.path],
+    ).path
+
+
+def test_legal_safe_batch_is_rejected_with_scope_error(tmp_path):
+    out = tmp_path / "store"
+    good_obs = build_three_vintages(out)
+    safe_batch = build_good_safe(out)
+
+    store = ViewStore()
+    store.load(good_obs[:2])
+    before = store.count()
+
+    with pytest.raises(ViewError) as exc:
+        store.load([good_obs[0], safe_batch])
+    assert exc.value.code == "VIEW_SCOPE_UNSUPPORTED"
+    assert "safe.fx_conversion_monthly" in exc.value.message
+    assert store.count() == before
+
+
+def build_conflicting_release(out: Path):
+    """同一个 release_id 出现在两个批次里，内容不同。"""
+    r_a = publish_release(out, _release("rel_dup", datetime(2026, 11, 9, 9, 30, tzinfo=CST)),
+                          batch_id="rel-dup-a")
+    b_a = publish_obs(out, r_a, "rel_dup", 2.3, batch_id="obs-dup-a")
+    r_b = publish_release(out, _release("rel_dup", datetime(2026, 12, 9, 10, 0, tzinfo=CST)),
+                          batch_id="rel-dup-b")
+    b_b = publish_obs(out, r_b, "rel_dup", 2.4, batch_id="obs-dup-b")
+    return b_a.path, b_b.path
+
+
+def test_release_conflict_across_batches_rejects_whole_load(tmp_path):
+    out = tmp_path / "store"
+    stable = build_three_vintages(out)
+    store = ViewStore()
+    store.load(stable[:2])
+    before_counts = store.count()
+    before_rows = store.select_as_of(datetime(2026, 12, 10, tzinfo=CST))
+
+    a, b = build_conflicting_release(out)
+    with pytest.raises(ViewError) as exc:
+        store.load([a, b])
+    assert exc.value.code == "RELEASE_CONFLICT"
+    assert "rel_dup" in exc.value.message
+
+    assert store.count() == before_counts
+    assert store.select_as_of(datetime(2026, 12, 10, tzinfo=CST)) == before_rows
+    leaked = store.conn.execute(
+        "SELECT count(*) FROM obs WHERE release_id = 'rel_dup'"
+    ).fetchone()[0]
+    assert leaked == 0
+
+
+def test_identical_release_across_batches_is_deduped(tmp_path):
+    """同一 release_id 内容一致：按批不去重、按 release 去重。"""
+    out = tmp_path / "store"
+    r = publish_release(out, _release("rel_shared", datetime(2026, 11, 9, 9, 30, tzinfo=CST)))
+    b1 = publish_obs(out, r, "rel_shared", 2.3, batch_id="obs-s1")
+    b2 = publish_obs(out, r, "rel_shared", 2.3, batch_id="obs-s2")  # 同引用、同行内容
+
+    store = ViewStore()
+    store.load([b1.path, b2.path])
+    assert store.count() == {"obs": 1, "release": 1}
+
+
+# --------------------------------------------------------------------------- #
+# 5 · 事务内回滚（事务已开始、已有写入之后失败）
+# --------------------------------------------------------------------------- #
+def test_failure_after_writes_rolls_back_without_temp_tables(tmp_path):
+    out = tmp_path / "store"
+    dirs = build_three_vintages(out)
+
+    store = ViewStore()
+    store.load(dirs[:2])
+    before_counts = store.count()
+    before_tables = store.table_names()
+    before_rows = store.select_as_of(datetime(2026, 12, 10, tzinfo=CST))
+    assert before_tables == ["obs", "release"]
+
+    def boom():
+        raise RuntimeError("模拟写库之后、提交之前失败")
+
+    with pytest.raises(RuntimeError):
+        store.load(dirs, after_insert=boom)
+
+    # 旧结果不变
+    assert store.count() == before_counts
+    assert store.select_as_of(datetime(2026, 12, 10, tzinfo=CST)) == before_rows
+    # 无临时表残留
+    assert store.table_names() == ["obs", "release"]
+    # 撤回批次没有漏进库
+    leaked = store.conn.execute(
+        "SELECT count(*) FROM obs WHERE batch_id = 'obs-withdrawn'"
+    ).fetchone()[0]
+    assert leaked == 0
+
+    # 回滚之后仍可正常加载
+    assert store.load(dirs) == 3
+    assert store.table_names() == ["obs", "release"]
