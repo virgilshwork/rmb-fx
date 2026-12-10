@@ -183,6 +183,98 @@ def test_conversion_scopes_are_distinct(tmp_path):
 
 
 # --------------------------------------------------------------------------- #
+# 4 · 合并键含 object_name / 同刻载荷不含 release_id
+# --------------------------------------------------------------------------- #
+def test_same_release_across_tables_does_not_overwrite(tmp_path):
+    """同一个 release 在两张表里给出同名 item/scope/currency：互不覆盖。"""
+    at = datetime(2026, 10, 20, 9, 0, tzinfo=CST)
+    cb = publish_crossborder(tmp_path / "s", rid="rel_dual", available_at=at,
+                             rows=[(OCT, "goods", "USD", "customer", 1000.0, 500.0)])
+    fx = publish_conversion(tmp_path / "s2", rid="rel_dual", available_at=at,
+                            rows=[(OCT, "goods", Scope.CUSTOMER, "USD", 7000.0, 3000.0)])
+    store = SafeStore()
+    assert store.load([cb, fx]) == 2
+    assert store.count()["safe_obs"] == 2, "两表同键行不得互相覆盖"
+
+    got_cb = store.monthly(CROSSBORDER, OCT, item="goods", scope="customer", currency="USD")
+    got_fx = store.monthly(CONVERSION, OCT, item="goods", scope="customer", currency="USD")
+    assert (got_cb["income_or_settlement_mn"], got_cb["expenditure_or_sale_mn"]) == (1000.0, 500.0)
+    assert (got_fx["income_or_settlement_mn"], got_fx["expenditure_or_sale_mn"]) == (7000.0, 3000.0)
+
+
+def test_same_table_conflict_rejected_in_both_orders(tmp_path):
+    """同一张表、同一 release、同一版本键，两批载荷不同 → 正反序都整次拒绝。"""
+    out = tmp_path / "s"
+    base = publish_crossborder(out, rid="rel_base", available_at=datetime(2026, 10, 20, 9, 0, tzinfo=CST),
+                               rows=[(OCT, "goods", "USD", "customer", 100.0, 50.0)])
+
+    store = SafeStore()
+    store.load([base])
+    before_counts = store.count()
+    before_registry = store.registry
+    before = store.monthly(CROSSBORDER, OCT, item="goods", scope="customer", currency="USD")
+
+    # 同一个 release（同一份版本内容），两批各写一条同键不同载荷的观测
+    shared = publish_parquet_batch(
+        BatchSpec(batch_id="rel-shared", dataset="core.release", object_name="core.release",
+                  schema_version="v1",
+                  rows=[_release("rel_shared", datetime(2026, 10, 25, 9, 0, tzinfo=CST))],
+                  published_at=datetime(2026, 12, 10, 9, 0, tzinfo=CST)), out)
+
+    def obs_batch(batch_id: str, income: float):
+        return publish_parquet_batch(
+            BatchSpec(batch_id=batch_id, dataset="safe.crossborder_monthly",
+                      object_name="safe.crossborder_monthly", schema_version="v1",
+                      rows=[SafeCrossborderMonthly(
+                          period_month=OCT, item="goods", currency="USD", scope="customer",
+                          release_id="rel_shared", income_mn=income, expenditure_mn=60.0,
+                          status=ObservationStatus.REPORTED, source_locator="sheet!goods")],
+                      published_at=datetime(2026, 12, 10, 9, 5, tzinfo=CST)),
+            out, release_batches=[shared.path]).path
+
+    cand_a = obs_batch("obs-cand-a", 200.0)
+    cand_b = obs_batch("obs-cand-b", 300.0)
+
+    for order in ([cand_a, cand_b], [cand_b, cand_a]):
+        with pytest.raises(ViewError) as exc:
+            store.load(order)
+        assert exc.value.code == "SAFE_OBSERVATION_CONFLICT"
+        assert "goods" in exc.value.message
+        # 已有数据与登记均不变
+        assert store.count() == before_counts
+        assert store.registry == before_registry
+        assert store.monthly(CROSSBORDER, OCT, item="goods", scope="customer",
+                             currency="USD") == before
+
+
+def test_different_release_same_instant_same_payload_is_not_ambiguous(tmp_path):
+    at = datetime(2026, 10, 20, 9, 0, tzinfo=CST)
+    a = publish_crossborder(tmp_path / "a", rid="rel_tie_a", available_at=at,
+                            rows=[(OCT, "goods", "USD", "customer", 500.0, 400.0)])
+    b = publish_crossborder(tmp_path / "b", rid="rel_tie_b", available_at=at,
+                            rows=[(OCT, "goods", "USD", "customer", 500.0, 400.0)])
+    store = SafeStore()
+    store.load([a, b])
+    got = store.monthly(CROSSBORDER, OCT, item="goods", scope="customer", currency="USD")
+    assert got["state"] == "value"
+    assert (got["income_or_settlement_mn"], got["expenditure_or_sale_mn"]) == (500.0, 400.0)
+
+
+def test_same_instant_different_payload_is_ambiguous(tmp_path):
+    at = datetime(2026, 10, 20, 9, 0, tzinfo=CST)
+    a = publish_crossborder(tmp_path / "a", rid="rel_amb_a", available_at=at,
+                            rows=[(OCT, "goods", "USD", "customer", 500.0, 400.0)])
+    b = publish_crossborder(tmp_path / "b", rid="rel_amb_b", available_at=at,
+                            rows=[(OCT, "goods", "USD", "customer", 900.0, 400.0)])
+    store = SafeStore()
+    store.load([a, b])
+    with pytest.raises(ViewError) as exc:
+        store.monthly(CROSSBORDER, OCT, item="goods", scope="customer", currency="USD")
+    assert exc.value.code == "SAFE_AVAILABLE_AT_AMBIGUOUS"
+    assert "rel_amb_a" in exc.value.message and "rel_amb_b" in exc.value.message
+
+
+# --------------------------------------------------------------------------- #
 # 3 · 对象范围隔离
 # --------------------------------------------------------------------------- #
 def test_macro_object_is_rejected_by_safe_store(tmp_path):

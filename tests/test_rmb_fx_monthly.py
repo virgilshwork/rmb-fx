@@ -192,6 +192,21 @@ def test_withdraw_available_after_cutoff_is_not_yet_visible(tmp_path):
 # --------------------------------------------------------------------------- #
 # 6 · 同 available_at 冲突 / 源端显式缺数 / 次月零点边界
 # --------------------------------------------------------------------------- #
+def test_different_release_same_instant_same_value_is_not_ambiguous(tmp_path):
+    """不同 release 在同一 available_at 给出相同载荷 → 不算歧义（release_id 不是业务载荷）。"""
+    at = datetime(2026, 10, 20, 10, 0, tzinfo=CST)
+    report = load_store([
+        publish_month_batch(tmp_path / "a", month=OCT, release_id="rel_dup_a",
+                            available_at=at, value=2.3),
+        publish_month_batch(tmp_path / "b", month=OCT, release_id="rel_dup_b",
+                            available_at=at, value=2.3),
+    ])
+    got = report.get("cn_cpi_yoy", OCT)
+    assert got.state == STATE_VALUE
+    assert got.value == 2.3
+    assert got.release_id in {"rel_dup_a", "rel_dup_b"}
+
+
 def test_same_available_at_with_different_payload_is_ambiguous(tmp_path):
     same = datetime(2026, 10, 20, 10, 0, tzinfo=CST)
     report = load_store([

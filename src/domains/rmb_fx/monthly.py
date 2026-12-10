@@ -135,7 +135,8 @@ class MonthlyReport:
             if datetime.fromisoformat(r["available_at_iso"]) == latest
         ]
         if len(tied) > 1:
-            payloads = {(r["status"], r["value"], r["release_id"]) for r in tied}
+            # 载荷不含 release_id：不同 release 在同一时点给出相同载荷不算歧义
+            payloads = {(r["status"], r["value"]) for r in tied}
             if len(payloads) > 1:
                 raise MonthlyError(
                     "AVAILABLE_AT_AMBIGUOUS",

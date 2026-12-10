@@ -134,6 +134,7 @@ class SafeStore:
         obs: dict[tuple, list] = {}
         rel: dict[str, list] = {}
         signatures: dict[str, tuple] = {}
+        seen_payloads: dict[tuple, tuple] = {}
         for batch in loaded:
             for release in batch.releases.values():
                 sig = _release_signature(release)
@@ -153,9 +154,18 @@ class SafeStore:
                 amount_a = row.get("income_mn", row.get("settlement_mn"))
                 amount_b = row.get("expenditure_mn", row.get("sale_mn"))
                 key = (
-                    row["period_month"], row["item"], str(row["scope"]), row["currency"],
-                    row["release_id"],
+                    batch.object_name, row["period_month"], row["item"], str(row["scope"]),
+                    row["currency"], row["release_id"],
                 )
+                payload = (str(row["status"]), amount_a, amount_b)
+                seen = seen_payloads.get(key)
+                if seen is not None and seen != payload:
+                    raise ViewError(
+                        "SAFE_OBSERVATION_CONFLICT",
+                        f"{batch.object_name} 版本键 {key[1:]} 在同一批次集合中出现不同载荷"
+                        f"（{seen} vs {payload}）",
+                    )
+                seen_payloads[key] = payload
                 obs[key] = [
                     row["period_month"], row["item"], str(row["scope"]), row["currency"],
                     row["release_id"], str(row["status"]), amount_a, amount_b,
@@ -204,10 +214,12 @@ class SafeStore:
                     "income_or_settlement_mn": None, "expenditure_or_sale_mn": None}
         latest = datetime.fromisoformat(rows[0]["available_at_iso"])
         tied = [r for r in rows if datetime.fromisoformat(r["available_at_iso"]) == latest]
-        if len({(r["status"], r["amount_a"], r["amount_b"], r["release_id"]) for r in tied}) > 1:
+        # 载荷不含 release_id：不同 release 在同一时点给出相同载荷不算歧义
+        if len({(r["status"], r["amount_a"], r["amount_b"]) for r in tied}) > 1:
             raise ViewError(
                 "SAFE_AVAILABLE_AT_AMBIGUOUS",
-                f"{object_name}/{item}/{scope}/{currency} {month}: 最新可见时点 {latest.isoformat()} 载荷不一致",
+                f"{object_name}/{item}/{scope}/{currency} {month}: 最新可见时点 {latest.isoformat()} "
+                f"有多个不同载荷（{sorted(r['release_id'] for r in tied)}），不靠选版顺序决定",
             )
         row = rows[0]
         state = {
