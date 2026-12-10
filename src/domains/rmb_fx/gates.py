@@ -19,6 +19,7 @@ from src.domains.rmb_fx.contracts import (
     FxPriceMonthEnd,
     InstrumentKind,
     Layer,
+    MacroObservation,
     OBJECT_LAYERS,
     ObservationStatus,
     QuoteDirection,
@@ -246,6 +247,19 @@ def check_safe_conversion_row(row: SafeFxConversionMonthly) -> SafeFxConversionM
     return row
 
 
+def check_macro_observation_row(row: MacroObservation) -> MacroObservation:
+    """宏观观测行：统计区间有序 + 状态与数值一致。"""
+    check_period(row.period_start, row.period_end)
+    check_status_value_consistency(row.status, row.value)
+    if row.observation_date is not None:
+        if not (row.period_start <= row.observation_date <= row.period_end):
+            raise GateError(
+                "OBSERVATION_DATE_OUT_OF_PERIOD",
+                f"observation_date={row.observation_date} 不在 {row.period_start}~{row.period_end} 内",
+            )
+    return row
+
+
 # --------------------------------------------------------------------------- #
 # 业务键与引用
 # --------------------------------------------------------------------------- #
@@ -313,6 +327,7 @@ __all__ = [
     "check_safe_crossborder_row",
     "check_safe_conversion_row",
     "check_fx_price_row",
+    "check_macro_observation_row",
     "check_business_key_unique",
     "check_references",
     "check_object_layer",
