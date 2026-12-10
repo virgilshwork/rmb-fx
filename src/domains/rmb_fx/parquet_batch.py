@@ -144,6 +144,17 @@ def declared_schema(object_name: str, schema_version: str) -> Mapping[str, str] 
     return SCHEMAS.get(object_name, {}).get(schema_version)
 
 
+# 这四类对象是"观测"，提交前必须带有 release 引用，且每行 release_id 都要有记录
+REQUIRES_RELEASE: frozenset[str] = frozenset(
+    {
+        "macro.observation",
+        "safe.fx_conversion_monthly",
+        "safe.crossborder_monthly",
+        "fx.price_month_end",
+    }
+)
+
+
 class BatchReadError(Exception):
     """读取端错误。code 稳定可断言；message 必须带可定位路径。"""
 
@@ -332,8 +343,10 @@ def publish_parquet_batch(
             f"实际列 {names}/{sql_types} 与 {spec.object_name}@{spec.schema_version} 契约不一致: {mismatched}",
         )
 
-    # 3.6 · 发布元数据引用
-    refs = _collect_release_refs(release_batches)
+    # 3.6 · 发布元数据引用 + 逐行覆盖校验（观测批次提交前必过）
+    refs, known_releases = _collect_release_refs(out, release_batches)
+    if spec.object_name in REQUIRES_RELEASE:
+        _require_release_coverage(spec.object_name, rows, known_releases, out)
 
     # 4 · 发布
     final_dir = out / spec.dataset / spec.batch_id
@@ -404,27 +417,67 @@ def _normalize_sql(sql_type: str | None) -> str | None:
     return sql_type.upper()
 
 
-def _collect_release_refs(release_batches: Sequence[str | Path] | None) -> list[dict]:
+def _collect_release_refs(
+    out: Path, release_batches: Sequence[str | Path] | None
+) -> tuple[list[dict], dict[str, Release]]:
+    """校验同根 release 批次的身份、清单与数据完整性，并读出 release 记录。"""
+
+    def _fail(code: str, message: str):
+        raise PublishError(code, message)
+
     refs: list[dict] = []
+    releases: dict[str, Release] = {}
+    signatures: dict[str, str] = {}
+    root = out.resolve()
+
     for item in release_batches or ():
         base = Path(item)
-        manifest_path = base / MANIFEST_NAME
-        if not manifest_path.is_file():
-            raise PublishError("RELEASE_REF_MISSING", f"release 批次缺少清单: {base}")
-        payload = _load_manifest(base, raise_as=PublishError)
-        if payload.get("object_name") != RELEASE_OBJECT:
-            raise PublishError(
+        # 身份/清单/数据：走与读取端同一套校验（结构、列契约、SHA-256、行数、暂存目录）
+        ref_manifest = read_manifest(base)
+        if ref_manifest.object_name != RELEASE_OBJECT:
+            _fail(
                 "RELEASE_REF_MISMATCH",
-                f"{base} 的 object_name={payload.get('object_name')!r}，不是 {RELEASE_OBJECT}",
+                f"{base} 的 object_name={ref_manifest.object_name!r}，不是 {RELEASE_OBJECT}",
             )
+        if not base.resolve().is_relative_to(root):
+            _fail(
+                "RELEASE_REF_NOT_SAME_ROOT",
+                f"{base} 不在发布根 {root} 下，观测批次只能引用同根 release 批次",
+            )
+        for row in _read_parquet_rows(Path(ref_manifest.data_file)):
+            rel = _release(row, Path(ref_manifest.data_file))
+            if rel.release_id in releases and signatures[rel.release_id] != _release_signature(rel):
+                _fail(
+                    "RELEASE_CONFLICT",
+                    f"{base}: release_id={rel.release_id} 与其他引用的 release 批次内容冲突",
+                )
+            releases[rel.release_id] = rel
+            signatures[rel.release_id] = _release_signature(rel)
         refs.append(
             {
-                "dataset": payload["dataset"],
-                "batch_id": payload["batch_id"],
-                "manifest_sha256": _sha256(manifest_path),
+                "dataset": ref_manifest.dataset,
+                "batch_id": ref_manifest.batch_id,
+                "manifest_sha256": _sha256(base / MANIFEST_NAME),
             }
         )
-    return refs
+    return refs, releases
+
+
+def _require_release_coverage(
+    object_name: str, rows: Sequence[Any], releases: Mapping[str, Release], out: Path
+) -> None:
+    if not releases:
+        raise PublishError(
+            "RELEASE_REF_MISSING",
+            f"{object_name} 批次属于观测，提交前必须引用同根 {RELEASE_OBJECT} 批次（{out}）",
+        )
+    referenced = {getattr(r, "release_id", None) for r in rows}
+    uncovered = sorted(x for x in referenced if x not in releases)
+    if uncovered:
+        raise PublishError(
+            "RELEASE_COVERAGE_MISSING",
+            f"{object_name} 的行引用了未随本批次发布的 release_id: {uncovered}",
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -703,12 +756,14 @@ def load_releases(batch_dir: str | Path) -> dict[str, Release]:
             releases[rel.release_id] = rel
             signatures[rel.release_id] = _release_signature(rel)
 
-    missing = sorted({o.release_id for o in _observations_of(manifest)} - set(releases))
-    if missing:
-        raise BatchReadError(
-            "RELEASE_REF_MISSING",
-            f"{manifest.path}: 观测引用了未随批次发布的 release_id: {missing}",
-        )
+    if manifest.object_name in REQUIRES_RELEASE:
+        rows = _read_parquet_rows(Path(manifest.data_file))
+        missing = sorted({str(r["release_id"]) for r in rows} - set(releases))
+        if missing:
+            raise BatchReadError(
+                "RELEASE_COVERAGE_MISSING",
+                f"{manifest.path}: 批次行引用了未随批次发布的 release_id: {missing}",
+            )
     return releases
 
 
@@ -716,7 +771,6 @@ def _observations_of(manifest: ParquetManifest) -> list[MacroObservation]:
     if manifest.object_name != "macro.observation":
         return []
     return [_observation(r) for r in _read_parquet_rows(Path(manifest.data_file))]
-
 
 def load_replay(batch_dir: str | Path) -> tuple[list[MacroObservation], dict[str, Release]]:
     """从已发布批次还原观测与 release；不读测试 JSON、不猜可用时点。"""

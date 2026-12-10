@@ -107,8 +107,10 @@ def _patch_manifest(batch: Path, **changes) -> None:
 
 
 def _manifest_only(out: Path) -> Path:
-    """发布一个不引用 release 的观测批次，用于清单结构校验测试。"""
-    return publish_observations([macro_row("rel_cpi_v1", 2.3)], out, batch_id="obs-ok").path
+    """发布一个带 release 引用的观测批次，用于清单结构校验测试。"""
+    ref = publish_releases([_release_rows()["rel_cpi_v1"]], out, batch_id="rel-for-manifest")
+    return publish_observations([macro_row("rel_cpi_v1", 2.3)], out, [ref.path],
+                                batch_id="obs-ok").path
 
 
 # --------------------------------------------------------------------------- #
@@ -236,6 +238,11 @@ def test_replay_needs_no_test_json(tmp_path):
 
 def test_missing_release_ref_is_rejected(tmp_path):
     man = _manifest_only(tmp_path / "store")
+    # 发布时已强制引用；这里模拟"清单里引用被抹掉"的坏批次
+    payload = json.loads((man / MANIFEST_NAME).read_text(encoding="utf-8"))
+    payload.pop("release_batches", None)
+    (man / MANIFEST_NAME).write_text(json.dumps(payload), encoding="utf-8")
+
     with pytest.raises(BatchReadError) as exc:
         load_releases(man)
     assert exc.value.code == "RELEASE_REF_MISSING"
@@ -269,7 +276,17 @@ def test_conflicting_release_id_across_refs_is_rejected(tmp_path):
     )
     second = publish_releases([changed], out, batch_id="rel-b")
 
-    obs = publish_observations([macro_row("rel_cpi_v1", 2.3)], out, [first.path, second.path])
+    # 发布端已拦冲突；这里模拟"清单里被塞进第二个引用"的坏批次，验证读取端也拒
+    obs = publish_observations([macro_row("rel_cpi_v1", 2.3)], out, [first.path])
+    payload = json.loads((Path(obs.path) / MANIFEST_NAME).read_text(encoding="utf-8"))
+    payload["release_batches"].append(
+        {
+            "dataset": "core.release",
+            "batch_id": "rel-b",
+            "manifest_sha256": hashlib.sha256((Path(second.path) / MANIFEST_NAME).read_bytes()).hexdigest(),
+        }
+    )
+    (Path(obs.path) / MANIFEST_NAME).write_text(json.dumps(payload), encoding="utf-8")
 
     with pytest.raises(BatchReadError) as exc:
         load_releases(obs.path)
@@ -279,8 +296,10 @@ def test_conflicting_release_id_across_refs_is_rejected(tmp_path):
 def test_naive_available_at_in_data_is_rejected(tmp_path):
     out = tmp_path / "store"
     rel_batch = publish_releases([_release_rows()["rel_safe_202610"]], out)
-    data = Path(rel_batch.data_file)
+    obs = publish_observations([macro_row("rel_safe_202610", 2.0)], out, [rel_batch.path])
 
+    # 发布通过后再篡改 release 数据，验证读取端拒绝（发布端另有同类负向测试）
+    data = Path(rel_batch.data_file)
     con = duckdb.connect()
     try:
         con.execute("CREATE TABLE r AS SELECT * FROM read_parquet(?)", [str(data)])
@@ -293,8 +312,13 @@ def test_naive_available_at_in_data_is_rejected(tmp_path):
     finally:
         con.close()
     _patch_manifest(rel_batch.path, data_sha256=hashlib.sha256(data.read_bytes()).hexdigest(), row_count=1)
+    # 同步更新观测清单里记录的引用哈希，否则会先被 RELEASE_REF_MISMATCH 拦住
+    obs_payload = json.loads((Path(obs.path) / MANIFEST_NAME).read_text(encoding="utf-8"))
+    obs_payload["release_batches"][0]["manifest_sha256"] = hashlib.sha256(
+        (Path(rel_batch.path) / MANIFEST_NAME).read_bytes()
+    ).hexdigest()
+    (Path(obs.path) / MANIFEST_NAME).write_text(json.dumps(obs_payload), encoding="utf-8")
 
-    obs = publish_observations([macro_row("rel_safe_202610", 2.0)], out, [rel_batch.path])
     with pytest.raises(BatchReadError) as exc:
         load_releases(obs.path)
     assert exc.value.code == "TIMESTAMP_NO_OFFSET"
