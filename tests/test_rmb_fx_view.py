@@ -336,6 +336,93 @@ def test_identical_release_across_batches_is_deduped(tmp_path):
 
 
 # --------------------------------------------------------------------------- #
+# 6 · 冻结登记 JSON 复放
+# --------------------------------------------------------------------------- #
+def test_frozen_registry_json_replays_same_result(tmp_path):
+    """用样例登记 JSON 重建 BatchRef，在新 ViewStore 中复放同一组三批次。"""
+    out = tmp_path / "store"
+    dirs = build_three_vintages(out)
+
+    baseline = ViewStore()
+    baseline.load(dirs)
+
+    # 落一份冻结登记（样例 JSON），再从 JSON 重建 BatchRef —— 不用路径自动登记替代
+    refs = register_batches(dirs)
+    registry_path = tmp_path / "sample_batch_registry.json"
+    registry_path.write_text(
+        json.dumps(
+            {
+                "batch_set": "sample_three_vintages_20261210",
+                "object_name": "macro.observation",
+                "batches": [r.to_json() for r in refs],
+            },
+            ensure_ascii=False,
+            indent=1,
+        ),
+        encoding="utf-8",
+    )
+
+    frozen = json.loads(registry_path.read_text(encoding="utf-8"))
+    assert frozen["object_name"] == "macro.observation"
+    rebuilt = tuple(BatchRef(**entry) for entry in frozen["batches"])
+    assert rebuilt == refs
+
+    replay = ViewStore()
+    assert replay.load(rebuilt, batch_dirs=dirs) == 3
+    assert replay.registry == rebuilt
+
+    for as_of, expect in (
+        ("2026-11-01T00:00:00+08:00", None),
+        ("2026-11-10T00:00:00+08:00", ("rel_v1", "reported", 2.3)),
+        ("2026-12-10T00:00:00+08:00", ("rel_v2", "reported", 2.4)),
+        ("2027-01-20T00:00:00+08:00", ("rel_v3", "withdrawn", None)),
+    ):
+        at = datetime.fromisoformat(as_of)
+        assert replay.select_as_of(at) == baseline.select_as_of(at), as_of
+        rows = replay.select_as_of(at)
+        if expect is None:
+            assert rows == []
+        else:
+            assert (rows[0]["release_id"], rows[0]["status"], rows[0]["value"]) == expect
+
+
+def test_registry_identity_mismatch_is_rejected(tmp_path):
+    """错身份：把两个批次的 batch_id 互换，清单哈希仍对得上也应拒绝。"""
+    out = tmp_path / "store"
+    dirs = build_three_vintages(out)
+    refs = register_batches(dirs)
+
+    swapped = (
+        BatchRef(refs[0].dataset, refs[1].batch_id, refs[0].manifest_sha256),
+        BatchRef(refs[1].dataset, refs[0].batch_id, refs[1].manifest_sha256),
+        refs[2],
+    )
+    store = ViewStore()
+    with pytest.raises(ViewError) as exc:
+        store.load(swapped, batch_dirs=dirs)
+    assert exc.value.code == "REGISTRY_IDENTITY_MISMATCH"
+    assert store.count() == {"obs": 0, "release": 0}
+
+
+# --------------------------------------------------------------------------- #
+# 7 · 同版本键不同载荷（正反序）
+# --------------------------------------------------------------------------- #
+def test_same_version_key_different_payload_rejected_in_both_orders(tmp_path):
+    out = tmp_path / "store"
+    r = publish_release(out, _release("rel_pk", datetime(2026, 11, 9, 9, 30, tzinfo=CST)))
+    b1 = publish_obs(out, r, "rel_pk", 2.3, batch_id="obs-pk-1")
+    b2 = publish_obs(out, r, "rel_pk", 9.9, batch_id="obs-pk-2")
+
+    for order in ([b1.path, b2.path], [b2.path, b1.path]):
+        store = ViewStore()
+        with pytest.raises(ViewError) as exc:
+            store.load(order)
+        assert exc.value.code == "OBSERVATION_CONFLICT"
+        assert "rel_pk" in exc.value.message
+        assert store.count() == {"obs": 0, "release": 0}
+
+
+# --------------------------------------------------------------------------- #
 # 5 · 事务内回滚（事务已开始、已有写入之后失败）
 # --------------------------------------------------------------------------- #
 def test_failure_after_writes_rolls_back_without_temp_tables(tmp_path):

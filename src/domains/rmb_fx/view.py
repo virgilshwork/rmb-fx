@@ -176,6 +176,13 @@ class ViewStore:
             if batch_dirs is None or len(batch_dirs) != len(batches):
                 raise ViewError("BATCH_SET_INVALID", "传入 BatchRef 时必须提供等长的 batch_dirs")
             for ref, item in zip(batches, batch_dirs):
+                manifest = read_manifest(item)
+                if manifest.dataset != ref.dataset or manifest.batch_id != ref.batch_id:
+                    raise ViewError(
+                        "REGISTRY_IDENTITY_MISMATCH",
+                        f"{item}: 清单身份 {manifest.dataset}/{manifest.batch_id} "
+                        f"与登记身份 {ref.dataset}/{ref.batch_id} 不一致",
+                    )
                 if ref.manifest_sha256 != _manifest_sha(Path(item)):
                     raise ViewError(
                         "REGISTRY_MISMATCH",
@@ -201,6 +208,7 @@ class ViewStore:
 
     def _merge(self, loaded: Sequence[LoadedBatch]) -> tuple[list[list], dict[str, list]]:
         obs: dict[tuple, list] = {}
+        seen_payloads: dict[tuple, tuple] = {}
         rel: dict[str, list] = {}
         signatures: dict[str, tuple] = {}
 
@@ -225,6 +233,26 @@ class ViewStore:
                     release.raw_sha256,
                 ]
             for row in batch.rows:
+                version_key = (
+                    row["series_id"],
+                    row["period_start"],
+                    row["period_end"],
+                    row["release_id"],
+                )
+                payload = (
+                    row["status"],
+                    row.get("source_locator"),
+                    row.get("value"),
+                    row.get("observation_date"),
+                )
+                seen = seen_payloads.get(version_key)
+                if seen is not None and seen != payload:
+                    raise ViewError(
+                        "OBSERVATION_CONFLICT",
+                        f"观测版本键 {version_key} 在同一批次集合中出现不同载荷"
+                        f"（{seen} vs {payload}）",
+                    )
+                seen_payloads[version_key] = payload
                 key = (
                     row["series_id"],
                     row["period_start"],
