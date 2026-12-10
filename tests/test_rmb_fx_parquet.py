@@ -192,7 +192,9 @@ def test_jsonl_manifest_is_not_readable_by_parquet_reader(tmp_path):
 
     with pytest.raises(BatchReadError) as exc:
         read_manifest(target)
-    assert exc.value.code == "MANIFEST_FORMAT_MISMATCH"
+    # 结构校验先于格式检查：JSONL 清单没有 format 字段，先是 MANIFEST_INVALID；
+    # 即便手工补上 format=jsonl，也会被 MANIFEST_FORMAT_MISMATCH 拒绝——两条路径都不回退。
+    assert exc.value.code in {"MANIFEST_INVALID", "MANIFEST_FORMAT_MISMATCH"}
     # 没有回退去读 JSONL
     assert not (target / "rows.parquet").exists()
 

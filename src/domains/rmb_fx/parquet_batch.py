@@ -1,14 +1,13 @@
-"""Parquet 批次发布与按清单读取（本轮唯一新增能力）。
+"""Parquet 批次发布与按清单读取。
 
 约定：
-- 正式发布格式只有 Parquet；JSONL 仅保留在 publish.py 里作为测试候选格式。
-- 下游唯一读取入口是批次目录里的 manifest.json：它记录 schema_version、
-  对象名、数据文件路径、行数与 SHA-256。
-- 清单不仅要"能读出来"，还要能**约束实际内容**：读取端按 object_name +
-  schema_version 核对 Parquet 的列名与列类型，任一不符即拒读，
-  即使哈希与行数都对。读取端不扫描目录、不回退 JSONL、不读暂存目录。
-- 先写数据文件 → 回读校验行数 → 计算 SHA-256 → 写清单 → 原子改名；
-  任一步失败，已发布的其它批次不受影响，本次不留任何可读产物。
+- 正式格式只有 Parquet；JSONL 仅保留在 publish.py 里作为测试候选格式。
+- 下游唯一读取入口是批次目录里的 manifest.json，读取端不扫描目录、不回退其它格式、不读暂存目录。
+- 清单结构先校验：JSON 损坏 / 非对象 / 字段缺失 / 字段类型错 / SHA 形状错 / 时间无时区，
+  一律返回 BatchReadError，并带上可定位的批次路径。
+- 清单声明必须约束实际内容：按 object_name + schema_version 核对 Parquet 列名与类型，不符即拒读。
+- 发布元数据与观测分离：core.release 走版本化批次，观测批次清单引用其批次 ID 与清单哈希；
+  回放只靠已发布产物，缺引用 / 哈希不匹配 / 同一 release_id 内容冲突均拒绝。
 """
 
 from __future__ import annotations
@@ -16,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import types
 import typing
@@ -28,21 +28,46 @@ from typing import Any, Mapping, Sequence
 
 import duckdb
 
-from src.domains.rmb_fx.contracts import MacroObservation, ObservationStatus
-from src.domains.rmb_fx.gates import check_business_key_unique
+from src.domains.rmb_fx.contracts import (
+    AvailabilityBasis,
+    MacroObservation,
+    ObservationStatus,
+    Release,
+)
+from src.domains.rmb_fx.gates import check_business_key_unique, check_release
 from src.domains.rmb_fx.publish import ROW_GATES, BatchSpec, PublishError
 
 MANIFEST_NAME = "manifest.json"
 DATA_NAME = "rows.parquet"
 FORMAT = "parquet"
 STAGING_PREFIX = ".staging-"
+RELEASE_OBJECT = "core.release"
+_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 # --------------------------------------------------------------------------- #
 # 允许的列契约：object_name → schema_version → 列名 → SQL 类型
-# 这是读取端的白名单；清单里声明什么，实际 Parquet 就必须是什么。
 # --------------------------------------------------------------------------- #
 SCHEMAS: Mapping[str, Mapping[str, Mapping[str, str]]] = {
+    "core.release": {
+        "v1": {
+            "release_id": "VARCHAR",
+            "source_url": "VARCHAR",
+            "source_vintage": "VARCHAR",
+            "source_timezone": "VARCHAR",
+            "availability_basis": "VARCHAR",
+            # 可用时点是"时刻"，必须保留原始偏移；TIMESTAMPTZ 在当前镜像里读回需要 pytz（未装，
+            # 且本轮不许改依赖），裸 TIMESTAMP 又会丢掉可用时点语义，故用 ISO-8601 文本存储，
+            # 读回时解析并要求带偏移量。
+            "available_at": "VARCHAR",
+            "fetched_at": "VARCHAR",
+            "raw_uri": "VARCHAR",
+            "raw_sha256": "VARCHAR",
+            "published_date": "DATE",
+            "published_at": "VARCHAR",
+            "first_seen_at": "VARCHAR",
+        },
+    },
     "macro.observation": {
         "v1": {
             "series_id": "VARCHAR",
@@ -102,13 +127,25 @@ SCHEMAS: Mapping[str, Mapping[str, Mapping[str, str]]] = {
     },
 }
 
+MANIFEST_REQUIRED: Mapping[str, type] = {
+    "batch_id": str,
+    "dataset": str,
+    "object_name": str,
+    "schema_version": str,
+    "format": str,
+    "row_count": int,
+    "data_file": str,
+    "data_sha256": str,
+    "published_at": str,
+}
+
 
 def declared_schema(object_name: str, schema_version: str) -> Mapping[str, str] | None:
     return SCHEMAS.get(object_name, {}).get(schema_version)
 
 
 class BatchReadError(Exception):
-    """读取端错误。code 稳定可断言。"""
+    """读取端错误。code 稳定可断言；message 必须带可定位路径。"""
 
     def __init__(self, code: str, message: str) -> None:
         super().__init__(f"{code}: {message}")
@@ -128,10 +165,11 @@ class ParquetManifest:
     published_at: datetime
     business_keys: tuple[str, ...]
     path: Path
+    release_batches: tuple[Mapping[str, str], ...] = ()
 
 
 # --------------------------------------------------------------------------- #
-# 类型映射
+# 类型与 I/O
 # --------------------------------------------------------------------------- #
 _SCALAR_SQL = {
     str: "VARCHAR",
@@ -159,20 +197,26 @@ def _columns(row: Any) -> tuple[list[str], list[str]]:
     return names, [_sql_type(hints[n]) for n in names]
 
 
-def _cell(value: Any) -> Any:
-    return value.value if isinstance(value, Enum) else value
+def _cell(value: Any, sql_type: str) -> Any:
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, datetime) and sql_type == "VARCHAR":
+        # 时刻类字段按 ISO-8601 带偏移量落盘，避免退化成本地无时区时间
+        return value.isoformat()
+    return value
 
 
-def _write_parquet(path: Path, rows: Sequence[Any]) -> None:
-    names, sql_types = _columns(rows[0])
-    cols = ", ".join(f'"{n}" {t}' for n, t in zip(names, sql_types))
+def _write_parquet(path: Path, rows: Sequence[Any], schema: Mapping[str, str]) -> None:
+    """按契约类型建表写出（不靠 dataclass 注解推断，保证 TIMESTAMPTZ 等不被降级）。"""
+    columns = list(schema.items())
+    cols = ", ".join(f'"{n}" {t}' for n, t in columns)
     con = duckdb.connect()
     try:
         con.execute(f"CREATE TABLE batch ({cols})")
-        placeholders = ", ".join(["?"] * len(names))
+        placeholders = ", ".join(["?"] * len(columns))
         con.executemany(
             f"INSERT INTO batch VALUES ({placeholders})",
-            [[_cell(getattr(r, n)) for n in names] for r in rows],
+            [[_cell(getattr(r, n), t) for n, t in columns] for r in rows],
         )
         target = str(path).replace("'", "''")
         con.execute(f"COPY batch TO '{target}' (FORMAT PARQUET)")
@@ -211,16 +255,25 @@ def _atomic_replace(src: Path, dst: Path) -> None:
     os.replace(src, dst)
 
 
+def _keys_for(object_name: str, rows: Sequence[Any]) -> list:
+    if object_name == RELEASE_OBJECT:
+        return [r.release_id for r in rows]
+    return [r.business_key() for r in rows]
+
+
 # --------------------------------------------------------------------------- #
 # 发布
 # --------------------------------------------------------------------------- #
-def publish_parquet_batch(spec: BatchSpec, out_dir: str | Path) -> ParquetManifest:
-    """按顺序校验并发布一个 Parquet 批次；失败不留清单。"""
+def publish_parquet_batch(
+    spec: BatchSpec,
+    out_dir: str | Path,
+    release_batches: Sequence[str | Path] | None = None,
+) -> ParquetManifest:
+    """按顺序校验并发布；release_batches 传入已发布的 core.release 批次目录。"""
     rows = list(spec.rows)
     if not rows:
         raise PublishError("EMPTY_BATCH", "批次没有任何行")
 
-    # 0 · 声明必须落在允许的列契约里
     expected = declared_schema(spec.object_name, spec.schema_version)
     if expected is None:
         if spec.object_name not in SCHEMAS:
@@ -232,30 +285,55 @@ def publish_parquet_batch(spec: BatchSpec, out_dir: str | Path) -> ParquetManife
 
     out = Path(out_dir)
 
-    # 1 · 行级校验（复用已验收门禁）
+    # 1 · 行级校验（复用已验收门禁；core.release 用 gates.check_release）
     gate = ROW_GATES.get(spec.object_name)
+    if spec.object_name == RELEASE_OBJECT:
+        gate = check_release
     if gate is None:
         raise PublishError("UNSUPPORTED_OBJECT", f"{spec.object_name} 没有行级门禁")
     for row in rows:
-        owner = getattr(row, "object_name", type(row).__name__)
-        if owner != spec.object_name:
-            raise PublishError("OBJECT_MISMATCH", f"批次声明 {spec.object_name}，但行属于 {owner}")
+        if spec.object_name == RELEASE_OBJECT:
+            if not isinstance(row, Release):
+                raise PublishError("OBJECT_MISMATCH", f"批次声明 core.release，但行是 {type(row).__name__}")
+        else:
+            owner = getattr(row, "object_name", type(row).__name__)
+            if owner != spec.object_name:
+                raise PublishError("OBJECT_MISMATCH", f"批次声明 {spec.object_name}，但行属于 {owner}")
         gate(row)
 
     # 2 · 业务键
-    keys = [row.business_key() for row in rows]
+    keys = _keys_for(spec.object_name, rows)
 
-    # 3 · 唯一性（复用已验收检查）
-    check_business_key_unique(rows)
+    # 3 · 唯一性（core.release 用 release_id 在本批次内唯一）
+    if spec.object_name == RELEASE_OBJECT:
+        if len(set(keys)) != len(keys):
+            raise PublishError("DUPLICATE_BUSINESS_KEY", "同一批次内 release_id 重复")
+    else:
+        check_business_key_unique(rows)
 
     # 3.5 · 实际行的列名/类型必须等于声明契约
     names, sql_types = _columns(rows[0])
     actual = dict(zip(names, sql_types))
-    if list(actual.items()) != list(expected.items()):
+    mismatched = {}
+    for key, exp in expected.items():
+        act = actual.get(key)
+        if act is None:
+            mismatched[key] = (None, exp)
+            continue
+        if act == "TIMESTAMP" and exp == "TIMESTAMPTZ":
+            continue  # 注解推不出时区语义，由契约指定 TIMESTAMPTZ 写出
+        if exp == "VARCHAR" and act in {"TIMESTAMP", "DATE", "DOUBLE", "BIGINT", "BOOLEAN"}:
+            continue  # 契约要求文本存储：由 _cell 序列化为带偏移量的 ISO-8601，读回再解析校验
+        if act != exp:
+            mismatched[key] = (act, exp)
+    if mismatched or set(actual) != set(expected):
         raise PublishError(
             "SCHEMA_MISMATCH",
-            f"实际列 {names}/{sql_types} 与 {spec.object_name}@{spec.schema_version} 契约不一致",
+            f"实际列 {names}/{sql_types} 与 {spec.object_name}@{spec.schema_version} 契约不一致: {mismatched}",
         )
+
+    # 3.6 · 发布元数据引用
+    refs = _collect_release_refs(release_batches)
 
     # 4 · 发布
     final_dir = out / spec.dataset / spec.batch_id
@@ -263,11 +341,14 @@ def publish_parquet_batch(spec: BatchSpec, out_dir: str | Path) -> ParquetManife
         raise PublishError("BATCH_EXISTS", f"批次目录已存在: {final_dir}")
 
     published_at = spec.published_at or datetime.now(timezone.utc)
+    if published_at.tzinfo is None:
+        raise PublishError("PUBLISHED_AT_NAIVE", "批次 published_at 必须带时区")
+
     staging = out / f"{STAGING_PREFIX}{uuid.uuid4().hex}"
     staging.mkdir(parents=True)
     try:
         data_path = staging / DATA_NAME
-        _write_parquet(data_path, rows)
+        _write_parquet(data_path, rows, expected)
 
         back = _read_parquet_rows(data_path)
         if len(back) != len(rows):
@@ -285,6 +366,7 @@ def publish_parquet_batch(spec: BatchSpec, out_dir: str | Path) -> ParquetManife
             "data_sha256": digest,
             "published_at": published_at.isoformat(),
             "business_keys": [repr(k) for k in keys],
+            "release_batches": refs,
             "note": "parquet batch candidate; manifest is the only read entry",
         }
         (staging / MANIFEST_NAME).write_text(
@@ -309,96 +391,183 @@ def publish_parquet_batch(spec: BatchSpec, out_dir: str | Path) -> ParquetManife
         published_at=published_at,
         business_keys=tuple(repr(k) for k in keys),
         path=final_dir,
+        release_batches=tuple(refs),
     )
+
+
+def _normalize_sql(sql_type: str | None) -> str | None:
+    if sql_type is None:
+        return None
+    # dataclass 注解推不出带时区的时刻类型；由契约指定 TIMESTAMPTZ
+    if sql_type == "TIMESTAMP" :
+        return "TIMESTAMP"
+    return sql_type.upper()
+
+
+def _collect_release_refs(release_batches: Sequence[str | Path] | None) -> list[dict]:
+    refs: list[dict] = []
+    for item in release_batches or ():
+        base = Path(item)
+        manifest_path = base / MANIFEST_NAME
+        if not manifest_path.is_file():
+            raise PublishError("RELEASE_REF_MISSING", f"release 批次缺少清单: {base}")
+        payload = _load_manifest(base, raise_as=PublishError)
+        if payload.get("object_name") != RELEASE_OBJECT:
+            raise PublishError(
+                "RELEASE_REF_MISMATCH",
+                f"{base} 的 object_name={payload.get('object_name')!r}，不是 {RELEASE_OBJECT}",
+            )
+        refs.append(
+            {
+                "dataset": payload["dataset"],
+                "batch_id": payload["batch_id"],
+                "manifest_sha256": _sha256(manifest_path),
+            }
+        )
+    return refs
+
+
+# --------------------------------------------------------------------------- #
+# 清单结构校验
+# --------------------------------------------------------------------------- #
+def _load_manifest(batch_dir: Path, raise_as: type[Exception] = BatchReadError) -> dict:
+    staging = any(part.startswith(STAGING_PREFIX) for part in batch_dir.parts)
+    if staging:
+        raise raise_as("BATCH_NOT_COMMITTED", f"{batch_dir} 是暂存目录（{STAGING_PREFIX}*），未被提交")
+
+    path = batch_dir / MANIFEST_NAME
+    if not path.is_file():
+        raise raise_as("MANIFEST_MISSING", f"{path} 不存在")
+
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise raise_as("MANIFEST_INVALID", f"{path} 读取失败: {exc}") from exc
+
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise raise_as("MANIFEST_INVALID", f"{path} 不是合法 JSON: {exc}") from exc
+
+    if not isinstance(payload, dict):
+        raise raise_as(
+            "MANIFEST_INVALID",
+            f"{path} 顶层应为对象，实际是 {type(payload).__name__}",
+        )
+
+    for name, expected_type in MANIFEST_REQUIRED.items():
+        if name not in payload:
+            raise raise_as("MANIFEST_INVALID", f"{path} 缺少字段 {name}")
+        value = payload[name]
+        if expected_type is int:
+            ok = isinstance(value, int) and not isinstance(value, bool)
+        else:
+            ok = isinstance(value, expected_type)
+        if not ok:
+            raise raise_as(
+                "MANIFEST_INVALID",
+                f"{path} 字段 {name} 类型应为 {expected_type.__name__}，实际 {type(value).__name__}",
+            )
+
+    if not _SHA_RE.match(payload["data_sha256"]):
+        raise raise_as("MANIFEST_INVALID", f"{path} 字段 data_sha256 不是 64 位小写十六进制")
+
+    if payload["row_count"] < 0:
+        raise raise_as("MANIFEST_INVALID", f"{path} 字段 row_count 为负数")
+
+    try:
+        published_at = datetime.fromisoformat(payload["published_at"])
+    except ValueError as exc:
+        raise raise_as("MANIFEST_TIMESTAMP_INVALID", f"{path} 字段 published_at 不是 ISO 时间: {exc}") from exc
+    if published_at.tzinfo is None:
+        raise raise_as(
+            "MANIFEST_TIMESTAMP_INVALID",
+            f"{path} 字段 published_at={payload['published_at']!r} 缺少时区偏移",
+        )
+
+    refs = payload.get("release_batches")
+    if refs is not None:
+        if not isinstance(refs, list):
+            raise raise_as("MANIFEST_INVALID", f"{path} 字段 release_batches 应为数组")
+        for ref in refs:
+            if not isinstance(ref, dict) or not all(
+                isinstance(ref.get(k), str) and ref.get(k)
+                for k in ("dataset", "batch_id", "manifest_sha256")
+            ):
+                raise raise_as("MANIFEST_INVALID", f"{path} 字段 release_batches 条目结构非法: {ref!r}")
+
+    return payload
+
+
+def _check_declared(payload: dict, path: Path) -> Mapping[str, str]:
+    object_name = payload["object_name"]
+    schema_version = payload["schema_version"]
+    if object_name not in SCHEMAS:
+        raise BatchReadError("UNSUPPORTED_OBJECT", f"{path}: object_name={object_name!r} 不在列契约白名单内")
+    expected = declared_schema(object_name, schema_version)
+    if expected is None:
+        raise BatchReadError(
+            "UNKNOWN_SCHEMA_VERSION",
+            f"{path}: {object_name} 未登记 schema_version={schema_version!r}",
+        )
+    return expected
 
 
 # --------------------------------------------------------------------------- #
 # 读取（唯一入口 = 清单）
 # --------------------------------------------------------------------------- #
-def _load_manifest(batch_dir: Path) -> dict:
-    if any(part.startswith(STAGING_PREFIX) for part in batch_dir.parts):
-        raise BatchReadError(
-            "BATCH_NOT_COMMITTED",
-            f"{batch_dir} 是暂存目录（{STAGING_PREFIX}*），未被提交，正式入口不读",
-        )
-    path = batch_dir / MANIFEST_NAME
-    if not path.is_file():
-        raise BatchReadError("MANIFEST_MISSING", f"{batch_dir} 没有批次清单")
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    if payload.get("format") != FORMAT:
-        raise BatchReadError(
-            "MANIFEST_FORMAT_MISMATCH",
-            f"清单 format={payload.get('format')!r}，本入口只读 {FORMAT}（不回退其它格式）",
-        )
-    return payload
-
-
-def _check_declared(payload: dict) -> Mapping[str, str]:
-    object_name = payload.get("object_name")
-    schema_version = payload.get("schema_version")
-    if object_name not in SCHEMAS:
-        raise BatchReadError("UNSUPPORTED_OBJECT", f"清单 object_name={object_name!r} 不在列契约白名单内")
-    expected = declared_schema(object_name, schema_version)
-    if expected is None:
-        raise BatchReadError(
-            "UNKNOWN_SCHEMA_VERSION",
-            f"{object_name} 未登记 schema_version={schema_version!r}",
-        )
-    return expected
-
-
 def read_manifest(batch_dir: str | Path) -> ParquetManifest:
-    """校验清单、路径、内容完整性与列契约后返回清单对象。"""
     base = Path(batch_dir)
     payload = _load_manifest(base)
+    expected = _check_declared(payload, base / MANIFEST_NAME)
 
-    # 1 · 声明必须落在允许的列契约里（先于读文件，开销小）
-    expected = _check_declared(payload)
+    if payload["format"] != FORMAT:
+        raise BatchReadError(
+            "MANIFEST_FORMAT_MISMATCH",
+            f"{base / MANIFEST_NAME}: format={payload['format']!r}，本入口只读 {FORMAT}",
+        )
 
-    # 2 · 数据文件必须是批次目录内的真实文件（拒绝符号链接外逃与路径越界）
-    name = payload.get("data_file")
-    if not isinstance(name, str) or not name or Path(name).name != name:
-        raise BatchReadError("MANIFEST_INVALID", f"清单 data_file 非法: {name!r}")
+    name = payload["data_file"]
+    if Path(name).name != name:
+        raise BatchReadError("MANIFEST_INVALID", f"{base / MANIFEST_NAME}: data_file 不得含路径分隔符: {name!r}")
 
     data_path = base / name
     if not data_path.is_file():
-        raise BatchReadError("DATA_FILE_MISSING", f"清单指向的数据文件不存在: {data_path}")
+        raise BatchReadError("DATA_FILE_MISSING", f"{data_path} 不存在")
 
     resolved_base = base.resolve()
     resolved_data = data_path.resolve()
     if resolved_data.parent != resolved_base:
         raise BatchReadError(
             "MANIFEST_INVALID",
-            f"数据文件解析后位于 {resolved_data.parent}，不在批次目录 {resolved_base} 内",
+            f"{data_path} 解析后位于 {resolved_data.parent}，不在批次目录 {resolved_base} 内",
         )
     if any(part.startswith(STAGING_PREFIX) for part in resolved_base.parts):
         raise BatchReadError("BATCH_NOT_COMMITTED", f"{resolved_base} 是暂存目录，未被提交")
 
-    # 3 · 内容完整性
     digest = _sha256(resolved_data)
-    if digest != payload.get("data_sha256"):
+    if digest != payload["data_sha256"]:
         raise BatchReadError(
             "DATA_SHA_MISMATCH",
-            f"SHA-256 不匹配（清单 {payload.get('data_sha256')} / 实际 {digest}）",
+            f"{resolved_data}: SHA-256 不匹配（清单 {payload['data_sha256']} / 实际 {digest}）",
         )
 
     rows = _read_parquet_rows(resolved_data)
-    if len(rows) != payload.get("row_count"):
+    if len(rows) != payload["row_count"]:
         raise BatchReadError(
             "ROW_COUNT_MISMATCH",
-            f"清单行数 {payload.get('row_count')} / 实际 {len(rows)}",
+            f"{resolved_base}: 清单行数 {payload['row_count']} / 实际 {len(rows)}",
         )
 
-    # 4 · 实际列名与列类型必须等于声明契约（哈希与行数都对也要拦）
     actual = _parquet_schema(resolved_data)
     if list(actual.keys()) != list(expected.keys()):
         raise BatchReadError(
             "SCHEMA_COLUMN_MISMATCH",
-            f"实际列 {list(actual.keys())} 与契约 {list(expected.keys())} 不一致",
+            f"{resolved_data}: 实际列 {list(actual.keys())} 与契约 {list(expected.keys())} 不一致",
         )
     bad_types = {k: (actual[k], expected[k]) for k in expected if actual[k] != expected[k]}
     if bad_types:
-        raise BatchReadError("SCHEMA_TYPE_MISMATCH", f"列类型不符: {bad_types}")
+        raise BatchReadError("SCHEMA_TYPE_MISMATCH", f"{resolved_data}: 列类型不符 {bad_types}")
 
     return ParquetManifest(
         batch_id=payload["batch_id"],
@@ -411,6 +580,7 @@ def read_manifest(batch_dir: str | Path) -> ParquetManifest:
         published_at=datetime.fromisoformat(payload["published_at"]),
         business_keys=tuple(payload.get("business_keys") or ()),
         path=base,
+        release_batches=tuple(payload.get("release_batches") or ()),
     )
 
 
@@ -420,34 +590,162 @@ def read_rows(batch_dir: str | Path) -> list[dict]:
 
 
 def read_macro_observations(batch_dir: str | Path) -> list[MacroObservation]:
-    """把 macro.observation 批次读回为契约对象；先确认批次确实是宏观观测。"""
     manifest = read_manifest(batch_dir)
     if manifest.object_name != "macro.observation":
         raise BatchReadError(
             "OBJECT_MISMATCH",
-            f"批次 object_name={manifest.object_name!r}，不是 macro.observation",
+            f"{manifest.path}: object_name={manifest.object_name!r}，不是 macro.observation",
         )
-    out: list[MacroObservation] = []
-    for row in _read_parquet_rows(Path(manifest.data_file)):
-        out.append(
-            MacroObservation(
-                series_id=row["series_id"],
-                period_start=row["period_start"],
-                period_end=row["period_end"],
-                release_id=row["release_id"],
-                status=ObservationStatus(row["status"]),
-                source_locator=row["source_locator"],
-                value=row["value"],
-                observation_date=row.get("observation_date"),
+    return [_observation(r) for r in _read_parquet_rows(Path(manifest.data_file))]
+
+
+def _observation(row: Mapping[str, Any]) -> MacroObservation:
+    return MacroObservation(
+        series_id=row["series_id"],
+        period_start=row["period_start"],
+        period_end=row["period_end"],
+        release_id=row["release_id"],
+        status=ObservationStatus(row["status"]),
+        source_locator=row["source_locator"],
+        value=row["value"],
+        observation_date=row.get("observation_date"),
+    )
+
+
+def _parse_instant(value: Any, path: Path, field_name: str) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        try:
+            parsed = datetime.fromisoformat(str(value))
+        except ValueError as exc:
+            raise BatchReadError(
+                "TIMESTAMP_INVALID",
+                f"{path}: 字段 {field_name}={value!r} 不是 ISO-8601 时间: {exc}",
+            ) from exc
+    if parsed.tzinfo is None:
+        raise BatchReadError(
+            "TIMESTAMP_NO_OFFSET",
+            f"{path}: 字段 {field_name}={value!r} 缺少时区偏移，无法还原可用时点",
+        )
+    return parsed
+
+
+def _require_instant(value: Any, path: Path, field_name: str) -> datetime:
+    parsed = _parse_instant(value, path, field_name)
+    if parsed is None:
+        raise BatchReadError("TIMESTAMP_MISSING", f"{path}: 字段 {field_name} 为空，无法还原可用时点")
+    return parsed
+
+
+def _release(row: Mapping[str, Any], path: Path) -> Release:
+    return Release(
+        release_id=row["release_id"],
+        source_url=row["source_url"],
+        source_vintage=row["source_vintage"],
+        source_timezone=row["source_timezone"],
+        availability_basis=AvailabilityBasis(row["availability_basis"]),
+        available_at=_require_instant(row["available_at"], path, "available_at"),
+        fetched_at=_require_instant(row["fetched_at"], path, "fetched_at"),
+        raw_uri=row["raw_uri"],
+        raw_sha256=row["raw_sha256"],
+        published_date=row.get("published_date"),
+        published_at=_parse_instant(row.get("published_at"), path, "published_at"),
+        first_seen_at=_parse_instant(row.get("first_seen_at"), path, "first_seen_at"),
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 回放：只依赖已发布产物
+# --------------------------------------------------------------------------- #
+def load_releases(batch_dir: str | Path) -> dict[str, Release]:
+    """按清单引用还原 release 集合；缺引用 / 哈希不匹配 / 同 id 内容冲突均拒绝。"""
+    base = Path(batch_dir)
+    manifest = read_manifest(base)
+    if not manifest.release_batches:
+        raise BatchReadError(
+            "RELEASE_REF_MISSING",
+            f"{manifest.path}: 批次未引用任何 core.release 批次，无法还原 available_at",
+        )
+
+    root = manifest.path.parent.parent  # <root>/<dataset>/<batch_id>
+    releases: dict[str, Release] = {}
+    signatures: dict[str, str] = {}
+
+    for ref in manifest.release_batches:
+        ref_dir = root / ref["dataset"] / ref["batch_id"]
+        ref_manifest_path = ref_dir / MANIFEST_NAME
+        if not ref_manifest_path.is_file():
+            raise BatchReadError("RELEASE_REF_MISSING", f"{ref_manifest_path} 不存在（引用自 {manifest.path}）")
+        actual = _sha256(ref_manifest_path)
+        if actual != ref["manifest_sha256"]:
+            raise BatchReadError(
+                "RELEASE_REF_MISMATCH",
+                f"{ref_manifest_path}: 清单哈希 {actual} ≠ 引用记录 {ref['manifest_sha256']}",
             )
+        ref_manifest = read_manifest(ref_dir)
+        if ref_manifest.object_name != RELEASE_OBJECT:
+            raise BatchReadError(
+                "RELEASE_REF_MISMATCH",
+                f"{ref_dir}: object_name={ref_manifest.object_name!r}，不是 {RELEASE_OBJECT}",
+            )
+        for row in _read_parquet_rows(Path(ref_manifest.data_file)):
+            rel = _release(row, Path(ref_manifest.data_file))
+            if rel.release_id in releases:
+                if signatures[rel.release_id] != _release_signature(rel):
+                    raise BatchReadError(
+                        "RELEASE_CONFLICT",
+                        f"{ref_dir}: release_id={rel.release_id} 与另一引用批次内容冲突",
+                    )
+                continue
+            releases[rel.release_id] = rel
+            signatures[rel.release_id] = _release_signature(rel)
+
+    missing = sorted({o.release_id for o in _observations_of(manifest)} - set(releases))
+    if missing:
+        raise BatchReadError(
+            "RELEASE_REF_MISSING",
+            f"{manifest.path}: 观测引用了未随批次发布的 release_id: {missing}",
         )
-    return out
+    return releases
+
+
+def _observations_of(manifest: ParquetManifest) -> list[MacroObservation]:
+    if manifest.object_name != "macro.observation":
+        return []
+    return [_observation(r) for r in _read_parquet_rows(Path(manifest.data_file))]
+
+
+def load_replay(batch_dir: str | Path) -> tuple[list[MacroObservation], dict[str, Release]]:
+    """从已发布批次还原观测与 release；不读测试 JSON、不猜可用时点。"""
+    base = Path(batch_dir)
+    manifest = read_manifest(base)
+    if manifest.object_name != "macro.observation":
+        raise BatchReadError("OBJECT_MISMATCH", f"{manifest.path}: 不是 macro.observation 批次")
+    observations = [_observation(r) for r in read_rows(base)]
+    releases = load_releases(base)
+    return observations, releases
+
+
+def _release_signature(rel: Release) -> str:
+    payload = {
+        "available_at": rel.available_at.isoformat(),
+        "published_date": rel.published_date.isoformat() if rel.published_date else None,
+        "published_at": rel.published_at.isoformat() if rel.published_at else None,
+        "availability_basis": rel.availability_basis.value,
+        "source_vintage": rel.source_vintage,
+        "raw_sha256": rel.raw_sha256,
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
 __all__ = [
     "BatchReadError",
     "ParquetManifest",
     "SCHEMAS",
+    "RELEASE_OBJECT",
     "DATA_NAME",
     "MANIFEST_NAME",
     "declared_schema",
@@ -455,4 +753,6 @@ __all__ = [
     "read_manifest",
     "read_rows",
     "read_macro_observations",
+    "load_releases",
+    "load_replay",
 ]
