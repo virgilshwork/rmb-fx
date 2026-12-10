@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from src.domains.rmb_fx.gates import (
+    check_calendar_row,
     check_business_key_unique,
     check_fx_price_row,
     check_macro_observation_row,
@@ -47,6 +48,7 @@ ROW_GATES: Mapping[str, Callable[[Any], Any]] = {
     "safe.crossborder_monthly": check_safe_crossborder_row,
     "safe.fx_conversion_monthly": check_safe_conversion_row,
     "fx.price_month_end": check_fx_price_row,
+    "ref.trading_calendar": check_calendar_row,
     "macro.observation": check_macro_observation_row,
 }
 

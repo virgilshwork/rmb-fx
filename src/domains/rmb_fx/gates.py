@@ -27,6 +27,7 @@ from src.domains.rmb_fx.contracts import (
     SafeCrossborderMonthly,
     SafeFxConversionMonthly,
     Scope,
+    TradingCalendarEntry,
 )
 
 
@@ -174,6 +175,23 @@ def check_safe_double_column(
             "INCONSISTENT_PAIR",
             f"{labels} 在 {status.value} 状态下双侧必须为空（first={first!r}, second={second!r}）",
         )
+
+
+# --------------------------------------------------------------------------- #
+# 日历行：日期必须落在该版本声明的覆盖窗口内
+# --------------------------------------------------------------------------- #
+def check_calendar_row(row: TradingCalendarEntry) -> TradingCalendarEntry:
+    """交易日历行：文本口径齐全，且日历日期必须在覆盖窗口内。"""
+    _require_text(row.calendar_version, "calendar_version")
+    _require_text(row.series_id, "series_id")
+    _require_text(row.basis, "basis")
+    if not (row.coverage_start <= row.calendar_date <= row.coverage_end):
+        raise GateError(
+            "CALENDAR_OUT_OF_COVERAGE",
+            f"{row.calendar_version}/{row.series_id}: 日期 {row.calendar_date} "
+            f"不在覆盖窗口 {row.coverage_start}..{row.coverage_end} 内",
+        )
+    return row
 
 
 # --------------------------------------------------------------------------- #
@@ -326,6 +344,7 @@ __all__ = [
     "check_safe_double_column",
     "check_safe_crossborder_row",
     "check_safe_conversion_row",
+    "check_calendar_row",
     "check_fx_price_row",
     "check_macro_observation_row",
     "check_business_key_unique",

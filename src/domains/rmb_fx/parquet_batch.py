@@ -125,6 +125,17 @@ SCHEMAS: Mapping[str, Mapping[str, Mapping[str, str]]] = {
             "official_mom_pct": "DOUBLE",
         },
     },
+    "ref.trading_calendar": {
+        "v1": {
+            "calendar_version": "VARCHAR",
+            "series_id": "VARCHAR",
+            "calendar_date": "DATE",
+            "expected_value": "BOOLEAN",
+            "basis": "VARCHAR",
+            "coverage_start": "DATE",
+            "coverage_end": "DATE",
+        },
+    },
 }
 
 MANIFEST_REQUIRED: Mapping[str, type] = {
