@@ -215,3 +215,22 @@ def test_official_mom_only_for_index_level():
     with pytest.raises(GateError) as exc:
         check_fx_price_row(row)
     assert exc.value.code == "FX_KIND_CONFLICT"
+
+
+def test_index_level_rejects_time_basis():
+    """指数口径不得携带双边收盘口径（T2 行级门禁收紧）。"""
+    row = FxPriceMonthEnd(
+        series_id="cfets_rmb_index",
+        report_month=date(2026, 10, 1),
+        release_id="r1",
+        instrument_kind=InstrumentKind.INDEX_LEVEL,
+        observed_date=date(2026, 10, 30),
+        value=103.77,
+        status=ObservationStatus.REPORTED,
+        source_locator="announcement",
+        time_basis="16:30 CST closing",
+        official_mom_pct=0.55,
+    )
+    with pytest.raises(GateError) as exc:
+        check_fx_price_row(row)
+    assert exc.value.code == "FX_KIND_CONFLICT"

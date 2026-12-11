@@ -215,6 +215,10 @@ def check_fx_price_row(row: FxPriceMonthEnd) -> FxPriceMonthEnd:
             raise GateError(
                 "FX_KIND_CONFLICT", "index_level 不得携带 quote_direction（篮子指数不是双边汇率）"
             )
+        if row.time_basis is not None:
+            raise GateError(
+                "FX_KIND_CONFLICT", "index_level 不得携带双边收盘 time_basis"
+            )
     else:
         if row.quote_direction is None:
             raise GateError("FX_KIND_CONFLICT", "bilateral_rate 必须有 quote_direction")
