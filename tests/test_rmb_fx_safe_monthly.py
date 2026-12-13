@@ -309,3 +309,250 @@ def test_macro_object_is_rejected_by_safe_store(tmp_path):
     with pytest.raises(ViewError) as exc2:
         macro_store.load([cb])
     assert exc2.value.code == "VIEW_SCOPE_UNSUPPORTED"
+
+
+# --------------------------------------------------------------------------- #
+# 5 · 净额派生与两期净额变动（round-01 新增）
+# --------------------------------------------------------------------------- #
+SEP = date(2026, 9, 1)
+
+
+def _publish_cb_status(out, *, rid, available_at, rows, status=ObservationStatus.REPORTED):
+    rel = publish_parquet_batch(
+        BatchSpec(batch_id=f"rel-{rid}", dataset="core.release", object_name="core.release",
+                  schema_version="v1", rows=[_release(rid, available_at)],
+                  published_at=datetime(2026, 12, 10, 9, 0, tzinfo=CST)), out)
+    payload = [
+        SafeCrossborderMonthly(
+            period_month=m, item=i, currency=c, scope=s, release_id=rid,
+            income_mn=income, expenditure_mn=expenditure,
+            status=status, source_locator=f"sheet!{i}",
+        )
+        for (m, i, c, s, income, expenditure) in rows
+    ]
+    return publish_parquet_batch(
+        BatchSpec(batch_id=f"obs-{rid}", dataset="safe.crossborder_monthly",
+                  object_name="safe.crossborder_monthly", schema_version="v1", rows=payload,
+                  published_at=datetime(2026, 12, 10, 9, 5, tzinfo=CST)),
+        out, release_batches=[rel.path]).path
+
+
+def test_monthly_net_anchor_values_for_conversion_and_crossborder(tmp_path):
+    from src.domains.rmb_fx import safe_view as safe_view_mod
+
+    store = make_store([
+        publish_conversion(
+            tmp_path / "fx", rid="rel_net_fx",
+            available_at=datetime(2026, 10, 20, 9, 0, tzinfo=CST),
+            rows=[(OCT, "total", Scope.ALL, "CNY", 1816200.0, 1446500.0)]),
+        publish_crossborder(
+            tmp_path / "cb", rid="rel_net_cb",
+            available_at=datetime(2026, 10, 20, 9, 0, tzinfo=CST),
+            rows=[(OCT, "total", "CNY", "customer", 5133000.0, 4616000.0)]),
+    ])
+
+    fx = store.monthly_net(CONVERSION, OCT, item="total", scope="all", currency="CNY")
+    assert fx["net_status"] == "ok"
+    assert fx["metric_name"] == "net_conversion_mn"
+    assert fx["net_source"] == "computed:safe.fx_conversion_monthly"
+    assert fx["net_mn"] == 369700.0            # 1816200 - 1446500
+    assert fx["blocker_code"] is None
+
+    cb = store.monthly_net(CROSSBORDER, OCT, item="total", scope="customer", currency="CNY")
+    assert cb["net_status"] == "ok"
+    assert cb["metric_name"] == "net_crossborder_mn"
+    assert cb["net_source"] == "computed:safe.crossborder_monthly"
+    assert cb["net_mn"] == 517000.0            # 5133000 - 4616000
+
+    for name in (
+        "CODE_SAFE_OBSERVATION_MISSING", "CODE_SAFE_OBSERVATION_WITHDRAWN",
+        "CODE_SAFE_OBSERVATION_SUPPRESSED", "CODE_SAFE_PAIR_INCOMPLETE",
+        "CODE_SAFE_BASE_OBSERVATION_MISSING", "CODE_SAFE_BASE_MONTH_INVALID",
+    ):
+        assert name in safe_view_mod.__all__, name
+        assert getattr(safe_view_mod, name) == name[5:]
+
+
+def test_monthly_net_blocks_missing_withdrawn_suppressed_and_incomplete_pair(tmp_path):
+    store = make_store([
+        _publish_cb_status(tmp_path / "a", rid="rel_wd_val",
+                           available_at=datetime(2026, 10, 20, 9, 0, tzinfo=CST),
+                           rows=[(OCT, "wd_item", "CNY", "customer", 800.0, 300.0)]),
+        _publish_cb_status(tmp_path / "b", rid="rel_wd_out",
+                           available_at=datetime(2026, 10, 25, 9, 0, tzinfo=CST),
+                           rows=[(OCT, "wd_item", "CNY", "customer", None, None)],
+                           status=ObservationStatus.WITHDRAWN),
+        _publish_cb_status(tmp_path / "c", rid="rel_sup",
+                           available_at=datetime(2026, 10, 20, 9, 0, tzinfo=CST),
+                           rows=[(OCT, "sup_item", "CNY", "customer", None, None)],
+                           status=ObservationStatus.SUPPRESSED),
+    ])
+
+    missing = store.monthly_net(CROSSBORDER, NOV, item="none", scope="customer", currency="CNY")
+    assert missing["net_status"] == "blocked"
+    assert missing["blocker_code"] == "SAFE_OBSERVATION_MISSING"
+    assert missing["net_mn"] is None and missing["net_source"] is None
+
+    withdrawn = store.monthly_net(CROSSBORDER, OCT, item="wd_item", scope="customer", currency="CNY")
+    assert withdrawn["state"] == "withdrawn"
+    assert withdrawn["blocker_code"] == "SAFE_OBSERVATION_WITHDRAWN"
+    assert withdrawn["net_mn"] is None, "撤回值不得复活"
+
+    suppressed = store.monthly_net(CROSSBORDER, OCT, item="sup_item", scope="customer", currency="CNY")
+    assert suppressed["blocker_code"] == "SAFE_OBSERVATION_SUPPRESSED"
+    assert suppressed["net_mn"] is None
+
+    # 视图层防御：库内出现单边缺失坏行（amount_b 为空）时不得补零算出净额
+    store.conn.execute(
+        "INSERT INTO release VALUES (?,?,?,?,?,?,?,?)",
+        ["rel_bad_dir", "bad", "verified_timestamp", "2026-10-26T09:00:00+08:00",
+         datetime(2026, 10, 26, 9, 0, tzinfo=CST).timestamp(), date(2026, 10, 26),
+         "Asia/Shanghai", "sha-bad"],
+    )
+    store.conn.execute(
+        "INSERT INTO safe_obs VALUES (?,?,?,?,?,?,?,?,?,?)",
+        [OCT, "pair_item", "customer", "CNY", "rel_bad_dir", "reported", 100.0, None,
+         CROSSBORDER, "manual-bad-row"],
+    )
+    pair = store.monthly_net(CROSSBORDER, OCT, item="pair_item", scope="customer", currency="CNY")
+    assert pair["state"] == "value"
+    assert pair["blocker_code"] == "SAFE_PAIR_INCOMPLETE"
+    assert pair["net_mn"] is None
+
+    for kwargs, code in (
+        (dict(month=NOV, item="none", scope="customer", currency="CNY"),
+         "SAFE_OBSERVATION_MISSING"),
+        (dict(month=OCT, item="wd_item", scope="customer", currency="CNY"),
+         "SAFE_OBSERVATION_WITHDRAWN"),
+        (dict(month=OCT, item="sup_item", scope="customer", currency="CNY"),
+         "SAFE_OBSERVATION_SUPPRESSED"),
+        (dict(month=OCT, item="pair_item", scope="customer", currency="CNY"),
+         "SAFE_PAIR_INCOMPLETE"),
+    ):
+        with pytest.raises(ViewError) as exc:
+            store.monthly_net(CROSSBORDER, strict=True, **kwargs)
+        assert exc.value.code == code
+
+
+def test_compute_net_change_handles_sign_flip_zero_base_and_default_cutoff(tmp_path):
+    store = make_store([
+        _publish_cb_status(tmp_path / "a", rid="rel_flip",
+                           available_at=datetime(2026, 10, 15, 9, 0, tzinfo=CST),
+                           rows=[(SEP, "flip", "CNY", "customer", 4000000.0, 4050000.0),
+                                 (OCT, "flip", "CNY", "customer", 5030000.0, 5000000.0)]),
+        _publish_cb_status(tmp_path / "b", rid="rel_zero",
+                           available_at=datetime(2026, 10, 30, 9, 0, tzinfo=CST),
+                           rows=[(SEP, "zero", "CNY", "customer", 1000.0, 1000.0),
+                                 (OCT, "zero", "CNY", "customer", 13000.0, 1000.0)]),
+    ])
+
+    flip = store.compute_net_change(CROSSBORDER, OCT, item="flip", scope="customer", currency="CNY")
+    assert flip["change_status"] == "ok"
+    assert flip["base_net_mn"] == -50000.0
+    assert flip["current_net_mn"] == 30000.0
+    assert flip["net_change_mn"] == 80000.0, "逆差转顺差用差值，不做百分比"
+    assert flip["as_of"] == "2026-10-31T23:59:59.999999+08:00"
+    assert flip["cutoff_source"] == "month_window default"
+    assert flip["base_month"] == "2026-09-01"
+    assert flip["report_month"] == "2026-10-01"
+
+    zero = store.compute_net_change(CROSSBORDER, OCT, item="zero", scope="customer", currency="CNY")
+    assert zero["base_net_mn"] == 0.0
+    assert zero["net_change_mn"] == 12000.0, "零基期不得除零"
+
+    # 基期 9 月数据晚于 10 月末才发布 → 同一截面看不到基期
+    late = make_store([
+        _publish_cb_status(tmp_path / "c", rid="rel_late",
+                           available_at=datetime(2026, 11, 1, 0, 0, tzinfo=CST),
+                           rows=[(SEP, "late", "CNY", "customer", 900.0, 400.0),
+                                 (OCT, "late", "CNY", "customer", 1500.0, 700.0)]),
+    ])
+    blocked = late.compute_net_change(CROSSBORDER, OCT, item="late", scope="customer", currency="CNY")
+    assert blocked["change_status"] == "blocked"
+    assert blocked["blocker_code"] == "SAFE_BASE_OBSERVATION_MISSING"
+    assert blocked["net_change_mn"] is None
+
+
+def test_compute_net_change_blocks_base_missing_withdrawn_and_cross_group(tmp_path):
+    store = make_store([
+        _publish_cb_status(tmp_path / "a", rid="rel_cur_only",
+                           available_at=datetime(2026, 10, 20, 9, 0, tzinfo=CST),
+                           rows=[(OCT, "nomatch", "CNY", "customer", 1000.0, 400.0)]),
+        _publish_cb_status(tmp_path / "b", rid="rel_wd_cur_val",
+                           available_at=datetime(2026, 10, 20, 9, 0, tzinfo=CST),
+                           rows=[(SEP, "wdcur", "CNY", "customer", 800.0, 300.0),
+                                 (OCT, "wdcur", "CNY", "customer", 800.0, 300.0)]),
+        _publish_cb_status(tmp_path / "c", rid="rel_wd_cur_out",
+                           available_at=datetime(2026, 10, 25, 9, 0, tzinfo=CST),
+                           rows=[(OCT, "wdcur", "CNY", "customer", None, None)],
+                           status=ObservationStatus.WITHDRAWN),
+        _publish_cb_status(tmp_path / "d", rid="rel_wd_base_val",
+                           available_at=datetime(2026, 10, 20, 9, 0, tzinfo=CST),
+                           rows=[(SEP, "bwd", "CNY", "customer", 500.0, 100.0)]),
+        _publish_cb_status(tmp_path / "e", rid="rel_wd_base_out",
+                           available_at=datetime(2026, 10, 26, 9, 0, tzinfo=CST),
+                           rows=[(SEP, "bwd", "CNY", "customer", None, None)],
+                           status=ObservationStatus.WITHDRAWN),
+        _publish_cb_status(tmp_path / "f", rid="rel_bwd_cur",
+                           available_at=datetime(2026, 10, 26, 9, 0, tzinfo=CST),
+                           rows=[(OCT, "bwd", "CNY", "customer", 900.0, 300.0)]),
+    ])
+
+    base_missing = store.compute_net_change(CROSSBORDER, OCT, item="nomatch", scope="customer",
+                                            currency="CNY")
+    assert base_missing["blocker_code"] == "SAFE_BASE_OBSERVATION_MISSING"
+    assert base_missing["change_status"] == "blocked"
+
+    # 不借相邻 scope：9 月只有 customer 记录，查 all 视为基期缺失
+    cross_scope = store.compute_net_change(CROSSBORDER, OCT, item="nomatch", scope="all",
+                                           currency="CNY")
+    assert cross_scope["blocker_code"] == "SAFE_BASE_OBSERVATION_MISSING"
+
+    base_withdrawn = store.compute_net_change(CROSSBORDER, OCT, item="bwd", scope="customer",
+                                              currency="CNY")
+    assert base_withdrawn["blocker_code"] == "SAFE_OBSERVATION_WITHDRAWN"
+
+    current_withdrawn = store.compute_net_change(CROSSBORDER, OCT, item="wdcur", scope="customer",
+                                                 currency="CNY")
+    assert current_withdrawn["blocker_code"] == "SAFE_OBSERVATION_WITHDRAWN"
+
+    current_missing = store.compute_net_change(CROSSBORDER, NOV, item="nomatch", scope="customer",
+                                               currency="CNY")
+    assert current_missing["blocker_code"] == "SAFE_OBSERVATION_MISSING"
+
+    with pytest.raises(ViewError) as exc:
+        store.compute_net_change(CROSSBORDER, OCT, item="nomatch", scope="customer",
+                                 currency="CNY", strict=True)
+    assert exc.value.code == "SAFE_BASE_OBSERVATION_MISSING"
+
+
+def test_compute_net_change_rejects_invalid_base_month_and_naive_as_of(tmp_path):
+    store = make_store([
+        _publish_cb_status(tmp_path / "a", rid="rel_guard",
+                           available_at=datetime(2026, 10, 20, 9, 0, tzinfo=CST),
+                           rows=[(OCT, "guard", "CNY", "customer", 1000.0, 400.0)]),
+    ])
+
+    # 同月：报告月 10-15（归一到 10-01）配基期 10-01 → 立即失败，strict=False 也抛
+    with pytest.raises(ViewError) as exc:
+        store.compute_net_change(CROSSBORDER, date(2026, 10, 15), item="guard", scope="customer",
+                                 currency="CNY", base_month=OCT, strict=False)
+    assert exc.value.code == "SAFE_BASE_MONTH_INVALID"
+
+    # 未来基期
+    with pytest.raises(ViewError) as exc2:
+        store.compute_net_change(CROSSBORDER, OCT, item="guard", scope="customer",
+                                 currency="CNY", base_month=NOV, strict=False)
+    assert exc2.value.code == "SAFE_BASE_MONTH_INVALID"
+
+    # 无时区 as_of
+    with pytest.raises(ViewError) as exc3:
+        store.compute_net_change(CROSSBORDER, OCT, item="guard", scope="customer",
+                                 currency="CNY", as_of=datetime(2026, 10, 31, 23, 59, 59))
+    assert exc3.value.code == "AS_OF_NAIVE"
+
+    # 非 SAFE 对象
+    with pytest.raises(ViewError) as exc4:
+        store.compute_net_change("macro.observation", OCT, item="guard", scope="customer",
+                                 currency="CNY")
+    assert exc4.value.code == "SAFE_SCOPE_UNSUPPORTED"
