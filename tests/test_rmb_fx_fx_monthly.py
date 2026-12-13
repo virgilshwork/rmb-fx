@@ -838,3 +838,93 @@ def test_exports_and_non_first_day_base_month_normalized(tmp_path):
     assert flash["report_month"] == "2026-10-01"
     assert flash["base_month"] == "2026-09-01"
     assert flash["flash_status"] == "ready"
+
+
+# --------------------------------------------------------------------------- #
+# T4 · round-01：缺省 as_of 截面统一 / 非法基期 / 无时区 as_of
+# --------------------------------------------------------------------------- #
+def test_compute_mom_and_flash_default_as_of_uses_report_month_cutoff(tmp_path):
+    """缺省 as_of=None：基期、当期与来源汇总统一收敛到报告月份的月末截止时刻。"""
+    cutoff_iso = "2026-10-31T23:59:59.999999+08:00"
+
+    out = tmp_path / "s"
+    cal = calendar_two_months(out)
+    sep = publish_fx(out, rid="rel_sep_default",
+                     available_at=datetime(2026, 10, 2, 9, 30, tzinfo=CST),
+                     rows=[(USDCNY, SEP, InstrumentKind.BILATERAL_RATE, date(2026, 9, 30),
+                            7.0000, "reported", QuoteDirection.CNY_PER_USD,
+                            "16:30 CST closing", None)])
+    oct_ = publish_fx(out, rid="rel_oct_default",
+                      available_at=datetime(2026, 10, 30, 17, 0, tzinfo=CST),
+                      rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30),
+                             7.0700, "reported", QuoteDirection.CNY_PER_USD,
+                             "16:30 CST closing", None)])
+    store = FxStore()
+    store.load([cal, sep, oct_])
+
+    res = store.compute_mom(USDCNY, OCT)
+    assert res["as_of"] == cutoff_iso, "缺省 as_of 必须收敛为报告月份月末截止时刻"
+    assert res["mom_status"] == "ok"
+    assert res["base_state"] == "value"
+    assert res["base_value"] == 7.0000
+    assert res["self_mom_pct"] == pytest.approx((7.0700 - 7.0000) / 7.0000 * 100.0)
+
+    flash = store.flash_report([USDCNY], OCT)
+    assert flash["as_of"] == cutoff_iso
+    assert flash["flash_status"] == "ready"
+    entries = [e for bucket in flash["provenance"].values() for e in bucket]
+    sep_entries = [e for e in entries if e["month"] == "2026-09-01"]
+    assert len(sep_entries) == 1
+    assert sep_entries[0]["state"] == "value"
+    assert sep_entries[0]["release_id"], "9 月来源条目应带 release_id（同一 cutoff 下可见）"
+
+    # 边界反证：基期严格晚于 10 月末截止 → 缺省截面下必须阻断，不借值
+    out2 = tmp_path / "late"
+    cal2 = calendar_two_months(out2)
+    sep_late = publish_fx(out2, rid="rel_sep_nov",
+                          available_at=datetime(2026, 11, 1, 0, 0, tzinfo=CST),
+                          rows=[(USDCNY, SEP, InstrumentKind.BILATERAL_RATE, date(2026, 9, 30),
+                                 7.0000, "reported", QuoteDirection.CNY_PER_USD,
+                                 "16:30 CST closing", None)])
+    oct2 = publish_fx(out2, rid="rel_oct_nov",
+                      available_at=datetime(2026, 10, 30, 17, 0, tzinfo=CST),
+                      rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30),
+                             7.0700, "reported", QuoteDirection.CNY_PER_USD,
+                             "16:30 CST closing", None)])
+    store2 = FxStore()
+    store2.load([cal2, sep_late, oct2])
+    blocked = store2.compute_mom(USDCNY, OCT)
+    assert blocked["as_of"] == cutoff_iso
+    assert blocked["mom_status"] == "blocked"
+    assert blocked["blocker_code"] == "BASE_OBSERVATION_MISSING"
+
+
+def test_compute_mom_and_flash_reject_invalid_base_month(tmp_path):
+    """base_month 归一化后不早于报告月份（同月或未来）→ BASE_MONTH_INVALID 快速失败。"""
+    from src.domains.rmb_fx import fx_monthly as mod
+
+    assert "CODE_BASE_MONTH_INVALID" in mod.__all__, "常量未导出"
+    assert mod.CODE_BASE_MONTH_INVALID == "BASE_MONTH_INVALID"
+
+    store = make_store(tmp_path, [])
+    for base in (date(2026, 10, 1), date(2026, 11, 1)):
+        with pytest.raises(ViewError) as exc:
+            store.compute_mom(USDCNY, date(2026, 10, 15), base_month=base, strict=False)
+        assert exc.value.code == "BASE_MONTH_INVALID"
+        with pytest.raises(ViewError) as exc2:
+            store.flash_report([USDCNY], OCT, base_month=base, raise_on_block=False)
+        assert exc2.value.code == "BASE_MONTH_INVALID"
+
+
+def test_compute_mom_and_flash_reject_naive_as_of(tmp_path):
+    """无时区 as_of 一律 AS_OF_NAIVE，不进入取值分支。"""
+    store = make_store(tmp_path, [])
+    naive = datetime(2026, 11, 10, 9, 0)
+
+    with pytest.raises(ViewError) as exc:
+        store.compute_mom(USDCNY, OCT, as_of=naive)
+    assert exc.value.code == "AS_OF_NAIVE"
+
+    with pytest.raises(ViewError) as exc2:
+        store.flash_report([USDCNY], OCT, as_of=naive)
+    assert exc2.value.code == "AS_OF_NAIVE"

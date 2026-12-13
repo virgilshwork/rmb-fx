@@ -40,6 +40,7 @@ CODE_OBSERVATION_WITHDRAWN = "OBSERVATION_WITHDRAWN"
 CODE_OBSERVATION_SUPPRESSED = "OBSERVATION_SUPPRESSED"
 CODE_BASE_VALUE_ZERO = "BASE_VALUE_ZERO"
 CODE_FLASH_BLOCKED = "FLASH_BLOCKED"
+CODE_BASE_MONTH_INVALID = "BASE_MONTH_INVALID"
 
 _PLACEHOLDER_MARKERS = ("example/", "example.", "fixture", "invalid")
 _GENERIC_CAL_BASIS = {"", "official calendar", "calendar", "synthetic", "fixture"}
@@ -497,15 +498,23 @@ class FxStore:
         rule = RULES.get(series_id)
         if rule is None:
             raise ViewError("UNKNOWN_SERIES", f"series_id={series_id!r} 未定义口径")
-        curr_start = month_window(month).period_start
+        curr_window = month_window(month)
+        curr_start = curr_window.period_start
         base_start = month_window(base_month).period_start if base_month else \
             (curr_start - timedelta(days=1)).replace(day=1)
+        if base_start >= curr_start:
+            raise ViewError(
+                CODE_BASE_MONTH_INVALID,
+                f"基期月份 {base_start.isoformat()} 必须早于报告月份 {curr_start.isoformat()}")
+        cutoff = as_of or curr_window.cutoff
+        if cutoff.tzinfo is None:
+            raise ViewError("AS_OF_NAIVE", "as_of 必须带时区")
 
         result: dict[str, Any] = {
             "series_id": series_id,
             "report_month": curr_start.isoformat(),
             "base_month": base_start.isoformat(),
-            "as_of": (as_of.isoformat() if as_of else None),
+            "as_of": cutoff.isoformat(),
             "instrument_kind": rule.instrument_kind,
             "calendar_version": rule.calendar_version,
             "time_basis": rule.time_basis,
@@ -519,8 +528,8 @@ class FxStore:
         }
 
         try:
-            base = self.get(series_id, base_start, as_of=as_of)
-            current = self.get(series_id, curr_start, as_of=as_of)
+            base = self.get(series_id, base_start, as_of=cutoff)
+            current = self.get(series_id, curr_start, as_of=cutoff)
         except ViewError as exc:
             if exc.code in ("AS_OF_NAIVE", "UNKNOWN_SERIES") or strict:
                 raise
@@ -590,24 +599,32 @@ class FxStore:
         """Flash 结论：任一依赖序列的环比被阻断 → 整份结论阻断，不输出替代值。"""
         if not series_ids:
             raise ViewError(CODE_FLASH_BLOCKED, "flash_report 需要至少一个序列")
-        curr_start = month_window(month).period_start
+        curr_window = month_window(month)
+        curr_start = curr_window.period_start
         base_start = month_window(base_month).period_start if base_month else \
             (curr_start - timedelta(days=1)).replace(day=1)
+        if base_start >= curr_start:
+            raise ViewError(
+                CODE_BASE_MONTH_INVALID,
+                f"基期月份 {base_start.isoformat()} 必须早于报告月份 {curr_start.isoformat()}")
+        cutoff = as_of or curr_window.cutoff
+        if cutoff.tzinfo is None:
+            raise ViewError("AS_OF_NAIVE", "as_of 必须带时区")
 
         items = {
-            sid: self.compute_mom(sid, month, base_month=base_start, as_of=as_of, strict=False)
+            sid: self.compute_mom(sid, month, base_month=base_start, as_of=cutoff, strict=False)
             for sid in series_ids
         }
         blockers = [
             {"series_id": sid, "code": res["blocker_code"], "detail": res["blocker_detail"]}
             for sid, res in items.items() if res["mom_status"] != "ok"
         ]
-        provenance = self.provenance_table(list(series_ids), [base_start, curr_start], as_of=as_of)
+        provenance = self.provenance_table(list(series_ids), [base_start, curr_start], as_of=cutoff)
 
         report: dict[str, Any] = {
             "report_month": curr_start.isoformat(),
             "base_month": base_start.isoformat(),
-            "as_of": (as_of.isoformat() if as_of else None),
+            "as_of": cutoff.isoformat(),
             "series_ids": list(series_ids),
             "items": items,
             "blockers": blockers,
@@ -701,7 +718,7 @@ def check_fx_comparable(base: Mapping[str, Any], target: Mapping[str, Any]) -> N
         raise ViewError(CODE_FX_BASIS_MISMATCH, "指数口径自算不得携带报价方向")
 
 
-__all__ = ["CFETS", "CODE_BASE_OBSERVATION_MISSING", "CODE_BASE_VALUE_ZERO",
+__all__ = ["CFETS", "CODE_BASE_MONTH_INVALID", "CODE_BASE_OBSERVATION_MISSING", "CODE_BASE_VALUE_ZERO",
            "CODE_CALENDAR_UNCOVERED", "CODE_FLASH_BLOCKED", "CODE_FX_BASIS_MISMATCH",
            "CODE_OBSERVATION_MISSING", "CODE_OBSERVATION_SUPPRESSED",
            "CODE_OBSERVATION_WITHDRAWN", "FxStore", "RULES", "SeriesRule", "USDCNH", "USDCNY",
