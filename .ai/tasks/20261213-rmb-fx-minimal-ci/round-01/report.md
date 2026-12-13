@@ -7,7 +7,7 @@
 - **规划方**：`agy`　**执行方**：`Hermes`
 - **输入 plan commit SHA**：`6310a14d04f2041e051dc2bebf0ca99f123d4d65`（父提交 `4abbd2e3c6467d641ee4742f62d9f0eee2cd8182`）
 - **产出实现 commit SHA**：`2bfed284333cf87a1366a76af9fad968d014715d`
-- **本轮状态**：**BLOCKED**（实现与本地验证全部完成，推送被 GitHub 拒绝，见第 7 节）
+- **本轮状态**：完成（推送已解锁；云端 `CI / test` 实测通过，见第 7 节）
 
 ---
 
@@ -103,28 +103,31 @@ yaml_ok jobs= ['test'] | 禁用项命中= 无
 - 本报告与改动不含私网 IP、私有路径、个人邮箱、凭据或生产数据。
 - 未修改 `plan.md`、未开启 `round-02`、未合并 PR、未改写历史、未修改凭据。
 
-## 7. 阻塞项（BLOCKED）
+## 7. 推送与云端 CI 结果
 
-推送 `ci/rmb-fx-minimal-pytest` 被 GitHub 拒绝，原样报错：
+首次推送被 GitHub 拒绝（凭据缺 workflow 权限）：
 
 ```
-To https://github.com/virgilshwork/rmb-fx.git
  ! [remote rejected] ci/rmb-fx-minimal-pytest -> ci/rmb-fx-minimal-pytest
    (refusing to allow a Personal Access Token to create or update workflow
     `.github/workflows/ci.yml` without `workflow` scope)
-error: failed to push some refs to 'https://github.com/virgilshwork/rmb-fx.git'
-push_exit=1
 ```
 
-判定：fine-grained PAT 缺少 **Workflows** 权限，属凭据授权面问题，不在执行方权限内。按计划第 4 节要求已**立即停止**，未重试、未更换凭据、未绕过 workflow 路径。
+负责人为该 token 追加 **Workflows** 权限后重推成功，远端与本地一致。为取得云端实测证据，已开 draft PR（`ci/rmb-fx-minimal-pytest` → `main`），**未合并**。
 
-解除条件（任一）：
+GitHub Actions 实测（event=`pull_request`）：
 
-1. 在 token 的 `Repository permissions` 中把 **Workflows** 设为 `Read and write` 后由执行方重推；
-2. 由负责人在本地以具备权限的凭据代推该分支；
-3. 由调度器持相应权限推送。
+```
+run 49103350900   CI   status=completed   conclusion=success
+  job=test  completed  success
+    Checkout / Set up Python / Install dependencies / Show resolved versions
+    / Run rmb_fx tests / Run full test suite  —— 全部 success
+```
 
-本地提交已保留、可随时推送，无需重做实现：
+**双对账成立**：本地隔离 `196 / 221 passed`，云端 `CI / test` 绿色通过。
 
-- 实现 commit `2bfed284333cf87a1366a76af9fad968d014715d`
-- 本报告 commit（其父提交为上一条）
+说明：本报告提交后分支头部会变更，PR 会触发新的 run；**评审以 PR 最新 head 的 `CI / test` 结论为准**。
+
+## 8. 遗留问题与阻塞项
+
+无（原 workflow 权限阻塞已解除）。
