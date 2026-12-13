@@ -7,8 +7,8 @@
 - **规划方**：`agy`　**执行方**：`Hermes`
 - **base_sha**：`d414be07dc7bf4319d3642d933a710ee84c8c828`
 - **输入 plan commit SHA**：`9713ea8b6f2a72626498f2b9a5ddfc54d588fbde`
-- **实现 commit SHA（`impl_sha`）**：`60a21c8e2a4c5b40cbc183b044144e5344f00353`
-- **本地回归 `local_sha`**：`60a21c8e2a4c5b40cbc183b044144e5344f00353`（工作区 0 项未提交时执行）
+- **实现 commit SHA（`impl_sha`）**：初版 `60a21c8e2a4c5b40cbc183b044144e5344f00353`；评审修订版 `6610ec5294d5167fb5f0b912feb61d7d450ef915`（以修订版为被评审对象）
+- **本地回归 `local_sha`**：`6610ec5294d5167fb5f0b912feb61d7d450ef915`（修订版，工作区 0 项未提交时执行）
 - **报告 commit SHA（`report_sha`）**：本文件所在提交
 - **CI 状态**：本地隔离绿 + 云端 `CI / test` 绿（`run 49122736695`，见第 7 节）
 
@@ -117,8 +117,40 @@ duckdb 1.5.5 pytest 8.4.2
 | AC-9 | 双绿评审门槛 | 本地侧已绿；云端侧见第 7 节，评审以 PR 最新 `head` 为准 |
 | AC-10 | 脱敏与合并规范 | PASS（提交身份 `hermes <hermes@local>`；报告无私网 IP / 私有路径 / 个人邮箱 / 凭据；未合并 PR） |
 
-## 10. 未运行项与阻塞项
+## 10. 评审意见修订记录（round-01 内 REVISE）
+
+评审方（agy）首轮裁决 `REVISE`，列出 1 项必须修复与 4 项建议。处理如下：
+
+**必须修复（已修，commit `6610ec5`）**
+
+评审指出 `YieldSpreadStore._merge()` 的观测载荷比较有两处叠加错误：① `seen[5:9]` 切片右移一位，取到的是 `(source_locator, value, observation_date, object_name)`，漏掉 `status` 又混入 `object_name`；② `seen[6]` 存原始 `value`，而 `payload[2]` 是 `_canonical_float(value)`，形态不同永不相等。后果是两个批次只要出现相同观测键（即使载荷 100% 一致，甚至同一批次重复传入）必然误抛 `OBSERVATION_CONFLICT`，违反 plan §4.2 的合并契约。
+
+修订内容：
+- 参照 `ViewStore` / `SafeStore`，新增独立映射 `obs_payloads` 存放规范化载荷，仅比较 `payload`；
+- `YS-09` 增加幂等去重断言：同一批次重复传入、以及跨批次同键同载荷，`load()` 均须成功且 `obs` 行数为 1；
+- `YS-08` 补齐 `strict=True` 断言（`BASE_OBSERVATION_MISSING` / `OBSERVATION_MISSING` / `CALENDAR_UNCOVERED` / `OBSERVATION_WITHDRAWN`），与 plan 第 6 节断言要点对齐；
+- `CALENDAR_UNCOVERED` 的 `blocker_detail` 改用 `exc.message`，去掉与 `blocker_code` 重复的错误码前缀。
+
+**建议项处理**
+
+| 建议 | 处理 |
+|---|---|
+| 补 `strict=True` 断言 | 已采纳（见上） |
+| `blocker_detail` 去重前缀 | 已采纳（见上） |
+| 延迟导入改 `importlib` 以对上 plan 的 `ModuleNotFoundError` | 未采纳。agy 已裁定该差异**不构成缺陷**（`ModuleNotFoundError` 是 `ImportError` 子类，`from ... import` 形式必然抛 `ImportError`），负向对照的条数与退出码均已达标，改动只会引入无意义的测试扰动 |
+| 云端日志需带凭据抽查 | 属负责人动作，见第 7 节与第 12 节 |
+
+**修订后复测**（`local_sha = 6610ec5294d5167fb5f0b912feb61d7d450ef915`）
+
+| 范围 | 结果 | exit |
+|---|---|---|
+| 定向 `tests/test_rmb_fx_yield_spread.py` | **9 passed** | 0 |
+| `tests/test_rmb_fx_*.py` | **210 passed** | 0 |
+| `tests/` | **235 passed** | 0 |
+| 负向对照（模块移除） | **9 failed** | 1 |
+
+## 11. 未运行项与阻塞项
 
 - 未运行：生产数据装载、镜像重建、部署、上游抓取、`report.snapshot` 拼装（均为非目标）。
 - 未开启 `round-02`；未合并 PR。
-- 阻塞项：无。
+- 阻塞项：无（评审必须修复项已在本轮内闭环，待复审）。
