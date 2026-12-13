@@ -10,8 +10,10 @@
 
 from __future__ import annotations
 
+import math
+
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -26,6 +28,18 @@ from src.domains.rmb_fx.view import BatchRef, ViewError, _manifest_sha, _release
 CROSSBORDER = "safe.crossborder_monthly"
 CONVERSION = "safe.fx_conversion_monthly"
 SAFE_OBJECTS = (CROSSBORDER, CONVERSION)
+
+CODE_SAFE_OBSERVATION_MISSING = "SAFE_OBSERVATION_MISSING"
+CODE_SAFE_OBSERVATION_WITHDRAWN = "SAFE_OBSERVATION_WITHDRAWN"
+CODE_SAFE_OBSERVATION_SUPPRESSED = "SAFE_OBSERVATION_SUPPRESSED"
+CODE_SAFE_PAIR_INCOMPLETE = "SAFE_PAIR_INCOMPLETE"
+CODE_SAFE_BASE_OBSERVATION_MISSING = "SAFE_BASE_OBSERVATION_MISSING"
+CODE_SAFE_BASE_MONTH_INVALID = "SAFE_BASE_MONTH_INVALID"
+
+_NET_METRIC = {
+    CROSSBORDER: "net_crossborder_mn",
+    CONVERSION: "net_conversion_mn",
+}
 
 _SAFE_COLUMNS = (
     "period_month DATE, item VARCHAR, scope VARCHAR, currency VARCHAR, release_id VARCHAR, "
@@ -235,6 +249,160 @@ class SafeStore:
             "expenditure_or_sale_mn": None if state != STATE_VALUE else row["amount_b"],
         }
 
+    # ------------------------------------------------------------------ #
+    def monthly_net(
+        self,
+        object_name: str,
+        month: date,
+        *,
+        item: str,
+        scope: str,
+        currency: str,
+        as_of: datetime | None = None,
+        strict: bool = False,
+    ) -> dict:
+        """单期净额派生：结售汇 net=settlement-sale，涉外收付 net=income-expenditure。
+
+        阻断时绝不补零、绝不借值、绝不复活撤回值；strict=True 直接抛 ViewError。
+        """
+        got = self.monthly(
+            object_name, month, item=item, scope=scope, currency=currency, as_of=as_of
+        )
+        metric_name = _NET_METRIC[object_name]
+        a = got["income_or_settlement_mn"]
+        b = got["expenditure_or_sale_mn"]
+        blocker_code = None
+        if got["state"] == STATE_MISSING:
+            blocker_code = CODE_SAFE_OBSERVATION_MISSING
+        elif got["state"] == STATE_WITHDRAWN:
+            blocker_code = CODE_SAFE_OBSERVATION_WITHDRAWN
+        elif got["state"] == STATE_SUPPRESSED:
+            blocker_code = CODE_SAFE_OBSERVATION_SUPPRESSED
+        elif not (
+            isinstance(a, (int, float))
+            and isinstance(b, (int, float))
+            and math.isfinite(a)
+            and math.isfinite(b)
+        ):
+            blocker_code = CODE_SAFE_PAIR_INCOMPLETE
+
+        if blocker_code is not None:
+            detail = (
+                f"{object_name}/{item}/{scope}/{currency} {got['month']}: {blocker_code}"
+                f"（state={got['state']}，release_id={got['release_id']!r}，as_of={got['as_of']}）"
+            )
+            if strict:
+                raise ViewError(blocker_code, detail)
+            return {
+                **got,
+                "metric_name": metric_name,
+                "net_mn": None,
+                "net_source": None,
+                "net_status": "blocked",
+                "blocker_code": blocker_code,
+                "blocker_detail": detail,
+            }
+
+        return {
+            **got,
+            "metric_name": metric_name,
+            "net_mn": a - b,
+            "net_source": f"computed:{object_name}",
+            "net_status": "ok",
+            "blocker_code": None,
+            "blocker_detail": None,
+        }
+
+    def compute_net_change(
+        self,
+        object_name: str,
+        month: date,
+        *,
+        item: str,
+        scope: str,
+        currency: str,
+        base_month: date | None = None,
+        as_of: datetime | None = None,
+        strict: bool = False,
+    ) -> dict:
+        """两期净额差：net_change=current_net-base_net，基期缺省为上月。
+
+        流量净额可正可负或为零，一律用差值，不计算易除零或符号失真的百分比。
+        """
+        if object_name not in SAFE_OBJECTS:
+            raise ViewError(
+                "SAFE_SCOPE_UNSUPPORTED", f"object_name={object_name!r} 不在 SAFE 范围"
+            )
+        curr_window = month_window(month)
+        curr_start = curr_window.period_start
+        if base_month is not None:
+            base_start = month_window(base_month).period_start
+        else:
+            base_start = (curr_start - timedelta(days=1)).replace(day=1)
+        if base_start >= curr_start:
+            raise ViewError(
+                CODE_SAFE_BASE_MONTH_INVALID,
+                f"基期月份 {base_start.isoformat()} 必须早于报告月份 {curr_start.isoformat()}",
+            )
+        cutoff = as_of or curr_window.cutoff
+        if cutoff.tzinfo is None:
+            raise ViewError("AS_OF_NAIVE", "显式 as_of 必须带时区")
+
+        base = self.monthly_net(
+            object_name, base_start, item=item, scope=scope, currency=currency,
+            as_of=cutoff, strict=False,
+        )
+        current = self.monthly_net(
+            object_name, curr_start, item=item, scope=scope, currency=currency,
+            as_of=cutoff, strict=False,
+        )
+
+        result = {
+            "object_name": object_name,
+            "metric_name": base["metric_name"],
+            "report_month": curr_start.isoformat(),
+            "base_month": base_start.isoformat(),
+            "as_of": cutoff.isoformat(),
+            "cutoff_source": "explicit as_of" if as_of is not None else "month_window default",
+            "group": {"item": item, "scope": scope, "currency": currency},
+            "base_state": base["state"],
+            "current_state": current["state"],
+            "base_net_mn": base["net_mn"],
+            "current_net_mn": current["net_mn"],
+        }
+
+        blocker_code = None
+        blocker_detail = None
+        if base["net_status"] != "ok":
+            blocker_code = base["blocker_code"]
+            if blocker_code == CODE_SAFE_OBSERVATION_MISSING:
+                blocker_code = CODE_SAFE_BASE_OBSERVATION_MISSING
+            blocker_detail = f"基期 {base_start.isoformat()}: {base['blocker_detail']}"
+        elif current["net_status"] != "ok":
+            blocker_code = current["blocker_code"]
+            blocker_detail = f"当期 {curr_start.isoformat()}: {current['blocker_detail']}"
+
+        if blocker_code is not None:
+            if strict:
+                raise ViewError(blocker_code, blocker_detail)
+            return {
+                **result,
+                "net_change_mn": None,
+                "change_source": None,
+                "change_status": "blocked",
+                "blocker_code": blocker_code,
+                "blocker_detail": blocker_detail,
+            }
+
+        return {
+            **result,
+            "net_change_mn": current["net_mn"] - base["net_mn"],
+            "change_source": f"computed:{object_name}",
+            "change_status": "ok",
+            "blocker_code": None,
+            "blocker_detail": None,
+        }
+
     def count(self) -> dict[str, int]:
         return {
             "safe_obs": self._conn.execute("SELECT count(*) FROM safe_obs").fetchone()[0],
@@ -242,4 +410,9 @@ class SafeStore:
         }
 
 
-__all__ = ["CROSSBORDER", "CONVERSION", "SAFE_OBJECTS", "SafeStore"]
+__all__ = [
+    "CROSSBORDER", "CONVERSION", "SAFE_OBJECTS", "SafeStore",
+    "CODE_SAFE_OBSERVATION_MISSING", "CODE_SAFE_OBSERVATION_WITHDRAWN",
+    "CODE_SAFE_OBSERVATION_SUPPRESSED", "CODE_SAFE_PAIR_INCOMPLETE",
+    "CODE_SAFE_BASE_OBSERVATION_MISSING", "CODE_SAFE_BASE_MONTH_INVALID",
+]
