@@ -220,6 +220,7 @@ class YieldSpreadStore:
 
     def _merge(self, loaded: Sequence[LoadedBatch]):
         obs: dict[tuple, list] = {}
+        obs_payloads: dict[tuple, tuple] = {}
         cal: dict[tuple, list] = {}
         rel: dict[str, list] = {}
         signatures: dict[str, tuple] = {}
@@ -268,12 +269,14 @@ class YieldSpreadStore:
                     str(row["status"]), row["source_locator"],
                     _canonical_float(row.get("value")), row.get("observation_date"),
                 )
-                seen = obs.get(key)
-                if seen is not None and tuple(seen[5:9]) != payload:
+                seen_payload = obs_payloads.get(key)
+                if seen_payload is not None and seen_payload != payload:
                     raise ViewError(
                         "OBSERVATION_CONFLICT",
-                        f"观测键 {key} 在同一批次集合中出现不同载荷",
+                        f"观测键 {key} 在同一批次集合中出现不同载荷"
+                        f"（{seen_payload} vs {payload}）",
                     )
+                obs_payloads[key] = payload
                 obs[key] = [
                     row["series_id"], row["period_start"], row["period_end"],
                     row["release_id"], str(row["status"]), payload[1],
@@ -483,7 +486,7 @@ class YieldSpreadStore:
         except ViewError as exc:
             if exc.code != CODE_CALENDAR_UNCOVERED:
                 raise
-            return blocked(None, None, None, None, None, exc.code, str(exc))
+            return blocked(None, None, None, None, None, exc.code, exc.message)
 
         cn_sel = us_sel = None
         try:

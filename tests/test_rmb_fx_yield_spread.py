@@ -551,6 +551,17 @@ def test_compute_spread_change_blocks_base_current_and_fast_fails_invalid_params
     bw = base_withdrawn.compute_spread_change(OCT)
     assert bw["blocker_code"] == "OBSERVATION_WITHDRAWN"
     assert bw["base_spread_status"] == "blocked" and bw["current_spread_status"] == "ok"
+    with pytest.raises(ViewError) as exc_bw:
+        base_withdrawn.compute_spread_change(OCT, strict=True)
+    assert exc_bw.value.code == "OBSERVATION_WITHDRAWN"
+    for store, code in (
+        (base_missing, "BASE_OBSERVATION_MISSING"),
+        (current_missing, "OBSERVATION_MISSING"),
+        (oct_only, "CALENDAR_UNCOVERED"),
+    ):
+        with pytest.raises(ViewError) as exc_s:
+            store.compute_spread_change(NOV if store is current_missing else OCT, strict=True)
+        assert exc_s.value.code == code
 
     # 参数快速失败：不受 strict 影响
     with pytest.raises(ViewError) as exc:
@@ -627,6 +638,29 @@ def test_store_scope_isolation_conflict_rejection_and_atomic_rollback(tmp_path):
     with pytest.raises(ViewError) as exc3:
         store.load([obs_a, obs_b])
     assert exc3.value.code == "OBSERVATION_CONFLICT"
+
+    # 同观测键、同载荷：跨批次与重复传入都必须幂等去重，不得误抛 OBSERVATION_CONFLICT
+    dedupe = _mod().YieldSpreadStore()
+    assert dedupe.load([obs_a, obs_a]) == 1
+    assert dedupe.count()["obs"] == 1
+    rel_a_copy = publish_parquet_batch(
+        BatchSpec(batch_id="rel-cf", dataset="core.release", object_name="core.release",
+                  schema_version="v1", rows=[_release("cf", datetime(2026, 10, 30, 18, 0, tzinfo=CST))],
+                  published_at=datetime(2026, 12, 10, 9, 0, tzinfo=CST)),
+        tmp_path / "cf-obs-a-copy").path
+    obs_a_copy = publish_parquet_batch(
+        BatchSpec(batch_id="obs-cf-a-copy", dataset="macro.observation",
+                  object_name="macro.observation", schema_version="v1",
+                  rows=[MacroObservation(series_id=CN, period_start=date(2026, 10, 30),
+                                         period_end=date(2026, 10, 30), release_id="cf",
+                                         status=ObservationStatus.REPORTED,
+                                         source_locator="fixture!a", value=2.15,
+                                         observation_date=date(2026, 10, 30))],
+                  published_at=datetime(2026, 12, 10, 9, 7, tzinfo=CST)),
+        tmp_path / "cf-obs-a-copy", release_batches=[rel_a_copy]).path
+    dedupe2 = _mod().YieldSpreadStore()
+    assert dedupe2.load([obs_a, obs_a_copy]) == 1
+    assert dedupe2.count()["obs"] == 1
 
     cal_conflict_a = publish_calendar(
         tmp_path / "cc-a", version=CNV, series=CN,
