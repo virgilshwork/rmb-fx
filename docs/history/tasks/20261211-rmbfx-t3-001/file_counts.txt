@@ -1,0 +1,15 @@
+test_rmb_fx_batch1_fixes.py                   11 passed in 0.08s
+test_rmb_fx_contracts.py                      6 passed in 0.07s
+test_rmb_fx_fx_monthly.py                     21 passed in 13.58s
+test_rmb_fx_gates.py                          18 passed in 0.08s
+test_rmb_fx_gates_strict.py                   16 passed in 0.07s
+test_rmb_fx_monthly.py                        13 passed in 5.04s
+test_rmb_fx_parquet.py                        9 passed in 1.30s
+test_rmb_fx_parquet_contract.py               12 passed in 1.75s
+test_rmb_fx_parquet_coverage.py               20 passed in 2.09s
+test_rmb_fx_parquet_replay.py                 14 passed in 2.44s
+test_rmb_fx_publish.py                        11 passed in 0.09s
+test_rmb_fx_safe_monthly.py                   10 passed in 4.30s
+test_rmb_fx_selection.py                      6 passed in 0.07s
+test_rmb_fx_versioning.py                     8 passed in 0.08s
+test_rmb_fx_view.py                           16 passed in 13.54s

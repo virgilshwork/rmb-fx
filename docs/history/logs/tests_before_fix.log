@@ -1,0 +1,49 @@
+
+==================================== ERRORS ====================================
+_______________ ERROR collecting tests/test_rmb_fx_contracts.py ________________
+ImportError while importing test module '/work/tests/test_rmb_fx_contracts.py'.
+Hint: make sure your test modules/packages have valid Python names.
+Traceback:
+/usr/local/lib/python3.12/importlib/__init__.py:90: in import_module
+    return _bootstrap._gcd_import(name[level:], package, level)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/test_rmb_fx_contracts.py:5: in <module>
+    from src.domains.rmb_fx.contracts import (
+E   ImportError: cannot import name 'InstrumentKind' from 'src.domains.rmb_fx.contracts' (/work/src/domains/rmb_fx/contracts.py)
+______________ ERROR collecting tests/test_rmb_fx_gates_strict.py ______________
+ImportError while importing test module '/work/tests/test_rmb_fx_gates_strict.py'.
+Hint: make sure your test modules/packages have valid Python names.
+Traceback:
+/usr/local/lib/python3.12/importlib/__init__.py:90: in import_module
+    return _bootstrap._gcd_import(name[level:], package, level)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/test_rmb_fx_gates_strict.py:10: in <module>
+    from src.domains.rmb_fx.contracts import (
+E   ImportError: cannot import name 'InstrumentKind' from 'src.domains.rmb_fx.contracts' (/work/src/domains/rmb_fx/contracts.py)
+_______________ ERROR collecting tests/test_rmb_fx_selection.py ________________
+ImportError while importing test module '/work/tests/test_rmb_fx_selection.py'.
+Hint: make sure your test modules/packages have valid Python names.
+Traceback:
+/usr/local/lib/python3.12/importlib/__init__.py:90: in import_module
+    return _bootstrap._gcd_import(name[level:], package, level)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/test_rmb_fx_selection.py:10: in <module>
+    from src.domains.rmb_fx.contracts import (
+E   ImportError: cannot import name 'InstrumentKind' from 'src.domains.rmb_fx.contracts' (/work/src/domains/rmb_fx/contracts.py)
+_______________ ERROR collecting tests/test_rmb_fx_versioning.py _______________
+ImportError while importing test module '/work/tests/test_rmb_fx_versioning.py'.
+Hint: make sure your test modules/packages have valid Python names.
+Traceback:
+/usr/local/lib/python3.12/importlib/__init__.py:90: in import_module
+    return _bootstrap._gcd_import(name[level:], package, level)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/test_rmb_fx_versioning.py:15: in <module>
+    from src.domains.rmb_fx.versioning import (
+E   ImportError: cannot import name 'SelectionError' from 'src.domains.rmb_fx.versioning' (/work/src/domains/rmb_fx/versioning.py)
+=========================== short test summary info ============================
+ERROR tests/test_rmb_fx_contracts.py
+ERROR tests/test_rmb_fx_gates_strict.py
+ERROR tests/test_rmb_fx_selection.py
+ERROR tests/test_rmb_fx_versioning.py
+!!!!!!!!!!!!!!!!!!! Interrupted: 4 errors during collection !!!!!!!!!!!!!!!!!!!!
+4 errors in 0.32s

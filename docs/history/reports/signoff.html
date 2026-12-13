@@ -1,0 +1,246 @@
+<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'><title>rmb_fx Phase 1a 签收报告</title><style>
+@page { size: A4; margin: 18mm 16mm; }
+body { font-family: "Noto Sans CJK SC","Source Han Sans SC","WenQuanYi Zen Hei",<NAS>-serif;
+       font-size: 10.5pt; line-height: 1.55; color:#1a1a1a; }
+h1 { font-size: 19pt; border-bottom: 2px solid #2b6cb0; padding-bottom:6px; margin-bottom:14px; }
+h2 { font-size: 13.5pt; color:#2b6cb0; margin-top:20px; border-left:4px solid #2b6cb0; padding-left:8px; }
+h3 { font-size: 11.5pt; margin-top:14px; }
+table { border-collapse: collapse; width:100%; margin: 8px 0 14px; font-size:9.5pt; }
+th, td { border: 1px solid #cbd5e0; padding: 5px 7px; text-align:left; vertical-align: top; }
+th { background:#edf2f7; font-weight:600; }
+tr:nth-child(even) td { background:#f7fafc; }
+code { background:#f1f5f9; padding:1px 4px; border-radius:3px; font-size:9pt; }
+pre { background:#f7fafc; border:1px solid #e2e8f0; padding:9px; font-size:8.6pt; overflow-wrap:anywhere; }
+blockquote { border-left:3px solid #cbd5e0; color:#4a5568; margin-left:0; padding-left:10px; }
+hr { border:none; border-top:1px solid #e2e8f0; margin:16px 0; }
+</style></head><body><h1 id="rmb_fx-phase-1a">rmb_fx Phase 1a 隔离验收签收报告</h1>
+<p><strong>项目</strong>：finance-data / rmb_fx（人民币汇率月末值）
+<strong>轮次</strong>：T1 日历覆盖门禁 · T2 选版顺序与口径校验 · T3 基期/环比/Flash 与来源分级
+<strong>提交</strong>：<code>1137b85</code>（父 <code>dbb95eb</code>，分支 <code>feat/rmb-fx-parquet-batches</code>）
+<strong>执行</strong>：Hermes @ <LAN_HOST>（隔离 clone <code><HOME>
+<strong>方案方</strong>：Gemini 4 Hydrogen @ Antigravity（经 <code>S:\tasks\</code> 共享目录交接）
+<strong>测试环境</strong>：冻结镜像 <code>local/finance-data-mcp:0.3.0-rmbfx-candidate-20261210</code>，<code>--network none</code> + 源码只读挂载
+<strong>日期</strong>：2026-12-11</p>
+<hr />
+<h2 id="_1">一、结论</h2>
+<p>三块验收目标全部闭环，<strong>193 条 rmb_fx 测试全绿（0 failed / 0 skipped）</strong>，方案方复核后签收（<code>feedback.md</code> 哈希 <code>9eb4d78f…</code>），选择 A：收尾，不再发起新任务。</p>
+<p>本轮全程遵守边界：<strong>未改生产目录、未重建镜像、未接 <code>reports.py</code>/调度、未挂生产数据、未部署</strong>。</p>
+<hr />
+<h2 id="_2">二、交付范围与实测结果</h2>
+<h3 id="t1">T1 日历覆盖门禁</h3>
+<ul>
+<li><code>expected_observation()</code> 由 <code>min..max</code> 改为<strong>区间合并</strong>（<code>next_start &lt;= cur_end + 1d</code>），同月断档即 <code>CALENDAR_UNCOVERED</code></li>
+<li><code>OBSERVATION_MISSING</code> 与 <code>CALENDAR_UNCOVERED</code> 严格分离，缺报价不回填前一交易日、不借另一市场</li>
+<li>取证：<code>pytest_full.txt</code>（182 passed）、<code>pytest_negative_control.txt</code>（4 failed / 9 passed）</li>
+</ul>
+<h3 id="t2">T2 候选筛选顺序与序列口径</h3>
+<ul>
+<li><code>get()</code> 改为<strong>先定观测日、再按时点选版</strong>；同刻载荷比较扩为 7 个业务字段（含 <code>instrument_kind</code>）</li>
+<li>行级门禁：<code>index_level</code> 不得携带 <code>time_basis</code>（<code>FX_KIND_CONFLICT</code>）</li>
+<li>视图层 <code>_validate_series_basis</code> + <code>check_fx_comparable</code>（<code>FX_BASIS_MISMATCH</code>），不倒数、不改写原值</li>
+<li>取证：<code>pytest_full.txt</code>（187 passed）、<code>pytest_negative_control.txt</code>（4 failed / 29 passed）</li>
+</ul>
+<h3 id="t3-flash">T3 基期 / 环比 / Flash / 来源分级</h3>
+<ul>
+<li><code>compute_mom()</code>：自算环比 <code>computed:fx.price_month_end</code> 与官方 <code>official:cfets.announcement</code> <strong>分字段分来源</strong></li>
+<li>阻断优先级：基期缺 → 当期缺 → 撤回 → 屏蔽 → 口径/方向 → 非有限 → 基期 0；一律不补零、不借值</li>
+<li><code>flash_report()</code>：任一依赖序列被阻断即整份结论阻断，<code>conclusion</code> 为 <code>None</code>，<code>raise_on_block</code> 抛 <code>FLASH_BLOCKED</code></li>
+<li><code>provenance_table()</code>：合成夹具 vs 可核对来源两栏分列</li>
+<li>取证：<code>pytest_full_after_fix.txt</code>（193 passed）、<code>pytest_negative_control.txt</code>（4 failed / 17 passed）</li>
+</ul>
+<hr />
+<h2 id="_3">三、测试计数（终态）</h2>
+<table>
+<thead>
+<tr>
+<th>测试文件</th>
+<th>通过数</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>test_rmb_fx_batch1_fixes.py</td>
+<td>11</td>
+</tr>
+<tr>
+<td>test_rmb_fx_contracts.py</td>
+<td>6</td>
+</tr>
+<tr>
+<td>test_rmb_fx_fx_monthly.py</td>
+<td>23</td>
+</tr>
+<tr>
+<td>test_rmb_fx_gates.py</td>
+<td>18</td>
+</tr>
+<tr>
+<td>test_rmb_fx_gates_strict.py</td>
+<td>16</td>
+</tr>
+<tr>
+<td>test_rmb_fx_monthly.py</td>
+<td>13</td>
+</tr>
+<tr>
+<td>test_rmb_fx_parquet.py</td>
+<td>9</td>
+</tr>
+<tr>
+<td>test_rmb_fx_parquet_contract.py</td>
+<td>12</td>
+</tr>
+<tr>
+<td>test_rmb_fx_parquet_coverage.py</td>
+<td>20</td>
+</tr>
+<tr>
+<td>test_rmb_fx_parquet_replay.py</td>
+<td>14</td>
+</tr>
+<tr>
+<td>test_rmb_fx_publish.py</td>
+<td>11</td>
+</tr>
+<tr>
+<td>test_rmb_fx_safe_monthly.py</td>
+<td>10</td>
+</tr>
+<tr>
+<td>test_rmb_fx_selection.py</td>
+<td>6</td>
+</tr>
+<tr>
+<td>test_rmb_fx_versioning.py</td>
+<td>8</td>
+</tr>
+<tr>
+<td>test_rmb_fx_view.py</td>
+<td>16</td>
+</tr>
+<tr>
+<td><strong>合计</strong></td>
+<td><strong>193</strong></td>
+</tr>
+</tbody>
+</table>
+<p>演进：<code>182</code>（T1 后）→ <code>187</code>（T2 后）→ <code>191</code>（T3 后）→ <strong><code>193</code></strong>（复审补修后）。</p>
+<hr />
+<h2 id="_4">四、负向对照（每轮必做，证明新用例能真正抓到缺陷）</h2>
+<table>
+<thead>
+<tr>
+<th>轮次</th>
+<th>基线</th>
+<th>结果</th>
+<th>命中缺陷</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>T1</td>
+<td><code>dbb95eb</code> 源码 + T1 用例</td>
+<td>4 failed / 9 passed</td>
+<td>min..max 放行断档；缺 <code>require_observation</code>；缺 <code>error_code</code></td>
+</tr>
+<tr>
+<td>T2</td>
+<td>T1 源码 + T2 用例</td>
+<td>4 failed / 29 passed</td>
+<td>选版顺序被更晚噪音掩盖；缺 <code>check_fx_comparable</code>；指数行未拒 <code>time_basis</code></td>
+</tr>
+<tr>
+<td>T3</td>
+<td>T2 源码 + T3 用例</td>
+<td>4 failed / 17 passed</td>
+<td>缺 <code>compute_mom</code>/<code>provenance_table</code>/<code>flash_report</code>（AttributeError）</td>
+</tr>
+<tr>
+<td>复审补修</td>
+<td>补修前源码 + 新增 2 条</td>
+<td>2 failed / 21 deselected</td>
+<td><code>provenance_table</code> 重抛致 <code>flash_report</code> 崩溃；<code>__all__</code> 缺导出</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="vs">五、来源分级分栏（合成夹具 vs 可核对来源）</h2>
+<table>
+<thead>
+<tr>
+<th>来源形态</th>
+<th>归类</th>
+<th>实情</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>official calendar</code> + <code>https://example/</code> + <code>file://fixture/</code></td>
+<td>合成夹具</td>
+<td>驱动全部测试的日历与 release 均为合成构造</td>
+</tr>
+<tr>
+<td><code>CFETS 银行间交易日历公告（2026 年版）</code> + <code>chinamoney.com.cn</code> + <code>verified_timestamp</code></td>
+<td>可核对来源</td>
+<td><strong>夹具伪造官方域名与时间戳格式</strong>，仅验证分类逻辑</td>
+</tr>
+<tr>
+<td>有可核对日历但无 release 的月份</td>
+<td>合成夹具（保守）</td>
+<td>无可核对发布来源即不列入可核对栏</td>
+</tr>
+<tr>
+<td>单行阻断（补修后）</td>
+<td>合成夹具（保守）</td>
+<td><code>state="blocked:CODE"</code>，不中断来源汇总</td>
+</tr>
+</tbody>
+</table>
+<p><strong>明确声明</strong>：本轮没有任何真实 CFETS / 外汇交易中心数据；<code>verifiable_source</code> 栏只证明"满足条件的元数据会被正确归类"，不构成数据来源可信的证明。真实数据接入属生产侧工作，未在本轮范围。</p>
+<hr />
+<h2 id="_5">六、复审与补修</h2>
+<p>方案方复审提出 3 项，全部落地：</p>
+<ol>
+<li><code>provenance_table()</code> 对数据/口径类 <code>ViewError</code> 不再重抛（仅 <code>AS_OF_NAIVE</code>、<code>UNKNOWN_SERIES</code> raise），阻断行保守归合成栏，<code>flash_report</code> 不再崩溃</li>
+<li><code>__all__</code> 补入 <code>classify_provenance</code> 与 5 个 T3 常量（共 10 个导出项可断言）</li>
+<li><code>base_month</code> 非月初入参归一化为月初（<code>compute_mom</code> / <code>flash_report</code> 双向）</li>
+</ol>
+<p>新增 2 条用例覆盖崩溃路径与导出/归一化，补修后 193 条全绿。</p>
+<hr />
+<h2 id="_6">七、提交与边界</h2>
+<pre><code>commit 1137b85  feat(rmb_fx): T1 日历覆盖门禁 + T2 选版顺序与口径校验 + T3 基期/环比/Flash 与来源分级
+parent dbb95eb
+4 files changed, 985 insertions(+), 42 deletions(-)
+  src/domains/rmb_fx/fx_monthly.py   417 +++
+  src/domains/rmb_fx/gates.py          4 +
+  tests/test_rmb_fx_fx_monthly.py    587 +++
+  tests/test_rmb_fx_gates_strict.py   19 +
+git status -sb → ## feat/rmb-fx-parquet-batches  （干净）
+</code></pre>
+<p>未做：不 merge、不 push、不重建镜像、不碰 <code><APP_CONFIG> 个未跟踪文件保持原状）、不接 <code>reports.py</code> 或调度、不部署。</p>
+<hr />
+<h2 id="_7">八、未覆盖 / 后续门禁（需另行授权，单列）</h2>
+<ol>
+<li><strong>生产基线重建 S1–S7</strong>：候选镜像已冻结（0.3.0-rmbfx），生产仍跑 0.1.0，切换未启动</li>
+<li><strong>D6</strong>：候选 Python 3.12.16 vs 现网 3.12.14 —— 仅测试未暴露差异，未证明无影响</li>
+<li><strong>D7</strong>：healthcheck 只在 compose 定义，镜像内无 HEALTHCHECK</li>
+<li><strong><code>/data</code> 属主 100 vs 1000</strong> 差异未收敛</li>
+<li><strong>真实 CFETS / 中国货币网数据接入</strong>：需生产侧抓取与原始件归档</li>
+<li><strong><code>reports.py</code> 与调度接入</strong>：本轮明确排除，Flash 结论目前只能在隔离库产出</li>
+<li><strong><code>tests/test_research_package.py</code> 归属未定</strong>：镜像内不存在，现网从未运行过</li>
+<li><strong>D1</strong>：CGM 无关项，不属本项目</li>
+</ol>
+<hr />
+<h2 id="_8">九、证据索引</h2>
+<pre><code>tasks/20261211-rmbfx-t1-001/  report.md · state.json · artifacts{5}
+tasks/20261211-rmbfx-t2-001/  report.md · state.json · artifacts{6}
+tasks/20261211-rmbfx-t3-001/  report.md · state.json · artifacts{12}
+    pytest_full_after_fix.txt      193 passed
+    pytest_fix_negative_control.txt 2 failed（补修前）
+    file_counts_after_fix.txt       15 个文件分项计数
+    commit.patch                    1207 行，1137b85 完整内容
+    pytest_negative_control.txt     T3 轮 4 failed / 17 passed
+审计日志（共享根之外，agent 不可改）：<AGENT_LOOP_SHARE>
+</code></pre>
+<hr />
+<p><em>本报告由 Hermes 在隔离环境实测生成；所有通过数来自 pytest 原样输出，未做人工改写。方案方签收记录见 <code>tasks/20261211-rmbfx-t3-001/feedback.md</code>。</em></p></body></html>

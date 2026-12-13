@@ -1,0 +1,544 @@
+From 212941aeaa2d4ca23573e406ebe60e7278c1d71c Mon Sep 17 00:00:00 2001
+From: hermes <hermes@local>
+Date: Thu, 10 Dec 2026 23:09:19 +0800
+Subject: [PATCH] =?UTF-8?q?feat(rmb=5Ffx):=20=E6=98=BE=E5=BC=8F=E6=89=B9?=
+ =?UTF-8?q?=E6=AC=A1=E9=9B=86=E5=90=88=E7=99=BB=E8=AE=B0=E3=80=81=E8=8C=83?=
+ =?UTF-8?q?=E5=9B=B4=E4=B8=8E=E5=90=88=E5=B9=B6=E6=A0=A1=E9=AA=8C?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+登记
+- BatchRef(dataset, batch_id, manifest_sha256) + register_batches()
+- load() 接受 BatchRef + batch_dirs，逐条比对清单哈希，被改过即 REGISTRY_MISMATCH
+- 视图只接受 macro.observation，其余合法对象 → VIEW_SCOPE_UNSUPPORTED（不静默丢弃）
+
+合并
+- 同一 release_id 内容一致才去重；内容不一致 → RELEASE_CONFLICT，整次拒绝
+- 观测行按全字段去重（同批重复行不重复计入）
+
+回滚
+- 保留事务内替换 obs/release；after_insert 钩子用于在已有写入后注入失败，
+  验证 ROLLBACK 后旧结果不变、无 obs_new/release_new 残留
+
+测试 +7：登记身份与哈希、登记后清单被改、批次顺序互换、合法 SAFE 范围错误、
+跨批次 release 冲突、同 release 去重、写后失败回滚
+---
+ src/domains/rmb_fx/view.py | 242 ++++++++++++++++++++++++++++++-------
+ tests/test_rmb_fx_view.py  | 172 +++++++++++++++++++++++++-
+ 2 files changed, 365 insertions(+), 49 deletions(-)
+
+diff --git a/src/domains/rmb_fx/view.py b/src/domains/rmb_fx/view.py
+index cd29646..5b76ec8 100644
+--- a/src/domains/rmb_fx/view.py
++++ b/src/domains/rmb_fx/view.py
+@@ -1,26 +1,34 @@
+-"""隔离 DuckDB 视图：只消费已校验的批次。
++"""隔离 DuckDB 视图：只消费已校验的宏观观测批次。
+ 
+ 约束
+-- 输入是**显式批次集合**；每批通过 load_batch() 取得行与已校验 release 映射。
+-- 不扫 Parquet、不自动发现或筛选批次。
+-- 全部批次先校验，再写库；任一批次失败则整次加载失败，库内既有结果保持不变。
++- 输入是**显式批次集合**（调用方登记，或给出路径由本模块登记）；不自动发现、不筛选批次。
++- 每批走 load_batch()，取行数据与已校验 release 映射；批次身份与清单哈希先登记再校验。
++- 视图只接受 macro.observation；合法的 SAFE / FX 对象给明确范围错误。
++- 合并：同 release_id 内容一致才去重，冲突整次拒绝。
++- 全部校验通过后才在事务内替换表；异常回滚，旧结果与表结构不变。
+ - 按时点选版用 release.available_at（epoch 秒），不用批次 published_at。
+ """
+ 
+ from __future__ import annotations
+ 
++import hashlib
++from dataclasses import dataclass
+ from datetime import datetime
+ from pathlib import Path
+-from typing import Sequence
++from typing import Callable, Sequence
+ 
+ import duckdb
+ 
++from src.domains.rmb_fx.contracts import Release
+ from src.domains.rmb_fx.parquet_batch import (
+-    BatchReadError,
++    MANIFEST_NAME,
+     LoadedBatch,
+     load_batch,
++    read_manifest,
+ )
+ 
++VIEW_OBJECT = "macro.observation"
++
+ _OBS_COLUMNS = (
+     "series_id VARCHAR, period_start DATE, period_end DATE, release_id VARCHAR, "
+     "status VARCHAR, source_locator VARCHAR, value DOUBLE, observation_date DATE, "
+@@ -29,73 +37,123 @@ _OBS_COLUMNS = (
+ _REL_COLUMNS = (
+     "release_id VARCHAR, source_vintage VARCHAR, availability_basis VARCHAR, "
+     "available_at_iso VARCHAR, available_at_epoch DOUBLE, published_date DATE, "
+-    "source_timezone VARCHAR"
++    "source_timezone VARCHAR, raw_sha256 VARCHAR"
+ )
+ 
+ 
++class ViewError(Exception):
++    """视图层的显式错误：范围、登记、合并冲突、集合非法。"""
++
++    def __init__(self, code: str, message: str) -> None:
++        super().__init__(f"{code}: {message}")
++        self.code = code
++        self.message = message
++
++
++@dataclass(frozen=True)
++class BatchRef:
++    """登记的批次身份：dataset / batch_id / 清单哈希。"""
++
++    dataset: str
++    batch_id: str
++    manifest_sha256: str
++
++    def to_json(self) -> dict:
++        return {
++            "dataset": self.dataset,
++            "batch_id": self.batch_id,
++            "manifest_sha256": self.manifest_sha256,
++        }
++
++
++def _manifest_sha(path: Path) -> str:
++    return hashlib.sha256((Path(path) / MANIFEST_NAME).read_bytes()).hexdigest()
++
++
++def register_batches(batches: Sequence[str | Path]) -> tuple[BatchRef, ...]:
++    """显式登记：逐个读清单取身份与哈希（清单本身走 read_manifest 全套校验）。"""
++    refs: list[BatchRef] = []
++    for item in batches:
++        manifest = read_manifest(item)
++        refs.append(
++            BatchRef(
++                dataset=manifest.dataset,
++                batch_id=manifest.batch_id,
++                manifest_sha256=_manifest_sha(Path(item)),
++            )
++        )
++    return tuple(refs)
++
++
++def _release_signature(release: Release) -> tuple:
++    return (
++        release.source_url,
++        release.source_vintage,
++        release.source_timezone,
++        release.availability_basis.value,
++        release.available_at.isoformat(),
++        release.published_date,
++        release.raw_uri,
++        release.raw_sha256,
++    )
++
++
+ class ViewStore:
+-    """一个隔离的 DuckDB 视图；只接受 load_batch() 校验通过的批次。"""
++    """一个隔离的 DuckDB 视图；只接受登记过的宏观观测批次。"""
+ 
+     def __init__(self, conn: duckdb.DuckDBPyConnection | None = None) -> None:
+         self._conn = conn or duckdb.connect()
+-        self._ensure_empty()
++        self._registry: tuple[BatchRef, ...] = ()
++        self._ensure_tables()
+ 
+     @property
+     def conn(self) -> duckdb.DuckDBPyConnection:
+         return self._conn
+ 
+-    def _ensure_empty(self) -> None:
++    @property
++    def registry(self) -> tuple[BatchRef, ...]:
++        return self._registry
++
++    def _ensure_tables(self) -> None:
+         self._conn.execute(f"CREATE TABLE IF NOT EXISTS obs ({_OBS_COLUMNS})")
+         self._conn.execute(f"CREATE TABLE IF NOT EXISTS release ({_REL_COLUMNS})")
+ 
+     # ------------------------------------------------------------------ #
+     # 加载
+     # ------------------------------------------------------------------ #
+-    def load(self, batches: Sequence[str | Path]) -> int:
+-        """加载显式批次集合；全量校验通过后才写库，返回观测行数。"""
+-        loaded: list[LoadedBatch] = [load_batch(b) for b in batches]  # 任一批失败 → 此处抛出，库未动
++    def load(
++        self,
++        batches: Sequence[str | Path | BatchRef],
++        *,
++        batch_dirs: Sequence[str | Path] | None = None,
++        after_insert: Callable[[], None] | None = None,
++    ) -> int:
++        """加载显式批次集合。
+ 
+-        obs_values: list[list] = []
+-        rel_values: dict[str, list] = {}
+-        for batch in loaded:
+-            for row in batch.rows:
+-                obs_values.append(
+-                    [
+-                        row["series_id"],
+-                        row["period_start"],
+-                        row["period_end"],
+-                        row["release_id"],
+-                        row["status"],
+-                        row.get("source_locator"),
+-                        row.get("value"),
+-                        row.get("observation_date"),
+-                        batch.object_name,
+-                        batch.manifest.batch_id,
+-                    ]
+-                )
+-            for release in batch.releases.values():
+-                rel_values[release.release_id] = [
+-                    release.release_id,
+-                    release.source_vintage,
+-                    release.availability_basis.value,
+-                    release.available_at.isoformat(),
+-                    release.available_at.timestamp(),
+-                    release.published_date,
+-                    release.source_timezone,
+-                ]
++        - 传入 BatchRef 时须同时给等长 batch_dirs，并校验清单哈希与登记值一致；
++        - after_insert 仅供故障注入（模拟"事务已开始、已有写入之后"失败）。
++        """
++        if not batches:
++            raise ViewError("BATCH_SET_EMPTY", "显式批次集合不能为空")
++        dirs = self._resolve_dirs(batches, batch_dirs)
++        loaded = [self._load_one(d) for d in dirs]  # 任一批坏 → 整次失败，库未动
++        obs_values, rel_values = self._merge(loaded)
+ 
+         self._conn.execute("BEGIN TRANSACTION")
+         try:
+             self._conn.execute("CREATE TABLE obs_new AS SELECT * FROM obs WHERE 1=0")
+             self._conn.execute("CREATE TABLE release_new AS SELECT * FROM release WHERE 1=0")
+             if obs_values:
+-                placeholders = ", ".join(["?"] * 10)
+-                self._conn.executemany(f"INSERT INTO obs_new VALUES ({placeholders})", obs_values)
++                self._conn.executemany(
++                    f"INSERT INTO obs_new VALUES ({', '.join(['?'] * 10)})", obs_values
++                )
+             if rel_values:
+-                placeholders = ", ".join(["?"] * 7)
+                 self._conn.executemany(
+-                    f"INSERT INTO release_new VALUES ({placeholders})", list(rel_values.values())
++                    f"INSERT INTO release_new VALUES ({', '.join(['?'] * 8)})",
++                    list(rel_values.values()),
+                 )
++            if after_insert is not None:
++                after_insert()
+             self._conn.execute("DROP TABLE obs")
+             self._conn.execute("DROP TABLE release")
+             self._conn.execute("ALTER TABLE obs_new RENAME TO obs")
+@@ -104,8 +162,93 @@ class ViewStore:
+         except BaseException:
+             self._conn.execute("ROLLBACK")
+             raise
++
++        self._registry = tuple(self._registry_for(dirs))
+         return len(obs_values)
+ 
++    def _resolve_dirs(
++        self,
++        batches: Sequence[str | Path | BatchRef],
++        batch_dirs: Sequence[str | Path] | None,
++    ) -> list[Path]:
++        first = batches[0]
++        if isinstance(first, BatchRef):
++            if batch_dirs is None or len(batch_dirs) != len(batches):
++                raise ViewError("BATCH_SET_INVALID", "传入 BatchRef 时必须提供等长的 batch_dirs")
++            for ref, item in zip(batches, batch_dirs):
++                if ref.manifest_sha256 != _manifest_sha(Path(item)):
++                    raise ViewError(
++                        "REGISTRY_MISMATCH",
++                        f"{item}: 清单哈希与登记值 {ref.manifest_sha256} 不一致",
++                    )
++            return [Path(p) for p in batch_dirs]
++        return [Path(p) for p in batches]
++
++    def _load_one(self, batch_dir: Path) -> LoadedBatch:
++        loaded = load_batch(batch_dir)  # 身份/清单/数据/引用覆盖校验
++        if loaded.object_name != VIEW_OBJECT:
++            raise ViewError(
++                "VIEW_SCOPE_UNSUPPORTED",
++                f"{batch_dir}: object_name={loaded.object_name!r}，视图只接受 {VIEW_OBJECT}",
++            )
++        return loaded
++
++    def _registry_for(self, dirs: Sequence[Path]) -> list[BatchRef]:
++        return [
++            BatchRef(m.dataset, m.batch_id, _manifest_sha(Path(d)))
++            for d, m in ((Path(d), read_manifest(d)) for d in dirs)
++        ]
++
++    def _merge(self, loaded: Sequence[LoadedBatch]) -> tuple[list[list], dict[str, list]]:
++        obs: dict[tuple, list] = {}
++        rel: dict[str, list] = {}
++        signatures: dict[str, tuple] = {}
++
++        for batch in loaded:
++            for release in batch.releases.values():
++                sig = _release_signature(release)
++                seen = signatures.get(release.release_id)
++                if seen is not None and seen != sig:
++                    raise ViewError(
++                        "RELEASE_CONFLICT",
++                        f"release_id={release.release_id} 在多个批次中内容不一致",
++                    )
++                signatures[release.release_id] = sig
++                rel[release.release_id] = [
++                    release.release_id,
++                    release.source_vintage,
++                    release.availability_basis.value,
++                    release.available_at.isoformat(),
++                    release.available_at.timestamp(),
++                    release.published_date,
++                    release.source_timezone,
++                    release.raw_sha256,
++                ]
++            for row in batch.rows:
++                key = (
++                    row["series_id"],
++                    row["period_start"],
++                    row["period_end"],
++                    row["release_id"],
++                    row["status"],
++                    row.get("source_locator"),
++                    row.get("value"),
++                    row.get("observation_date"),
++                )
++                obs[key] = [
++                    row["series_id"],
++                    row["period_start"],
++                    row["period_end"],
++                    row["release_id"],
++                    row["status"],
++                    row.get("source_locator"),
++                    row.get("value"),
++                    row.get("observation_date"),
++                    batch.object_name,
++                    batch.manifest.batch_id,
++                ]
++        return list(obs.values()), rel
++
+     # ------------------------------------------------------------------ #
+     # 查询
+     # ------------------------------------------------------------------ #
+@@ -140,5 +283,12 @@ class ViewStore:
+         rel = self._conn.execute("SELECT count(*) FROM release").fetchone()[0]
+         return {"obs": obs, "release": rel}
+ 
++    def table_names(self) -> list[str]:
++        rows = self._conn.execute(
++            "SELECT table_name FROM information_schema.tables "
++            "WHERE table_schema='main' ORDER BY table_name"
++        ).fetchall()
++        return [r[0] for r in rows]
++
+ 
+-__all__ = ["ViewStore"]
++__all__ = ["VIEW_OBJECT", "BatchRef", "ViewError", "ViewStore", "register_batches"]
+diff --git a/tests/test_rmb_fx_view.py b/tests/test_rmb_fx_view.py
+index 1417907..2fca6ef 100644
+--- a/tests/test_rmb_fx_view.py
++++ b/tests/test_rmb_fx_view.py
+@@ -21,7 +21,7 @@ from src.domains.rmb_fx.parquet_batch import (
+     publish_parquet_batch,
+ )
+ from src.domains.rmb_fx.publish import BatchSpec
+-from src.domains.rmb_fx.view import ViewStore
++from src.domains.rmb_fx.view import BatchRef, ViewError, ViewStore, register_batches
+ 
+ CST = timezone(timedelta(hours=8))
+ 
+@@ -45,9 +45,9 @@ def _release(release_id, available_at, published_at=None, basis=AvailabilityBasi
+     )
+ 
+ 
+-def publish_release(out, rel):
++def publish_release(out, rel, batch_id=None):
+     return publish_parquet_batch(
+-        BatchSpec(batch_id=f"rel-{rel.release_id}", dataset="core.release",
++        BatchSpec(batch_id=batch_id or f"rel-{rel.release_id}", dataset="core.release",
+                   object_name="core.release", schema_version="v1", rows=[rel],
+                   published_at=datetime(2026, 12, 10, 9, 0, tzinfo=CST)),
+         out,
+@@ -203,3 +203,169 @@ def test_failed_load_on_empty_view_keeps_it_empty(tmp_path):
+ 
+     assert store.count() == {"obs": 0, "release": 0}
+     assert store.select_as_of(datetime(2027, 1, 1, tzinfo=CST)) == []
++
++
++# --------------------------------------------------------------------------- #
++# 3 · 显式批次集合登记
++# --------------------------------------------------------------------------- #
++def test_registry_records_identity_and_manifest_sha(tmp_path):
++    out = tmp_path / "store"
++    refs = register_batches(build_three_vintages(out))
++
++    assert [r.batch_id for r in refs] == ["obs-initial", "obs-revised", "obs-withdrawn"]
++    assert all(r.dataset == "macro.observation" for r in refs)
++    assert all(len(r.manifest_sha256) == 64 for r in refs)
++
++    store = ViewStore()
++    dirs = build_three_vintages(tmp_path / "store2")
++    refs2 = register_batches(dirs)
++    assert store.load(refs2, batch_dirs=dirs) == 3
++    assert store.registry == refs2
++
++
++def test_tampered_manifest_after_registration_is_rejected(tmp_path):
++    out = tmp_path / "store"
++    dirs = build_three_vintages(out)
++    refs = register_batches(dirs)
++
++    manifest = Path(dirs[0]) / MANIFEST_NAME
++    payload = json.loads(manifest.read_text(encoding="utf-8"))
++    payload["published_at"] = "2026-12-10T10:00:00+08:00"  # 改了清单内容
++    manifest.write_text(json.dumps(payload), encoding="utf-8")
++
++    store = ViewStore()
++    with pytest.raises(ViewError) as exc:
++        store.load(refs, batch_dirs=dirs)
++    assert exc.value.code == "REGISTRY_MISMATCH"
++    assert store.count() == {"obs": 0, "release": 0}
++
++
++def test_batch_order_does_not_change_result(tmp_path):
++    dirs = build_three_vintages(tmp_path / "store")
++
++    forward = ViewStore()
++    forward.load(dirs)
++    backward = ViewStore()
++    backward.load(list(reversed(dirs)))
++
++    for as_of in ("2026-11-01T00:00:00+08:00", "2026-11-10T00:00:00+08:00",
++                  "2026-12-10T00:00:00+08:00", "2027-01-20T00:00:00+08:00"):
++        at = datetime.fromisoformat(as_of)
++        assert forward.select_as_of(at) == backward.select_as_of(at)
++    assert forward.count() == backward.count() == {"obs": 3, "release": 3}
++
++
++# --------------------------------------------------------------------------- #
++# 4 · 范围与合并冲突
++# --------------------------------------------------------------------------- #
++def build_good_safe(out: Path) -> Path:
++    """完全合法的 SAFE 批次（不是坏批次）：用于范围错误。"""
++    ref = publish_release(out, _release("rel_safe_ok", datetime(2026, 11, 17, 0, 0, tzinfo=CST)))
++    row = SafeFxConversionMonthly(
++        period_month=date(2026, 10, 1), item="total", scope=Scope.ALL, currency="all",
++        release_id="rel_safe_ok", settlement_mn=1816200.0, sale_mn=1446500.0,
++        status=ObservationStatus.REPORTED, source_locator="synthetic",
++    )
++    return publish_parquet_batch(
++        BatchSpec(batch_id="safe-ok", dataset="safe.fx_conversion_monthly",
++                  object_name="safe.fx_conversion_monthly", schema_version="v1", rows=[row],
++                  published_at=datetime(2026, 12, 10, 9, 5, tzinfo=CST)),
++        out, release_batches=[ref.path],
++    ).path
++
++
++def test_legal_safe_batch_is_rejected_with_scope_error(tmp_path):
++    out = tmp_path / "store"
++    good_obs = build_three_vintages(out)
++    safe_batch = build_good_safe(out)
++
++    store = ViewStore()
++    store.load(good_obs[:2])
++    before = store.count()
++
++    with pytest.raises(ViewError) as exc:
++        store.load([good_obs[0], safe_batch])
++    assert exc.value.code == "VIEW_SCOPE_UNSUPPORTED"
++    assert "safe.fx_conversion_monthly" in exc.value.message
++    assert store.count() == before
++
++
++def build_conflicting_release(out: Path):
++    """同一个 release_id 出现在两个批次里，内容不同。"""
++    r_a = publish_release(out, _release("rel_dup", datetime(2026, 11, 9, 9, 30, tzinfo=CST)),
++                          batch_id="rel-dup-a")
++    b_a = publish_obs(out, r_a, "rel_dup", 2.3, batch_id="obs-dup-a")
++    r_b = publish_release(out, _release("rel_dup", datetime(2026, 12, 9, 10, 0, tzinfo=CST)),
++                          batch_id="rel-dup-b")
++    b_b = publish_obs(out, r_b, "rel_dup", 2.4, batch_id="obs-dup-b")
++    return b_a.path, b_b.path
++
++
++def test_release_conflict_across_batches_rejects_whole_load(tmp_path):
++    out = tmp_path / "store"
++    stable = build_three_vintages(out)
++    store = ViewStore()
++    store.load(stable[:2])
++    before_counts = store.count()
++    before_rows = store.select_as_of(datetime(2026, 12, 10, tzinfo=CST))
++
++    a, b = build_conflicting_release(out)
++    with pytest.raises(ViewError) as exc:
++        store.load([a, b])
++    assert exc.value.code == "RELEASE_CONFLICT"
++    assert "rel_dup" in exc.value.message
++
++    assert store.count() == before_counts
++    assert store.select_as_of(datetime(2026, 12, 10, tzinfo=CST)) == before_rows
++    leaked = store.conn.execute(
++        "SELECT count(*) FROM obs WHERE release_id = 'rel_dup'"
++    ).fetchone()[0]
++    assert leaked == 0
++
++
++def test_identical_release_across_batches_is_deduped(tmp_path):
++    """同一 release_id 内容一致：按批不去重、按 release 去重。"""
++    out = tmp_path / "store"
++    r = publish_release(out, _release("rel_shared", datetime(2026, 11, 9, 9, 30, tzinfo=CST)))
++    b1 = publish_obs(out, r, "rel_shared", 2.3, batch_id="obs-s1")
++    b2 = publish_obs(out, r, "rel_shared", 2.3, batch_id="obs-s2")  # 同引用、同行内容
++
++    store = ViewStore()
++    store.load([b1.path, b2.path])
++    assert store.count() == {"obs": 1, "release": 1}
++
++
++# --------------------------------------------------------------------------- #
++# 5 · 事务内回滚（事务已开始、已有写入之后失败）
++# --------------------------------------------------------------------------- #
++def test_failure_after_writes_rolls_back_without_temp_tables(tmp_path):
++    out = tmp_path / "store"
++    dirs = build_three_vintages(out)
++
++    store = ViewStore()
++    store.load(dirs[:2])
++    before_counts = store.count()
++    before_tables = store.table_names()
++    before_rows = store.select_as_of(datetime(2026, 12, 10, tzinfo=CST))
++    assert before_tables == ["obs", "release"]
++
++    def boom():
++        raise RuntimeError("模拟写库之后、提交之前失败")
++
++    with pytest.raises(RuntimeError):
++        store.load(dirs, after_insert=boom)
++
++    # 旧结果不变
++    assert store.count() == before_counts
++    assert store.select_as_of(datetime(2026, 12, 10, tzinfo=CST)) == before_rows
++    # 无临时表残留
++    assert store.table_names() == ["obs", "release"]
++    # 撤回批次没有漏进库
++    leaked = store.conn.execute(
++        "SELECT count(*) FROM obs WHERE batch_id = 'obs-withdrawn'"
++    ).fetchone()[0]
++    assert leaked == 0
++
++    # 回滚之后仍可正常加载
++    assert store.load(dirs) == 3
++    assert store.table_names() == ["obs", "release"]
+-- 
+2.43.0
+

@@ -1,0 +1,264 @@
+<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'><title>rmb_fx 部署门禁登记册</title><style>
+@page { size: A4; margin: 18mm 15mm; }
+body { font-family:"Noto Sans CJK SC","Source Han Sans SC","WenQuanYi Zen Hei",<NAS>-serif;
+       font-size:10.3pt; line-height:1.55; color:#1a1a1a; }
+h1 { font-size:19pt; border-bottom:2px solid #c05621; padding-bottom:6px; }
+h2 { font-size:13.5pt; color:#c05621; margin-top:20px; border-left:4px solid #c05621; padding-left:8px; }
+h3 { font-size:11.4pt; margin-top:15px; color:#2d3748; }
+table { border-collapse:collapse; width:100%; margin:8px 0 14px; font-size:9.3pt; }
+th,td { border:1px solid #cbd5e0; padding:5px 7px; text-align:left; vertical-align:top; }
+th { background:#fffaf0; }
+tr:nth-child(even) td { background:#fafafa; }
+code { background:#f1f5f9; padding:1px 4px; border-radius:3px; font-size:8.8pt; }
+pre { background:#f7fafc; border:1px solid #e2e8f0; padding:9px; font-size:8.5pt; }
+ul,ol { margin:6px 0 10px 18px; }
+li { margin:2px 0; }
+hr { border:none; border-top:1px solid #e2e8f0; margin:16px 0; }
+</style></head><body><h1>rmb_fx 部署门禁登记册</h1>
+<p><strong>适用对象</strong>：finance-data MCP（生产 0.1.0 → 候选 0.3.0-rmbfx）
+<strong>依据</strong>：<code>1137b85</code> 隔离验收签收（193 条全绿）+ 2026-12-10 生产基线与候选镜像对账
+<strong>状态</strong>：全部未启动，<strong>未做任何生产改动</strong>
+<strong>生成</strong>：2026-12-11 ｜ Hermes @ <LAN_HOST></p>
+<hr />
+<h2>一、怎么用这份登记册</h2>
+<p>每一项是一条<strong>独立门禁</strong>，必须单独拿到授权才能执行。级别含义：</p>
+<ul>
+<li><strong>P0</strong>：切换前必须通过，不过就不能切</li>
+<li><strong>P1</strong>：切换前应通过，风险已量化但有条件可接受</li>
+<li><strong>P2</strong>：可以在切换后补，但要有明确跟踪人</li>
+<li><strong>R</strong>：独立轮次，与切换无强先后关系</li>
+</ul>
+<p>执行原则沿用本机纪律：先只读诊断 → 出 CR 卡（commands / impact / risk / rollback / verify）→ 你批 → 执行 → 逐项验证 → 记录。</p>
+<hr />
+<h2>二、门禁总表</h2>
+<table>
+<thead>
+<tr>
+<th>编号</th>
+<th>门禁</th>
+<th>级别</th>
+<th>当前状态</th>
+<th>证据来源</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>DEP-01</td>
+<td>生产基线重建 S1–S7</td>
+<td>P0</td>
+<td>仅计划，未启动</td>
+<td>production_baseline_candidate_20261210</td>
+</tr>
+<tr>
+<td>DEP-02</td>
+<td>Python 3.12.16 vs 3.12.14 行为影响</td>
+<td>P0</td>
+<td>未验证（仅测试未暴露差异）</td>
+<td>candidate_baseline_run_20261210 · D1</td>
+</tr>
+<tr>
+<td>DEP-03</td>
+<td>healthcheck 口径（compose vs 镜像）</td>
+<td>P1</td>
+<td>未决定</td>
+<td>同上 · D6</td>
+</tr>
+<tr>
+<td>DEP-04</td>
+<td><code>/data</code> 属主 100 vs 1000</td>
+<td>P1</td>
+<td>未统一</td>
+<td>同上 · D7</td>
+</tr>
+<tr>
+<td>DEP-05</td>
+<td>rmb_fx 代码进生产的合并方式</td>
+<td>P0</td>
+<td>未授权</td>
+<td>1137b85（未 push）</td>
+</tr>
+<tr>
+<td>DEP-06</td>
+<td>基础镜像 digest 可复现</td>
+<td>P2</td>
+<td>候选已固定，生产历史未留档</td>
+<td>同上 · D2</td>
+</tr>
+<tr>
+<td>DEP-07</td>
+<td><code>.pyc</code> / <code>.bak</code> / 文件集合差异</td>
+<td>P2</td>
+<td>已确认为有意排除</td>
+<td>同上 · D3/D4/D5</td>
+</tr>
+<tr>
+<td>DEP-08</td>
+<td>回滚演练（切标签 + 重启）</td>
+<td>P0</td>
+<td>未演练</td>
+<td>production_baseline_candidate · G8</td>
+</tr>
+<tr>
+<td>DEP-09</td>
+<td>真实 CFETS / 货币网数据接入</td>
+<td>R</td>
+<td>未开始</td>
+<td>签收报告第五节</td>
+</tr>
+<tr>
+<td>DEP-10</td>
+<td>reports.py 与调度接入</td>
+<td>R</td>
+<td>未开始（本轮明确排除）</td>
+<td>签收报告第八节</td>
+</tr>
+<tr>
+<td>DEP-11</td>
+<td><code>tests/test_research_package.py</code> 归属</td>
+<td>P2</td>
+<td>未定（镜像内不存在）</td>
+<td>candidate_baseline_run · 第 5 节</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>三、逐项说明</h2>
+<h3>DEP-01 生产基线重建（S1–S7）</h3>
+<ul>
+<li><strong>现状</strong>：生产跑 0.1.0（<code>sha256:a15773e9…c915</code>，2026-08-29 构建），候选 0.3.0-rmbfx 已冻结</li>
+<li><strong>S1–S7 含义</strong>：S1 组装候选目录 → S2 逐文件 sha256 对账 → S3 构建 → S4 静态镜像核对 → S5 隔离启动 → S6 回归 → S7 按 G1–G8 判定</li>
+<li><strong>通过判据</strong>：G1 文件集合 100% 对齐、G2 无 <code>.pyc</code>/<code>.bak</code>/<code>data</code>/<code>vendor</code>/<code>docs</code>、G3 freeze 一致、G4 PID1 与只读 rootfs、G5 回归 0 失败、G6 无生产路径依赖、G7 RMB FX 是否混入按本轮决定、G8 可回滚</li>
+<li><strong>注意</strong>：G7 在本轮语义已变——rmb_fx 现在是<strong>要进生产的内容</strong>，评审时不能再用"镜像内无 <code>src/domains</code>"作判据，须改为"包含预期文件集合"</li>
+<li><strong>回滚</strong>：候选与 0.1.0 并存，回滚 = 切回旧标签 + 重启容器</li>
+</ul>
+<h3>DEP-02 Python 3.12.16 / 3.12.14</h3>
+<ul>
+<li><strong>现状</strong>：候选固定 <code>python:3.12-slim@sha256:5b5fe805…5016</code>（3.12.16），生产 3.12.14，生产基础 digest <strong>未留档</strong></li>
+<li><strong>风险</strong>：patch 版本差异可能影响 duckdb 扩展加载、<code>zoneinfo</code>、<code>datetime.fromisoformat</code> 边界解析（本轮大量依赖带偏移 ISO 文本）</li>
+<li><strong>通过判据（建议）</strong>：在 3.12.16 上跑 193 条 + 一次"同夹具两版本输出 diff"，差异为空或已解释</li>
+<li><strong>回滚</strong>：无（只验证，不切换）</li>
+</ul>
+<h3>DEP-03 healthcheck 口径</h3>
+<ul>
+<li><strong>现状</strong>：生产靠 compose 的 healthcheck 显示 <code>healthy</code>；候选镜像内无 HEALTHCHECK，<code>docker inspect</code> 无 health 字段</li>
+<li><strong>决策点</strong>：写进镜像（谁跑都健康检查） vs 留在 compose（镜像保持纯净）</li>
+<li><strong>建议</strong>：写进 compose 并显式声明 <code>--interval/--retries</code>，与现网一致，减少镜像层变更</li>
+<li><strong>验证</strong>：<code>docker inspect --format '{{.State.Health.Status}}'</code> 返回 <code>healthy</code></li>
+</ul>
+<h3>DEP-04 <code>/data</code> 属主</h3>
+<ul>
+<li><strong>现状</strong>：生产宿主 uid 1000 + canonical <code>777</code>；候选命名卷内 <code>app(100)</code></li>
+<li><strong>风险</strong>：切换后若沿用命名卷，宿主侧备份脚本（以 uid 1000 运行）可能无写权限</li>
+<li><strong>通过判据</strong>：选定一种后，写一次 + 读一次 + 宿主备份脚本跑通</li>
+<li><strong>回滚</strong>：切回旧容器即可（数据目录不变）</li>
+</ul>
+<h3>DEP-05 rmb_fx 合并方式</h3>
+<ul>
+<li><strong>现状</strong>：<code>feat/rmb-fx-parquet-batches</code> 停在 <code>1137b85</code>，未 push、未 merge</li>
+<li><strong>三个选项</strong>：</li>
+<li><strong>merge 到 main</strong>（保留完整 13+1 提交链，历史可追溯）</li>
+<li><strong>squash 成 1 个提交</strong>（主线干净，但丢掉逐轮验收粒度）</li>
+<li><strong>不动分支，只按 patch 打进新镜像</strong>（最快，但代码历史与镜像不一致）</li>
+<li><strong>建议</strong>：选项 1（merge），理由是本项目每轮都有独立签收记录，提交粒度是证据链的一部分</li>
+<li><strong>需你批准</strong>：是否 push 到远端（本轮全程未 push）</li>
+</ul>
+<h3>DEP-06 基础镜像 digest</h3>
+<ul>
+<li><strong>现状</strong>：候选已固定 digest，可复现；生产 0.1.0 的 digest 当年未记录，无法用旧 digest 重建</li>
+<li><strong>影响</strong>：不影响切换，只影响"重建 0.1.0"这一回退路径（回退靠现存镜像层，不靠重建）</li>
+<li><strong>建议</strong>：切换前 <code>docker save</code> 备份 0.1.0 镜像到磁盘，把"可重建"变成"有实物"</li>
+</ul>
+<h3>DEP-07 文件集合差异</h3>
+<ul>
+<li><strong>现状</strong>：<code>.pyc</code> 37→0、<code>.bak.*</code> 14→0、<code>/app</code> 120→70，均确认为 <code>.dockerignore</code> 有意排除</li>
+<li><strong>结论</strong>：不影响功能，与 DEP-01 的 G2 判据一致</li>
+<li><strong>待办</strong>：无（仅登记）</li>
+</ul>
+<h3>DEP-08 回滚演练</h3>
+<ul>
+<li><strong>现状</strong>：G8 只写了"回滚 = 切标签 + 重启"，<strong>未实际演练</strong></li>
+<li><strong>通过判据</strong>：在隔离容器上跑一次"起候选 → 切回旧标签 → MCP 探活 32 工具 → 业务用例 10 条"，总耗时与步骤写进记录</li>
+<li><strong>建议</strong>：与 DEP-01 同一窗口做，耗时估 5–10 分钟</li>
+</ul>
+<h3>DEP-09 真实数据接入（R）</h3>
+<ul>
+<li><strong>现状</strong>：本轮全部夹具为合成构造，<code>verifiable_source</code> 只验证分类逻辑</li>
+<li><strong>需要</strong>：CFETS / 中国货币网抓取路径、原始件归档策略（<code>raw_uri</code> + <code>raw_sha256</code>）、交易日历权威来源</li>
+<li><strong>风险</strong>：真实日历与夹具日历可能结构不同（节假日、临时休市），要重跑 T1 的覆盖门禁用例</li>
+</ul>
+<h3>DEP-10 reports.py 与调度（R）</h3>
+<ul>
+<li><strong>现状</strong>：Flash 结论目前只能在隔离库产出，没有落库与推送路径</li>
+<li><strong>需要</strong>：报告层接入方案、调度时点、失败告警</li>
+<li><strong>边界</strong>：不允许把研究结论写成交易建议语（沿用 existing 规则）</li>
+</ul>
+<h3>DEP-11 <code>test_research_package.py</code> 归属</h3>
+<ul>
+<li><strong>现状</strong>：宿主有、镜像内不存在，现网从未跑过</li>
+<li><strong>选项</strong>：补进镜像 / 从宿主删除 / 明确标注为本地实验件</li>
+<li><strong>建议</strong>：先确认它测的是什么，再决定；不确认就保持现状</li>
+</ul>
+<hr />
+<h2>四、建议执行顺序</h2>
+<pre><code>第 1 批（只读，无风险）
+  DEP-02 两版本输出 diff · DEP-06 docker save 备份 · DEP-11 归属确认
+
+第 2 批（隔离验证）
+  DEP-01 S1–S7 重跑（G7 判据改为&quot;包含预期文件&quot;）· DEP-08 回滚演练
+
+第 3 批（需你逐项批准的变更）
+  DEP-03 healthcheck 口径 · DEP-04 属主 · DEP-05 合并与 push
+
+第 4 批（独立轮次）
+  DEP-09 真实数据 · DEP-10 报告层与调度
+</code></pre>
+<hr />
+<h2>五、需要你现在决定的五件事</h2>
+<ol>
+<li><strong>DEP-05</strong>：<code>feat/rmb-fx-parquet-batches</code> 用 merge / squash / patch，哪一种？是否允许 push 远端？</li>
+<li><strong>DEP-03</strong>：healthcheck 写进镜像，还是保留在 compose？</li>
+<li><strong>DEP-04</strong>：<code>/data</code> 统一到宿主 uid 1000，还是容器 uid 100？</li>
+<li><strong>DEP-02</strong>：是否接受"两版本同夹具输出 diff 为空即视为通过"，还是要求更严格的兼容性证明？</li>
+<li><strong>优先级</strong>：先做 DEP-01（重建+切换准备），还是先做 DEP-09（真实数据接入）？</li>
+</ol>
+<hr />
+<h2>六、这份登记册与已有文档的关系</h2>
+<table>
+<thead>
+<tr>
+<th>文档</th>
+<th>内容</th>
+<th>位置</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>rmbfx_phase1a_signoff_20261211.pdf</code></td>
+<td>本轮隔离验收签收（193 条、负向对照、来源分栏）</td>
+<td><code>S:\tasks\20261211-rmbfx-t3-001\artifacts\</code></td>
+</tr>
+<tr>
+<td><code>production_baseline_candidate_20261210.md/pdf</code></td>
+<td>S1–S7 计划、G1–G8 门槛、挂载与回滚定义</td>
+<td><code><HERMES_DATA>
+</tr>
+<tr>
+<td><code>candidate_baseline_run_20261210.md/pdf</code></td>
+<td>D1–D7 差异实测、候选镜像身份、freeze 对比</td>
+<td><code><HERMES_DATA>
+</tr>
+<tr>
+<td><code>production_baseline_diff_20261210.md/pdf</code></td>
+<td>生产运行身份与依赖对账</td>
+<td><code><HERMES_DATA>
+</tr>
+<tr>
+<td><strong>本登记册</strong></td>
+<td>把上述门禁<strong>收敛成一张可勾选的表</strong>，带上级别、判据、决策点</td>
+<td>本文件</td>
+</tr>
+</tbody>
+</table>
+<p>此前没有单页登记册，门禁散在三份文档里；这份是本轮收尾时补的汇总视图，内容不新增任何未验证结论。</p>
+<hr />
+<p><em>本登记册只登记门禁与判据，不含任何生产变更。所有"建议"均标注为建议，实际执行需逐项授权。</em></p></body></html>

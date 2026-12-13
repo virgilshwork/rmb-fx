@@ -1,0 +1,82 @@
+.............F.FF...............F                                        [100%]
+=================================== FAILURES ===================================
+___________ test_expected_date_selected_before_available_at_ordering ___________
+
+tmp_path = PosixPath('/tmp/pytest-of-app/pytest-0/test_expected_date_selected_be0')
+
+    def test_expected_date_selected_before_available_at_ordering(tmp_path):
+        """应有观测日的同刻冲突不被更晚的非应有观测日记录掩盖；无关日噪音也不阻断清晰报价。"""
+        out = tmp_path / "a"
+        # 应有观测日 10-30：11-02 09:30 两条同刻异值候选
+        a1 = publish_fx(out, rid="rel_e_1029", available_at=datetime(2026, 11, 3, 9, 30, tzinfo=CST),
+                        rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 29),
+                               7.2000, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
+        a2 = publish_fx(out, rid="rel_e_1030_a", available_at=datetime(2026, 11, 2, 9, 30, tzinfo=CST),
+                        rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30),
+                               7.1234, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
+        a3 = publish_fx(out, rid="rel_e_1030_b", available_at=datetime(2026, 11, 2, 9, 30, tzinfo=CST),
+                        rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30),
+                               7.9999, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
+        store = FxStore()
+        store.load([standard_calendar(out), a1, a2, a3])
+>       with pytest.raises(ViewError) as exc:
+             ^^^^^^^^^^^^^^^^^^^^^^^^
+E       Failed: DID NOT RAISE <class 'src.domains.rmb_fx.view.ViewError'>
+
+tests/test_rmb_fx_fx_monthly.py:400: Failed
+____________________ test_series_basis_mismatch_is_blocked _____________________
+
+tmp_path = PosixPath('/tmp/pytest-of-app/pytest-0/test_series_basis_mismatch_is_0')
+
+    def test_series_basis_mismatch_is_blocked(tmp_path):
+        """序列登记口径与行不符即 FX_BASIS_MISMATCH；指数口径不得带方向/取价口径。"""
+        out = tmp_path / "basis"
+        wrong_tb = publish_fx(out, rid="rel_basis_cnh_on_cny",
+                              available_at=datetime(2026, 11, 2, 9, 30, tzinfo=CST),
+                              rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30),
+                                     7.1234, "reported", QuoteDirection.CNY_PER_USD,
+                                     "17:00 HKT closing", None)])
+        store = FxStore()
+        store.load([standard_calendar(out), wrong_tb])
+>       with pytest.raises(ViewError) as exc:
+             ^^^^^^^^^^^^^^^^^^^^^^^^
+E       Failed: DID NOT RAISE <class 'src.domains.rmb_fx.view.ViewError'>
+
+tests/test_rmb_fx_fx_monthly.py:466: Failed
+_____ test_check_fx_comparable_blocks_cross_series_direction_or_time_basis _____
+
+tmp_path = PosixPath('/tmp/pytest-of-app/pytest-0/test_check_fx_comparable_block0')
+
+    def test_check_fx_comparable_blocks_cross_series_direction_or_time_basis(tmp_path):
+        """同口径放行；跨序列/跨方向/跨取价口径/跨类型全部 FX_BASIS_MISMATCH，不自动倒数。"""
+>       from src.domains.rmb_fx.fx_monthly import check_fx_comparable
+E       ImportError: cannot import name 'check_fx_comparable' from 'src.domains.rmb_fx.fx_monthly' (/workspace/src/domains/rmb_fx/fx_monthly.py)
+
+tests/test_rmb_fx_fx_monthly.py:483: ImportError
+_____________________ test_index_level_rejects_time_basis ______________________
+
+    def test_index_level_rejects_time_basis():
+        """指数口径不得携带双边收盘口径（T2 行级门禁收紧）。"""
+        row = FxPriceMonthEnd(
+            series_id="cfets_rmb_index",
+            report_month=date(2026, 10, 1),
+            release_id="r1",
+            instrument_kind=InstrumentKind.INDEX_LEVEL,
+            observed_date=date(2026, 10, 30),
+            value=103.77,
+            status=ObservationStatus.REPORTED,
+            source_locator="announcement",
+            time_basis="16:30 CST closing",
+            official_mom_pct=0.55,
+        )
+>       with pytest.raises(GateError) as exc:
+             ^^^^^^^^^^^^^^^^^^^^^^^^
+E       Failed: DID NOT RAISE <class 'src.domains.rmb_fx.gates.GateError'>
+
+tests/test_rmb_fx_gates_strict.py:234: Failed
+=========================== short test summary info ============================
+FAILED tests/test_rmb_fx_fx_monthly.py::test_expected_date_selected_before_available_at_ordering
+FAILED tests/test_rmb_fx_fx_monthly.py::test_series_basis_mismatch_is_blocked
+FAILED tests/test_rmb_fx_fx_monthly.py::test_check_fx_comparable_blocks_cross_series_direction_or_time_basis
+FAILED tests/test_rmb_fx_gates_strict.py::test_index_level_rejects_time_basis
+4 failed, 29 passed in 8.17s

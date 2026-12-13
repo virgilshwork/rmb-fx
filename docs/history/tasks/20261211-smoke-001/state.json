@@ -1,0 +1,1 @@
+{"task":"20261211-smoke-001","state":"done","plan_sha256":"bae890a59f337dd38e7bb5cd0d0d80574ab6c50b7b1fe46ef2129ffec99bfb03","started_at":"2026-12-11T15:41:17+08:00","finished_at":"2026-12-11T15:41:17+08:00","steps":{"P1":"pass","P2":"pass","P3":"pass"},"blocker":null}

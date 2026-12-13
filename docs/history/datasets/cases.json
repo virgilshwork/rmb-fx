@@ -1,0 +1,14 @@
+[
+  {"id": "A1_normal",  "tool": "resolve_ticker_cik", "arguments": {"ticker": "AAPL"}},
+  {"id": "A2_empty",   "tool": "resolve_ticker_cik", "arguments": {"ticker": "ZZZZ"}},
+  {"id": "A3_invalid", "tool": "resolve_ticker_cik", "arguments": {"ticker": ""}},
+
+  {"id": "B1_normal",  "tool": "get_facts_package", "arguments": {"ticker": "TESTX", "run_id": "run-synth-1"}},
+  {"id": "B2_empty",   "tool": "get_facts_package", "arguments": {"ticker": "NODATA", "run_id": "run-synth-1"}},
+  {"id": "B3_invalid", "tool": "get_facts_package", "arguments": {"ticker": "", "run_id": ""}},
+
+  {"id": "C1_normal",  "tool": "warehouse_query", "arguments": {"sql": "SELECT * FROM demo ORDER BY a"}},
+  {"id": "C2_empty",   "tool": "warehouse_query", "arguments": {"sql": "SELECT * FROM demo WHERE a > 10"}},
+  {"id": "C3_invalid", "tool": "warehouse_query", "arguments": {"sql": "SELECT * FRM demo"}},
+  {"id": "C4_invalid_write", "tool": "warehouse_query", "arguments": {"sql": "DELETE FROM demo"}}
+]

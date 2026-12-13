@@ -1,0 +1,1695 @@
+From 2cf8c938e72cb329f05850e9f8a7867c51417ae7 Mon Sep 17 00:00:00 2001
+From: hermes <hermes@local>
+Date: Thu, 10 Dec 2026 10:44:56 +0800
+Subject: [PATCH] =?UTF-8?q?feat(rmb=5Ffx):=20Phase=201a=20batch=201=20?=
+ =?UTF-8?q?=E2=80=94=20Canonical=20=E5=AD=97=E6=AE=B5=E5=A5=91=E7=BA=A6?=
+ =?UTF-8?q?=E3=80=81=E9=97=A8=E7=A6=81=E4=B8=8E=E7=BA=AF=E5=86=85=E5=AD=98?=
+ =?UTF-8?q?=E9=80=89=E7=89=88?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- 八个逻辑对象（7 Canonical + 1 报告层 report.snapshot）
+- 门禁：业务键唯一、引用有效、枚举、状态-数值、SAFE 双金额列、可用时点规则
+- 选版：as_of 过滤、修订、撤回不复活、同时刻冲突 VERSION_ORDER_UNVERIFIED
+- 无持久化读写、无 Parquet、无 DuckDB、无抓取与调度
+---
+ src/domains/rmb_fx/__init__.py          |  77 ++++++
+ src/domains/rmb_fx/contracts.py         | 305 +++++++++++++++++++++++
+ src/domains/rmb_fx/gates.py             | 202 +++++++++++++++
+ src/domains/rmb_fx/versioning.py        | 110 +++++++++
+ tests/fixtures/rmb_fx/cpi_vintages.json |  72 ++++++
+ tests/fixtures/rmb_fx/releases.json     |  83 +++++++
+ tests/fixtures/rmb_fx/safe_202610.json  |  72 ++++++
+ tests/test_rmb_fx_contracts.py          | 178 +++++++++++++
+ tests/test_rmb_fx_gates.py              | 316 ++++++++++++++++++++++++
+ tests/test_rmb_fx_versioning.py         | 179 ++++++++++++++
+ 10 files changed, 1594 insertions(+)
+ create mode 100644 src/domains/rmb_fx/__init__.py
+ create mode 100644 src/domains/rmb_fx/contracts.py
+ create mode 100644 src/domains/rmb_fx/gates.py
+ create mode 100644 src/domains/rmb_fx/versioning.py
+ create mode 100644 tests/fixtures/rmb_fx/cpi_vintages.json
+ create mode 100644 tests/fixtures/rmb_fx/releases.json
+ create mode 100644 tests/fixtures/rmb_fx/safe_202610.json
+ create mode 100644 tests/test_rmb_fx_contracts.py
+ create mode 100644 tests/test_rmb_fx_gates.py
+ create mode 100644 tests/test_rmb_fx_versioning.py
+
+diff --git a/src/domains/rmb_fx/__init__.py b/src/domains/rmb_fx/__init__.py
+new file mode 100644
+index 0000000..6b1ac17
+--- /dev/null
++++ b/src/domains/rmb_fx/__init__.py
+@@ -0,0 +1,77 @@
++"""rmb_fx domain: Canonical 字段契约、门禁与（纯内存）选版。
++
++首批范围（Phase 1a batch 1）：
++- contracts.py   八个逻辑对象的字段契约与枚举
++- gates.py       业务键/引用/枚举/状态-数值/SAFE 双金额列/时点门禁
++- versioning.py  as_of 选版的纯内存实现（不做任何持久化读写）
++
++明确不含：Parquet 发布、批次清单、文件读写、DuckDB、抓取与调度。
++"""
++
++from src.domains.rmb_fx.contracts import (  # noqa: F401
++    CANONICAL_OBJECTS,
++    REPORT_OBJECTS,
++    OBJECT_LAYERS,
++    AvailabilityBasis,
++    Frequency,
++    Layer,
++    Measure,
++    MacroObservation,
++    MacroSeries,
++    ObservationStatus,
++    Release,
++    ReportSnapshot,
++    SafeCrossborderMonthly,
++    SafeFxConversionMonthly,
++    SeasonalAdjustment,
++    TradingCalendarEntry,
++    FxPriceMonthEnd,
++    Unit,
++)
++from src.domains.rmb_fx.gates import (  # noqa: F401
++    GateError,
++    check_as_of_order,
++    check_business_key_unique,
++    check_period,
++    check_references,
++    check_release,
++    check_safe_double_column,
++    check_status_value_consistency,
++)
++from src.domains.rmb_fx.versioning import (  # noqa: F401
++    Selection,
++    VersionOrderUnverified,
++    select_as_of,
++)
++
++__all__ = [
++    "CANONICAL_OBJECTS",
++    "REPORT_OBJECTS",
++    "OBJECT_LAYERS",
++    "AvailabilityBasis",
++    "Frequency",
++    "Layer",
++    "Measure",
++    "ObservationStatus",
++    "SeasonalAdjustment",
++    "Unit",
++    "Release",
++    "TradingCalendarEntry",
++    "FxPriceMonthEnd",
++    "SafeCrossborderMonthly",
++    "SafeFxConversionMonthly",
++    "MacroSeries",
++    "MacroObservation",
++    "ReportSnapshot",
++    "GateError",
++    "check_as_of_order",
++    "check_business_key_unique",
++    "check_period",
++    "check_references",
++    "check_release",
++    "check_safe_double_column",
++    "check_status_value_consistency",
++    "Selection",
++    "VersionOrderUnverified",
++    "select_as_of",
++]
+diff --git a/src/domains/rmb_fx/contracts.py b/src/domains/rmb_fx/contracts.py
+new file mode 100644
+index 0000000..31d7724
+--- /dev/null
++++ b/src/domains/rmb_fx/contracts.py
+@@ -0,0 +1,305 @@
++"""八个逻辑对象的字段契约与枚举（统一实施规范 §2）。
++
++分层约定（规范更正项）：
++- 七个 Canonical 事实对象：core.release / ref.trading_calendar /
++  fx.price_month_end / safe.crossborder_monthly / safe.fx_conversion_monthly /
++  macro.series / macro.observation
++- 一个报告层对象：report.snapshot —— 属报告层，不与 Canonical 事实表一起发布
++
++本模块只描述形状与合法取值，不做校验（校验在 gates.py）。
++所有金额字段按规范统一以百万为单位入库，原始单位与转换依据另存。
++"""
++
++from __future__ import annotations
++
++from dataclasses import dataclass, field
++from datetime import date, datetime
++from enum import Enum
++from typing import Any
++
++
++class Layer(str, Enum):
++    """对象所属发布层。"""
++
++    CANONICAL = "canonical"
++    REPORT = "report"
++
++
++class AvailabilityBasis(str, Enum):
++    """可用时点的证据强度（规范 §3.1）。"""
++
++    VERIFIED_TIMESTAMP = "verified_timestamp"
++    VERIFIED_DATE_ONLY = "verified_date_only"
++    FIRST_SEEN = "first_seen"
++
++
++class ObservationStatus(str, Enum):
++    REPORTED = "reported"
++    SUPPRESSED = "suppressed"
++    WITHDRAWN = "withdrawn"
++
++
++class Frequency(str, Enum):
++    """D=日，M=月，Q=季，E=生效日阶梯（政策利率等）。"""
++
++    D = "D"
++    M = "M"
++    Q = "Q"
++    E = "E"
++
++
++class Measure(str, Enum):
++    """计量方式。官方同比与自算同比必须使用不同 series。"""
++
++    LEVEL = "level"
++    YOY_PCT = "yoy_pct"
++    YTD_YOY_PCT = "ytd_yoy_pct"
++    MOM_PCT = "mom_pct"
++    YIELD_PCT = "yield_pct"
++    BALANCE = "balance"
++
++
++class Unit(str, Enum):
++    """入库单位白名单。金额一律百万，bp 仅用于利差派生值。"""
++
++    PCT = "pct"
++    INDEX_PT = "index_pt"
++    USD_MN = "usd_mn"
++    CNY_MN = "cny_mn"
++    BP = "bp"
++
++
++class SeasonalAdjustment(str, Enum):
++    SA = "SA"
++    NSA = "NSA"
++    NA = "NA"
++    UNKNOWN = "UNKNOWN"
++
++
++class Scope(str, Enum):
++    """结售汇统计范围。代客、银行自身、全口径必须显式区分。"""
++
++    CUSTOMER = "customer"
++    BANK_SELF = "bank_self"
++    ALL = "all"
++
++
++class QuoteDirection(str, Enum):
++    """报价方向。原始报价方向不得改写。"""
++
++    USD_PER_CNY = "usd_per_cny"
++    CNY_PER_USD = "cny_per_usd"
++
++
++@dataclass(frozen=True)
++class Release:
++    """core.release —— 可辨认的发布版本。"""
++
++    release_id: str
++    source_url: str
++    source_vintage: str
++    source_timezone: str
++    availability_basis: AvailabilityBasis
++    available_at: datetime
++    fetched_at: datetime
++    raw_uri: str
++    raw_sha256: str
++    published_date: date | None = None
++    published_at: datetime | None = None
++
++    layer = Layer.CANONICAL
++    object_name = "core.release"
++
++    def business_key(self) -> tuple[str]:
++        return (self.release_id,)
++
++
++@dataclass(frozen=True)
++class TradingCalendarEntry:
++    """ref.trading_calendar —— 日历版本 × 序列 × 日期。"""
++
++    calendar_version: str
++    series_id: str
++    calendar_date: date
++    expected_value: bool
++    basis: str
++    coverage_start: date
++    coverage_end: date
++
++    layer = Layer.CANONICAL
++    object_name = "ref.trading_calendar"
++
++    def business_key(self) -> tuple[str, str, date]:
++        return (self.calendar_version, self.series_id, self.calendar_date)
++
++
++@dataclass(frozen=True)
++class FxPriceMonthEnd:
++    """fx.price_month_end —— 序列 × 所属月 × 发布版本。"""
++
++    series_id: str
++    report_month: date
++    release_id: str
++    observed_date: date
++    quote_direction: QuoteDirection
++    time_basis: str
++    value: float | None
++    status: ObservationStatus
++    source_locator: str
++
++    layer = Layer.CANONICAL
++    object_name = "fx.price_month_end"
++
++    def business_key(self) -> tuple[str, date, str]:
++        return (self.series_id, self.report_month, self.release_id)
++
++
++@dataclass(frozen=True)
++class SafeCrossborderMonthly:
++    """safe.crossborder_monthly —— 月份 × 项目 × 币种及口径 × 发布版本。"""
++
++    period_month: date
++    item: str
++    currency: str
++    scope: str
++    release_id: str
++    income_mn: float | None
++    expenditure_mn: float | None
++    status: ObservationStatus
++    source_locator: str
++    original_unit: str | None = None
++    conversion_basis: str | None = None
++
++    layer = Layer.CANONICAL
++    object_name = "safe.crossborder_monthly"
++
++    def business_key(self) -> tuple[date, str, str, str, str]:
++        return (self.period_month, self.item, self.currency, self.scope, self.release_id)
++
++    def net_mn(self) -> float | None:
++        """净收款 = 收入 − 支出。任一侧缺失则返回 None，绝不按 0 补齐。"""
++        if self.income_mn is None or self.expenditure_mn is None:
++            return None
++        return self.income_mn - self.expenditure_mn
++
++
++@dataclass(frozen=True)
++class SafeFxConversionMonthly:
++    """safe.fx_conversion_monthly —— 月份 × 项目 × 统计范围 × 币种 × 发布版本。"""
++
++    period_month: date
++    item: str
++    scope: Scope
++    currency: str
++    release_id: str
++    settlement_mn: float | None
++    sale_mn: float | None
++    status: ObservationStatus
++    source_locator: str
++    original_unit: str | None = None
++    conversion_basis: str | None = None
++
++    layer = Layer.CANONICAL
++    object_name = "safe.fx_conversion_monthly"
++
++    def business_key(self) -> tuple[date, str, str, str, str]:
++        return (self.period_month, self.item, self.scope.value, self.currency, self.release_id)
++
++    def net_mn(self) -> float | None:
++        """净结汇 = 结汇 − 售汇。任一侧缺失则返回 None。"""
++        if self.settlement_mn is None or self.sale_mn is None:
++            return None
++        return self.settlement_mn - self.sale_mn
++
++
++@dataclass(frozen=True)
++class MacroSeries:
++    """macro.series —— 一个 series_id 对应固定口径；口径实质变化时另建序列。"""
++
++    series_id: str
++    label_zh: str
++    economy: str
++    theme: str
++    frequency: Frequency
++    measure: Measure
++    unit: Unit
++    seasonal_adjustment: SeasonalAdjustment
++    provider: str
++    definition: str
++    tenor: str | None = None
++    source_series_code: str | None = None
++
++    layer = Layer.CANONICAL
++    object_name = "macro.series"
++
++    def business_key(self) -> tuple[str]:
++        return (self.series_id,)
++
++
++@dataclass(frozen=True)
++class MacroObservation:
++    """macro.observation —— series × 统计区间 × 发布版本。"""
++
++    series_id: str
++    period_start: date
++    period_end: date
++    release_id: str
++    status: ObservationStatus
++    source_locator: str
++    value: float | None = None
++    observation_date: date | None = None
++
++    layer = Layer.CANONICAL
++    object_name = "macro.observation"
++
++    def business_key(self) -> tuple[str, date, date, str]:
++        return (self.series_id, self.period_start, self.period_end, self.release_id)
++
++
++@dataclass(frozen=True)
++class ReportSnapshot:
++    """report.snapshot —— 报告层冻结清单指针，不与 Canonical 事实表一起发布。"""
++
++    report_month: date
++    report_kind: str
++    report_version: int
++    as_of: datetime
++    generated_at: datetime
++    rules_version: str
++    manifest_uri: str
++    manifest_sha256: str
++    inputs: tuple[str, ...] = field(default_factory=tuple)
++
++    layer = Layer.REPORT
++    object_name = "report.snapshot"
++
++    def business_key(self) -> tuple[date, str, int]:
++        return (self.report_month, self.report_kind, self.report_version)
++
++
++# 规范更正项：八个逻辑对象，其中报告层对象单列。
++OBJECT_LAYERS: dict[str, Layer] = {
++    "core.release": Layer.CANONICAL,
++    "ref.trading_calendar": Layer.CANONICAL,
++    "fx.price_month_end": Layer.CANONICAL,
++    "safe.crossborder_monthly": Layer.CANONICAL,
++    "safe.fx_conversion_monthly": Layer.CANONICAL,
++    "macro.series": Layer.CANONICAL,
++    "macro.observation": Layer.CANONICAL,
++    "report.snapshot": Layer.REPORT,
++}
++
++CANONICAL_OBJECTS: tuple[str, ...] = tuple(
++    name for name, layer in OBJECT_LAYERS.items() if layer is Layer.CANONICAL
++)
++REPORT_OBJECTS: tuple[str, ...] = tuple(
++    name for name, layer in OBJECT_LAYERS.items() if layer is Layer.REPORT
++)
++
++
++def object_layer(obj: Any) -> Layer:
++    """按实例反查所属层；不在契约内的类型直接拒绝。"""
++    name = getattr(obj, "object_name", None)
++    if name not in OBJECT_LAYERS:
++        raise ValueError(f"未登记的逻辑对象: {name!r}")
++    return OBJECT_LAYERS[name]
+diff --git a/src/domains/rmb_fx/gates.py b/src/domains/rmb_fx/gates.py
+new file mode 100644
+index 0000000..d1434a1
+--- /dev/null
++++ b/src/domains/rmb_fx/gates.py
+@@ -0,0 +1,202 @@
++"""门禁：业务键、引用、枚举、状态-数值、SAFE 双金额列、可用时点与 as_of 顺序。
++
++首批范围只覆盖规范 §6 Phase 1a 的机制验证项：
++业务键与引用、SAFE 双金额列、发布时点边界（由 available_at 规则体现）。
++
++不含（后续批次）：交易日历缺报价（CALENDAR_UNCOVERED / OBSERVATION_MISSING）、
++9 月基期缺失（BASELINE_MISSING）、Flash 正式门禁。这些在首批不实现、不计通过。
++"""
++
++from __future__ import annotations
++
++from datetime import date, datetime, time, timedelta, timezone
++from typing import Iterable
++from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
++
++from src.domains.rmb_fx.contracts import (
++    AvailabilityBasis,
++    Layer,
++    OBJECT_LAYERS,
++    ObservationStatus,
++    QuoteDirection,
++    Release,
++    Scope,
++)
++
++
++class GateError(Exception):
++    """门禁失败。code 为稳定的机器可读标识，供测试与报告引用。"""
++
++    def __init__(self, code: str, message: str) -> None:
++        super().__init__(f"{code}: {message}")
++        self.code = code
++        self.message = message
++
++
++def _tz(name: str) -> ZoneInfo:
++    try:
++        return ZoneInfo(name)
++    except ZoneInfoNotFoundError as exc:  # pragma: no cover - 环境缺 tzdata 时触发
++        raise GateError("TZ_UNKNOWN", f"无法解析时区 {name!r}") from exc
++
++
++def _require_aware(value: datetime, field: str) -> datetime:
++    if value.tzinfo is None or value.tzinfo.utcoffset(value) is None:
++        raise GateError("NAIVE_DATETIME", f"{field} 必须带时区")
++    return value
++
++
++# --------------------------------------------------------------------------- #
++# 发布与可用时点（规范 §3.1）
++# --------------------------------------------------------------------------- #
++def check_release(release: Release) -> Release:
++    """校验发布记录，并确认 available_at 与 availability_basis 自洽。"""
++    basis = release.availability_basis
++    if basis is AvailabilityBasis.VERIFIED_TIMESTAMP:
++        if release.published_at is None:
++            raise GateError("PUBLISHED_AT_MISSING", "verified_timestamp 必须有 published_at")
++        published = _require_aware(release.published_at, "published_at")
++        available = _require_aware(release.available_at, "available_at")
++        if available != published:
++            raise GateError(
++                "AVAILABLE_AT_MISMATCH",
++                "verified_timestamp 的 available_at 必须等于 published_at",
++            )
++    elif basis is AvailabilityBasis.VERIFIED_DATE_ONLY:
++        if release.published_date is None:
++            raise GateError("PUBLISHED_DATE_MISSING", "verified_date_only 必须有 published_date")
++        available = _require_aware(release.available_at, "available_at")
++        expected = datetime.combine(
++            release.published_date + timedelta(days=1), time(0, 0), tzinfo=_tz(release.source_timezone)
++        )
++        if available != expected:
++            raise GateError(
++                "AVAILABLE_AT_MISMATCH",
++                f"verified_date_only 的 available_at 必须为源站时区次日零点（期望 {expected.isoformat()}）",
++            )
++    elif basis is AvailabilityBasis.FIRST_SEEN:
++        fetched = _require_aware(release.fetched_at, "fetched_at")
++        available = _require_aware(release.available_at, "available_at")
++        if available != fetched:
++            raise GateError("AVAILABLE_AT_MISMATCH", "first_seen 的 available_at 必须等于 fetched_at")
++    else:  # pragma: no cover - Enum 已封闭
++        raise GateError("BASIS_UNKNOWN", f"未知 availability_basis: {basis!r}")
++
++    _tz(release.source_timezone)  # 校验 IANA 时区名可用，DST 由 ZoneInfo 处理
++    if not release.raw_sha256:
++        raise GateError("RAW_SHA256_MISSING", "发布记录必须带 raw_sha256")
++    if not release.raw_uri:
++        raise GateError("RAW_URI_MISSING", "发布记录必须带 raw_uri")
++    return release
++
++
++def check_as_of_order(as_of: datetime, generated_at: datetime) -> None:
++    """规范 §3.3：as_of 不得晚于生成时点。"""
++    if _require_aware(as_of, "as_of") > _require_aware(generated_at, "generated_at"):
++        raise GateError("AS_OF_AFTER_GENERATED", "as_of 不能晚于 generated_at")
++
++
++# --------------------------------------------------------------------------- #
++# 基础形状
++# --------------------------------------------------------------------------- #
++def check_period(period_start: date, period_end: date) -> None:
++    if period_start > period_end:
++        raise GateError("PERIOD_INVERTED", f"{period_start} > {period_end}")
++
++
++def check_status_value_consistency(status: ObservationStatus, value: float | None) -> None:
++    """reported 必须有值；非 reported 必须无值。"""
++    if status is ObservationStatus.REPORTED:
++        if value is None:
++            raise GateError("VALUE_MISSING", "reported 记录必须有数值")
++    elif value is not None:
++        raise GateError("VALUE_UNEXPECTED", f"{status.value} 记录不得携带数值")
++
++
++def check_safe_double_column(
++    first: float | None, second: float | None, status: ObservationStatus, *, labels: str
++) -> None:
++    """SAFE 双金额列：同为 reported 且都有值，或同为空且非 reported。
++
++    单边缺失（一侧有值一侧为空）不得标 reported —— 规范 §2 末段。
++    """
++    has_first = first is not None
++    has_second = second is not None
++    if status is ObservationStatus.REPORTED:
++        if not (has_first and has_second):
++            raise GateError(
++                "INCONSISTENT_PAIR",
++                f"{labels} 双侧必须同时有值才可标 reported（first={first!r}, second={second!r}）",
++            )
++    else:
++        if has_first or has_second:
++            raise GateError(
++                "INCONSISTENT_PAIR",
++                f"{labels} 在 {status.value} 状态下双侧必须为空（first={first!r}, second={second!r}）",
++            )
++
++
++# --------------------------------------------------------------------------- #
++# 业务键与引用
++# --------------------------------------------------------------------------- #
++def check_business_key_unique(objects: Iterable[object]) -> None:
++    """同一业务键不得重复。release 主键重复同样视为冲突。"""
++    seen: dict[tuple, str] = {}
++    for obj in objects:
++        key_fn = getattr(obj, "business_key", None)
++        if key_fn is None:
++            raise GateError("NOT_A_CONTRACT_OBJECT", f"{type(obj).__name__} 无 business_key()")
++        name = getattr(obj, "object_name", type(obj).__name__)
++        key = (name, key_fn())
++        if key in seen:
++            raise GateError(
++                "DUPLICATE_BUSINESS_KEY", f"{name} 业务键重复: {key_fn()}"
++            )
++        seen[key] = name
++
++
++def check_references(
++    objects: Iterable[object],
++    *,
++    release_ids: Iterable[str],
++    series_ids: Iterable[str] = (),
++) -> None:
++    """事实表引用的 release / series 必须存在。"""
++    releases = set(release_ids)
++    series = set(series_ids)
++    for obj in objects:
++        rid = getattr(obj, "release_id", None)
++        if rid is not None and rid not in releases:
++            raise GateError(
++                "REFERENCE_INVALID", f"{obj.object_name} 引用不存在的 release_id={rid}"
++            )
++        sid = getattr(obj, "series_id", None)
++        if sid is not None and series and sid not in series:
++            raise GateError(
++                "REFERENCE_INVALID", f"{obj.object_name} 引用不存在的 series_id={sid}"
++            )
++
++
++def check_object_layer(obj: object, expected: Layer) -> None:
++    """确认对象落在预期层：Canonical 事实表与报告层不得混发布。"""
++    name = getattr(obj, "object_name", None)
++    if name not in OBJECT_LAYERS:
++        raise GateError("NOT_A_CONTRACT_OBJECT", f"未登记对象 {name!r}")
++    actual = OBJECT_LAYERS[name]
++    if actual is not expected:
++        raise GateError(
++            "LAYER_MISMATCH", f"{name} 属 {actual.value} 层，不应出现在 {expected.value} 层"
++        )
++
++
++__all__ = [
++    "GateError",
++    "check_release",
++    "check_as_of_order",
++    "check_period",
++    "check_status_value_consistency",
++    "check_safe_double_column",
++    "check_business_key_unique",
++    "check_references",
++    "check_object_layer",
++]
+diff --git a/src/domains/rmb_fx/versioning.py b/src/domains/rmb_fx/versioning.py
+new file mode 100644
+index 0000000..29c590b
+--- /dev/null
++++ b/src/domains/rmb_fx/versioning.py
+@@ -0,0 +1,110 @@
++"""as_of 选版：纯内存实现，不做任何持久化读写。
++
++规则（规范 §3.2）：
++1. 先筛 available_at <= as_of
++2. 按业务键 (series_id, period_start, period_end) 分组
++3. 组内取 available_at 最新的候选；若同一 available_at 上出现内容不一致
++   （value 或 status 不同）的多个版本且顺序无法核实 → VERSION_ORDER_UNVERIFIED，
++   不得用 ID 字典序择真
++4. 内容与状态完全一致的重复（同文件重抓）不触发冲突，按 release_id 稳定择一
++5. 选中版本为 withdrawn 时返回 withdrawn 状态且无值，不回退更早版本
++
++不含（后续批次）：共同观测日缺报价、基线缺失、Flash/正式门禁。
++"""
++
++from __future__ import annotations
++
++from dataclasses import dataclass
++from datetime import date, datetime
++from typing import Iterable, Mapping, Sequence
++
++from src.domains.rmb_fx.contracts import MacroObservation, ObservationStatus, Release
++
++
++class VersionOrderUnverified(Exception):
++    """同一业务键在同一可用时点存在内容不一致的多个版本，且修订顺序无法核实。"""
++
++    code = "VERSION_ORDER_UNVERIFIED"
++
++    def __init__(self, business_key: tuple, release_ids: Sequence[str]) -> None:
++        super().__init__(
++            f"{self.code}: 业务键 {business_key} 在同一 available_at 上存在不一致版本 "
++            f"{sorted(release_ids)}"
++        )
++        self.business_key = business_key
++        self.release_ids = tuple(sorted(release_ids))
++
++
++@dataclass(frozen=True)
++class Selection:
++    series_id: str
++    period_start: date
++    period_end: date
++    release_id: str
++    status: ObservationStatus
++    available_at: datetime
++    value: float | None
++
++
++def _content_signature(obs: MacroObservation) -> tuple:
++    """判断“是否同一内容的重复”只看向外可见的事实：值、状态与统计区间。"""
++    return (obs.value, obs.status.value, obs.period_start, obs.period_end)
++
++
++def select_as_of(
++    observations: Iterable[MacroObservation],
++    releases: Mapping[str, Release],
++    as_of: datetime,
++) -> list[Selection]:
++    """返回 as_of 时点上、每个业务键各一条可读记录。"""
++    if as_of.tzinfo is None or as_of.tzinfo.utcoffset(as_of) is None:
++        raise ValueError("as_of 必须带时区")
++
++        # 1) 按可用时点过滤
++    visible: dict[tuple[str, date, date], list[MacroObservation]] = {}
++    for obs in observations:
++        release = releases.get(obs.release_id)
++        if release is None:
++            raise KeyError(f"release 缺失: {obs.release_id}")
++        if release.available_at <= as_of:
++            visible.setdefault((obs.series_id, obs.period_start, obs.period_end), []).append(obs)
++
++    selections: list[Selection] = []
++    for key in sorted(visible, key=lambda k: (k[0], k[1], k[2])):
++        group = visible[key]
++        latest_at = max(releases[o.release_id].available_at for o in group)
++        candidates = [o for o in group if releases[o.release_id].available_at == latest_at]
++
++        signatures = {_content_signature(o) for o in candidates}
++        if len(signatures) > 1:
++            raise VersionOrderUnverified(key, [o.release_id for o in candidates])
++
++        chosen = sorted(candidates, key=lambda o: o.release_id)[0]
++        selections.append(
++            Selection(
++                series_id=chosen.series_id,
++                period_start=chosen.period_start,
++                period_end=chosen.period_end,
++                release_id=chosen.release_id,
++                status=chosen.status,
++                available_at=latest_at,
++                value=chosen.value,
++            )
++        )
++    return selections
++
++
++def select_one(
++    observations: Iterable[MacroObservation],
++    releases: Mapping[str, Release],
++    as_of: datetime,
++    business_key: tuple[str, date, date],
++) -> Selection | None:
++    """按业务键取单条；尚不可见或不存在时返回 None（不伪造缺失语义）。"""
++    for sel in select_as_of(observations, releases, as_of):
++        if (sel.series_id, sel.period_start, sel.period_end) == business_key:
++            return sel
++    return None
++
++
++__all__ = ["Selection", "VersionOrderUnverified", "select_as_of", "select_one"]
+diff --git a/tests/fixtures/rmb_fx/cpi_vintages.json b/tests/fixtures/rmb_fx/cpi_vintages.json
+new file mode 100644
+index 0000000..7375167
+--- /dev/null
++++ b/tests/fixtures/rmb_fx/cpi_vintages.json
+@@ -0,0 +1,72 @@
++{
++  "_comment": "CPI 同比的三段版本：v1 初值 2.3、v2 修订 2.4、v3 撤回。用于修订/撤回/同时刻冲突的选版测试。",
++  "observations": [
++    {
++      "series_id": "cn_cpi_yoy",
++      "period_start": "2026-10-01",
++      "period_end": "2026-10-31",
++      "release_id": "rel_cpi_v1",
++      "status": "reported",
++      "value": 2.3,
++      "source_locator": "sheet1!B2"
++    },
++    {
++      "series_id": "cn_cpi_yoy",
++      "period_start": "2026-10-01",
++      "period_end": "2026-10-31",
++      "release_id": "rel_cpi_v2_revised",
++      "status": "reported",
++      "value": 2.4,
++      "source_locator": "sheet1!B2"
++    },
++    {
++      "series_id": "cn_cpi_yoy",
++      "period_start": "2026-10-01",
++      "period_end": "2026-10-31",
++      "release_id": "rel_cpi_v3_withdrawn",
++      "status": "withdrawn",
++      "value": null,
++      "source_locator": "notice"
++    }
++  ],
++  "conflicting_same_time": [
++    {
++      "series_id": "cn_cpi_yoy",
++      "period_start": "2026-10-01",
++      "period_end": "2026-10-31",
++      "release_id": "rel_dup_a",
++      "status": "reported",
++      "value": 2.4,
++      "source_locator": "sheet1!B2"
++    },
++    {
++      "series_id": "cn_cpi_yoy",
++      "period_start": "2026-10-01",
++      "period_end": "2026-10-31",
++      "release_id": "rel_dup_b",
++      "status": "reported",
++      "value": 2.5,
++      "source_locator": "sheet1!B2"
++    }
++  ],
++  "identical_same_time": [
++    {
++      "series_id": "cn_cpi_yoy",
++      "period_start": "2026-10-01",
++      "period_end": "2026-10-31",
++      "release_id": "rel_dup_a",
++      "status": "reported",
++      "value": 2.4,
++      "source_locator": "sheet1!B2"
++    },
++    {
++      "series_id": "cn_cpi_yoy",
++      "period_start": "2026-10-01",
++      "period_end": "2026-10-31",
++      "release_id": "rel_dup_b",
++      "status": "reported",
++      "value": 2.4,
++      "source_locator": "sheet1!B2"
++    }
++  ]
++}
+diff --git a/tests/fixtures/rmb_fx/releases.json b/tests/fixtures/rmb_fx/releases.json
+new file mode 100644
+index 0000000..d63063a
+--- /dev/null
++++ b/tests/fixtures/rmb_fx/releases.json
+@@ -0,0 +1,83 @@
++{
++  "_comment": "发布记录夹具。rel_safe_202610 仅核实到源站日期 2026-11-16（Asia/Shanghai），因此 available_at 取次日零点。",
++  "releases": [
++    {
++      "release_id": "rel_cpi_v1",
++      "source_url": "https://www.stats.gov.cn/fixture/cpi-202610",
++      "source_vintage": "v1",
++      "source_timezone": "Asia/Shanghai",
++      "availability_basis": "verified_timestamp",
++      "published_date": "2026-11-09",
++      "published_at": "2026-11-09T09:30:00+08:00",
++      "available_at": "2026-11-09T09:30:00+08:00",
++      "fetched_at": "2026-11-09T10:05:00+08:00",
++      "raw_uri": "file://fixture/cpi_202610_v1.xlsx",
++      "raw_sha256": "sha-cpi-v1"
++    },
++    {
++      "release_id": "rel_cpi_v2_revised",
++      "source_url": "https://www.stats.gov.cn/fixture/cpi-202610-revised",
++      "source_vintage": "v2-revised",
++      "source_timezone": "Asia/Shanghai",
++      "availability_basis": "verified_timestamp",
++      "published_date": "2026-12-09",
++      "published_at": "2026-12-09T10:00:00+08:00",
++      "available_at": "2026-12-09T10:00:00+08:00",
++      "fetched_at": "2026-12-09T10:30:00+08:00",
++      "raw_uri": "file://fixture/cpi_202610_v2.xlsx",
++      "raw_sha256": "sha-cpi-v2"
++    },
++    {
++      "release_id": "rel_cpi_v3_withdrawn",
++      "source_url": "https://www.stats.gov.cn/fixture/cpi-202610-withdrawn",
++      "source_vintage": "v3-withdrawn",
++      "source_timezone": "Asia/Shanghai",
++      "availability_basis": "verified_timestamp",
++      "published_date": "2027-01-10",
++      "published_at": "2027-01-10T10:00:00+08:00",
++      "available_at": "2027-01-10T10:00:00+08:00",
++      "fetched_at": "2027-01-10T11:00:00+08:00",
++      "raw_uri": "file://fixture/cpi_202610_v3_withdrawn.pdf",
++      "raw_sha256": "sha-cpi-v3"
++    },
++    {
++      "release_id": "rel_safe_202610",
++      "source_url": "https://www.safe.gov.cn/fixture/2026-11-16",
++      "source_vintage": "v1",
++      "source_timezone": "Asia/Shanghai",
++      "availability_basis": "verified_date_only",
++      "published_date": "2026-11-16",
++      "published_at": null,
++      "available_at": "2026-11-17T00:00:00+08:00",
++      "fetched_at": "2026-11-18T09:12:00+08:00",
++      "raw_uri": "file://fixture/safe_202610.xlsx",
++      "raw_sha256": "sha-safe-202610-v1"
++    },
++    {
++      "release_id": "rel_dup_a",
++      "source_url": "https://www.stats.gov.cn/fixture/dup-a",
++      "source_vintage": "dup-a",
++      "source_timezone": "Asia/Shanghai",
++      "availability_basis": "verified_timestamp",
++      "published_date": "2026-12-20",
++      "published_at": "2026-12-20T10:00:00+08:00",
++      "available_at": "2026-12-20T10:00:00+08:00",
++      "fetched_at": "2026-12-20T10:30:00+08:00",
++      "raw_uri": "file://fixture/dup-a.xlsx",
++      "raw_sha256": "sha-dup-a"
++    },
++    {
++      "release_id": "rel_dup_b",
++      "source_url": "https://www.stats.gov.cn/fixture/dup-b",
++      "source_vintage": "dup-b",
++      "source_timezone": "Asia/Shanghai",
++      "availability_basis": "verified_timestamp",
++      "published_date": "2026-12-20",
++      "published_at": "2026-12-20T10:00:00+08:00",
++      "available_at": "2026-12-20T10:00:00+08:00",
++      "fetched_at": "2026-12-20T10:31:00+08:00",
++      "raw_uri": "file://fixture/dup-b.xlsx",
++      "raw_sha256": "sha-dup-b"
++    }
++  ]
++}
+diff --git a/tests/fixtures/rmb_fx/safe_202610.json b/tests/fixtures/rmb_fx/safe_202610.json
+new file mode 100644
+index 0000000..7fd7556
+--- /dev/null
++++ b/tests/fixtures/rmb_fx/safe_202610.json
+@@ -0,0 +1,72 @@
++{
++  "_comment": "2026 年 10 月 SAFE 夹具。金额以百万为单位入库（1 亿元 = 100 百万），原始单位为亿元人民币。含一条单边缺失与一条 suppressed 样例。",
++  "crossborder": [
++    {
++      "period_month": "2026-10-01",
++      "item": "total",
++      "currency": "all",
++      "scope": "non_bank_private",
++      "release_id": "rel_safe_202610",
++      "income_mn": 5133000.0,
++      "expenditure_mn": 4616000.0,
++      "status": "reported",
++      "source_locator": "sheet:代客涉外收付款!B3:C3",
++      "original_unit": "cny_100mn",
++      "conversion_basis": "1 亿元 = 100 百万"
++    },
++    {
++      "period_month": "2026-10-01",
++      "item": "goods",
++      "currency": "all",
++      "scope": "non_bank_private",
++      "release_id": "rel_safe_202610",
++      "income_mn": 3200000.0,
++      "expenditure_mn": null,
++      "status": "reported",
++      "source_locator": "sheet:代客涉外收付款!B6:C6",
++      "original_unit": "cny_100mn",
++      "conversion_basis": "1 亿元 = 100 百万"
++    },
++    {
++      "period_month": "2026-10-01",
++      "item": "services",
++      "currency": "all",
++      "scope": "non_bank_private",
++      "release_id": "rel_safe_202610",
++      "income_mn": null,
++      "expenditure_mn": null,
++      "status": "suppressed",
++      "source_locator": "sheet:代客涉外收付款!B9:C9",
++      "original_unit": "cny_100mn",
++      "conversion_basis": "1 亿元 = 100 百万"
++    }
++  ],
++  "conversion": [
++    {
++      "period_month": "2026-10-01",
++      "item": "total",
++      "scope": "all",
++      "currency": "all",
++      "release_id": "rel_safe_202610",
++      "settlement_mn": 1816200.0,
++      "sale_mn": 1446500.0,
++      "status": "reported",
++      "source_locator": "sheet:银行结售汇!B3:C3",
++      "original_unit": "cny_100mn",
++      "conversion_basis": "1 亿元 = 100 百万"
++    },
++    {
++      "period_month": "2026-10-01",
++      "item": "total",
++      "scope": "customer",
++      "currency": "all",
++      "release_id": "rel_safe_202610",
++      "settlement_mn": 1680000.0,
++      "sale_mn": null,
++      "status": "reported",
++      "source_locator": "sheet:代客结售汇!B3:C3",
++      "original_unit": "cny_100mn",
++      "conversion_basis": "1 亿元 = 100 百万"
++    }
++  ]
++}
+diff --git a/tests/test_rmb_fx_contracts.py b/tests/test_rmb_fx_contracts.py
+new file mode 100644
+index 0000000..08b3719
+--- /dev/null
++++ b/tests/test_rmb_fx_contracts.py
+@@ -0,0 +1,178 @@
++"""八个逻辑对象契约：登记、分层与业务键形状。"""
++
++from datetime import date, datetime
++
++from src.domains.rmb_fx.contracts import (
++    CANONICAL_OBJECTS,
++    OBJECT_LAYERS,
++    REPORT_OBJECTS,
++    AvailabilityBasis,
++    Frequency,
++    Layer,
++    MacroObservation,
++    MacroSeries,
++    Measure,
++    Release,
++    ReportSnapshot,
++    SafeCrossborderMonthly,
++    SafeFxConversionMonthly,
++    SeasonalAdjustment,
++    Scope,
++    TradingCalendarEntry,
++    FxPriceMonthEnd,
++    ObservationStatus,
++    QuoteDirection,
++    Unit,
++    object_layer,
++)
++
++
++def _release(rid: str = "r1") -> Release:
++    tz = "Asia/Shanghai"
++    ts = datetime.fromisoformat("2026-11-09T09:30:00+08:00")
++    return Release(
++        release_id=rid,
++        source_url="https://example.invalid/x",
++        source_vintage="v1",
++        source_timezone=tz,
++        availability_basis=AvailabilityBasis.VERIFIED_TIMESTAMP,
++        available_at=ts,
++        fetched_at=ts,
++        raw_uri="file://fixture/x.xlsx",
++        raw_sha256="sha-x",
++        published_date=date(2026, 11, 9),
++        published_at=ts,
++    )
++
++
++def test_eight_logical_objects_split_seven_plus_one():
++    assert len(OBJECT_LAYERS) == 8
++    assert len(CANONICAL_OBJECTS) == 7
++    assert REPORT_OBJECTS == ("report.snapshot",)
++    assert set(CANONICAL_OBJECTS) | set(REPORT_OBJECTS) == set(OBJECT_LAYERS)
++
++
++def test_report_snapshot_is_report_layer_only():
++    snap = ReportSnapshot(
++        report_month=date(2026, 11, 1),
++        report_kind="official",
++        report_version=1,
++        as_of=datetime.fromisoformat("2026-11-17T00:00:00+08:00"),
++        generated_at=datetime.fromisoformat("2026-11-18T09:00:00+08:00"),
++        rules_version="rules-v1",
++        manifest_uri="file://manifest.json",
++        manifest_sha256="sha-m",
++    )
++    assert object_layer(snap) is Layer.REPORT
++    assert "report.snapshot" not in CANONICAL_OBJECTS
++
++
++def test_object_layer_rejects_unknown_object():
++    class Unknown:
++        object_name = "not.registered"
++
++    try:
++        object_layer(Unknown())
++    except ValueError as exc:
++        assert "未登记" in str(exc)
++    else:  # pragma: no cover
++        raise AssertionError("未登记对象应被拒绝")
++
++
++def test_business_keys_are_shaped_per_spec():
++    rel = _release()
++    assert rel.business_key() == ("r1",)
++
++    cal = TradingCalendarEntry(
++        calendar_version="cal-2026",
++        series_id="cn_ust10y",
++        calendar_date=date(2026, 10, 30),
++        expected_value=True,
++        basis="market_calendar",
++        coverage_start=date(2026, 1, 1),
++        coverage_end=date(2026, 12, 31),
++    )
++    assert cal.business_key() == ("cal-2026", "cn_ust10y", date(2026, 10, 30))
++
++    fx = FxPriceMonthEnd(
++        series_id="cfets_rmb_index",
++        report_month=date(2026, 10, 1),
++        release_id="r1",
++        observed_date=date(2026, 10, 30),
++        quote_direction=QuoteDirection.CNY_PER_USD,
++        time_basis="official_close",
++        value=103.77,
++        status=ObservationStatus.REPORTED,
++        source_locator="announcement:3443302",
++    )
++    assert fx.business_key() == ("cfets_rmb_index", date(2026, 10, 1), "r1")
++
++    series = MacroSeries(
++        series_id="cn_cpi_yoy",
++        label_zh="CPI 同比",
++        economy="CN",
++        theme="prices",
++        frequency=Frequency.M,
++        measure=Measure.YOY_PCT,
++        unit=Unit.PCT,
++        seasonal_adjustment=SeasonalAdjustment.NSA,
++        provider="NBS",
++        definition="居民消费价格指数同比",
++    )
++    assert series.business_key() == ("cn_cpi_yoy",)
++
++    obs = MacroObservation(
++        series_id="cn_cpi_yoy",
++        period_start=date(2026, 10, 1),
++        period_end=date(2026, 10, 31),
++        release_id="r1",
++        status=ObservationStatus.REPORTED,
++        source_locator="sheet1!B2",
++        value=2.3,
++    )
++    assert obs.business_key() == ("cn_cpi_yoy", date(2026, 10, 1), date(2026, 10, 31), "r1")
++
++
++def test_merged_period_is_preserved_not_collapsed():
++    """1–2 月合并期保存完整区间，不压成单月。"""
++    obs = MacroObservation(
++        series_id="cn_industrial_output_yoy",
++        period_start=date(2026, 1, 1),
++        period_end=date(2026, 2, 28),
++        release_id="r1",
++        status=ObservationStatus.REPORTED,
++        source_locator="sheet1!B2",
++        value=0.8,
++    )
++    key = obs.business_key()
++    assert key[1] == date(2026, 1, 1) and key[2] == date(2026, 2, 28)
++    assert (key[2] - key[1]).days > 27
++
++
++def test_net_amounts_refuse_to_fill_missing_side():
++    """任一侧缺失时净额返回 None，绝不按 0 补齐。"""
++    cross = SafeCrossborderMonthly(
++        period_month=date(2026, 10, 1),
++        item="goods",
++        currency="all",
++        scope="non_bank_private",
++        release_id="r1",
++        income_mn=3200000.0,
++        expenditure_mn=None,
++        status=ObservationStatus.REPORTED,
++        source_locator="x",
++    )
++    assert cross.net_mn() is None
++
++    conv = SafeFxConversionMonthly(
++        period_month=date(2026, 10, 1),
++        item="total",
++        scope=Scope.ALL,
++        currency="all",
++        release_id="r1",
++        settlement_mn=1816200.0,
++        sale_mn=None,
++        status=ObservationStatus.REPORTED,
++        source_locator="x",
++    )
++    assert conv.net_mn() is None
+diff --git a/tests/test_rmb_fx_gates.py b/tests/test_rmb_fx_gates.py
+new file mode 100644
+index 0000000..2b68d16
+--- /dev/null
++++ b/tests/test_rmb_fx_gates.py
+@@ -0,0 +1,316 @@
++"""门禁：业务键与引用、SAFE 双金额列、发布时点边界、状态-数值一致性。"""
++
++import json
++from datetime import date, datetime
++from pathlib import Path
++
++import pytest
++
++from src.domains.rmb_fx.contracts import (
++    AvailabilityBasis,
++    Layer,
++    MacroObservation,
++    ObservationStatus,
++    Release,
++    ReportSnapshot,
++    SafeCrossborderMonthly,
++    SafeFxConversionMonthly,
++    Scope,
++)
++from src.domains.rmb_fx.gates import (
++    GateError,
++    check_as_of_order,
++    check_business_key_unique,
++    check_object_layer,
++    check_period,
++    check_references,
++    check_release,
++    check_safe_double_column,
++    check_status_value_consistency,
++)
++
++FIXTURES = Path(__file__).parent / "fixtures" / "rmb_fx"
++
++
++def _load(name: str) -> dict:
++    return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
++
++
++def _release_from(payload: dict) -> Release:
++    def _dt(key: str):
++        value = payload.get(key)
++        return datetime.fromisoformat(value) if value else None
++
++    def _d(key: str):
++        value = payload.get(key)
++        return date.fromisoformat(value) if value else None
++
++    return Release(
++        release_id=payload["release_id"],
++        source_url=payload["source_url"],
++        source_vintage=payload["source_vintage"],
++        source_timezone=payload["source_timezone"],
++        availability_basis=AvailabilityBasis(payload["availability_basis"]),
++        available_at=_dt("available_at"),
++        fetched_at=_dt("fetched_at"),
++        raw_uri=payload["raw_uri"],
++        raw_sha256=payload["raw_sha256"],
++        published_date=_d("published_date"),
++        published_at=_dt("published_at"),
++    )
++
++
++def _releases() -> dict[str, Release]:
++    return {p["release_id"]: _release_from(p) for p in _load("releases.json")["releases"]}
++
++
++# --------------------------------------------------------------------------- #
++# 发布时点边界（verified_date_only → 源站时区次日零点）
++# --------------------------------------------------------------------------- #
++def test_date_only_release_available_at_next_midnight_in_source_tz():
++    rel = _releases()["rel_safe_202610"]
++    assert rel.available_at.isoformat() == "2026-11-17T00:00:00+08:00"
++    assert check_release(rel) is rel
++
++
++def test_date_only_release_rejects_same_day_midnight():
++    rel = _releases()["rel_safe_202610"]
++    bad = Release(
++        **{
++            **rel.__dict__,
++            "available_at": datetime.fromisoformat("2026-11-16T00:00:00+08:00"),
++        }
++    )
++    with pytest.raises(GateError) as exc:
++        check_release(bad)
++    assert exc.value.code == "AVAILABLE_AT_MISMATCH"
++
++
++def test_verified_timestamp_requires_equal_available_at():
++    rel = _releases()["rel_cpi_v1"]
++    assert check_release(rel) is rel
++
++    bad = Release(
++        **{**rel.__dict__, "available_at": datetime.fromisoformat("2026-11-10T00:00:00+08:00")}
++    )
++    with pytest.raises(GateError) as exc:
++        check_release(bad)
++    assert exc.value.code == "AVAILABLE_AT_MISMATCH"
++
++
++def test_first_seen_uses_fetched_at():
++    rel = _releases()["rel_cpi_v1"]
++    ts = datetime.fromisoformat("2026-11-12T08:00:00+08:00")
++    seen = Release(
++        **{
++            **rel.__dict__,
++            "availability_basis": AvailabilityBasis.FIRST_SEEN,
++            "published_at": None,
++            "published_date": None,
++            "available_at": ts,
++            "fetched_at": ts,
++        }
++    )
++    assert check_release(seen) is seen
++
++
++def test_release_requires_aware_timestamps():
++    rel = _releases()["rel_cpi_v1"]
++    naive = Release(**{**rel.__dict__, "available_at": datetime(2026, 11, 9, 9, 30)})
++    with pytest.raises(GateError) as exc:
++        check_release(naive)
++    assert exc.value.code == "NAIVE_DATETIME"
++
++
++def test_release_rejects_unknown_timezone():
++    rel = _releases()["rel_cpi_v1"]
++    bad = Release(**{**rel.__dict__, "source_timezone": "Mars/Olympus"})
++    with pytest.raises(GateError) as exc:
++        check_release(bad)
++    assert exc.value.code == "TZ_UNKNOWN"
++
++
++# --------------------------------------------------------------------------- #
++# 状态 ↔ 数值
++# --------------------------------------------------------------------------- #
++def test_reported_requires_value_and_non_reported_forbids_it():
++    check_status_value_consistency(ObservationStatus.REPORTED, 2.3)
++    check_status_value_consistency(ObservationStatus.WITHDRAWN, None)
++
++    with pytest.raises(GateError) as exc:
++        check_status_value_consistency(ObservationStatus.REPORTED, None)
++    assert exc.value.code == "VALUE_MISSING"
++
++    with pytest.raises(GateError) as exc:
++        check_status_value_consistency(ObservationStatus.SUPPRESSED, 1.0)
++    assert exc.value.code == "VALUE_UNEXPECTED"
++
++
++# --------------------------------------------------------------------------- #
++# SAFE 双金额列
++# --------------------------------------------------------------------------- #
++def test_safe_double_column_both_sides_present_when_reported():
++    check_safe_double_column(5133000.0, 4616000.0, ObservationStatus.REPORTED, labels="涉外收付款")
++
++
++def test_safe_double_column_single_side_missing_is_rejected():
++    with pytest.raises(GateError) as exc:
++        check_safe_double_column(3200000.0, None, ObservationStatus.REPORTED, labels="涉外收付款")
++    assert exc.value.code == "INCONSISTENT_PAIR"
++
++
++def test_safe_double_column_suppressed_must_be_empty():
++    check_safe_double_column(None, None, ObservationStatus.SUPPRESSED, labels="涉外收付款")
++
++    with pytest.raises(GateError) as exc:
++        check_safe_double_column(None, 100.0, ObservationStatus.SUPPRESSED, labels="涉外收付款")
++    assert exc.value.code == "INCONSISTENT_PAIR"
++
++
++def test_safe_fixture_single_side_rows_are_flagged():
++    """夹具里的单边缺失行必须被门禁识别（同一批数据的正/负样例）。"""
++    data = _load("safe_202610.json")
++    bad_rows = [
++        SafeCrossborderMonthly(
++            period_month=date.fromisoformat(r["period_month"]),
++            item=r["item"],
++            currency=r["currency"],
++            scope=r["scope"],
++            release_id=r["release_id"],
++            income_mn=r["income_mn"],
++            expenditure_mn=r["expenditure_mn"],
++            status=ObservationStatus(r["status"]),
++            source_locator=r["source_locator"],
++        )
++        for r in data["crossborder"]
++    ]
++    failures = []
++    for row in bad_rows:
++        try:
++            check_safe_double_column(
++                row.income_mn, row.expenditure_mn, row.status, labels=f"crossborder:{row.item}"
++            )
++        except GateError as exc:
++            failures.append((row.item, exc.code))
++
++    assert failures == [("goods", "INCONSISTENT_PAIR")]
++    assert [r.item for r in bad_rows] == ["total", "goods", "services"]
++
++
++def test_safe_conversion_fixture_pairs():
++    data = _load("safe_202610.json")
++    rows = [
++        SafeFxConversionMonthly(
++            period_month=date.fromisoformat(r["period_month"]),
++            item=r["item"],
++            scope=Scope(r["scope"]),
++            currency=r["currency"],
++            release_id=r["release_id"],
++            settlement_mn=r["settlement_mn"],
++            sale_mn=r["sale_mn"],
++            status=ObservationStatus(r["status"]),
++            source_locator=r["source_locator"],
++        )
++        for r in data["conversion"]
++    ]
++    ok = rows[0]
++    check_safe_double_column(ok.settlement_mn, ok.sale_mn, ok.status, labels="结售汇")
++    assert ok.net_mn() == 369700.0  # 百万 = 3,697 亿元
++
++    with pytest.raises(GateError) as exc:
++        check_safe_double_column(
++            rows[1].settlement_mn, rows[1].sale_mn, rows[1].status, labels="代客结售汇"
++        )
++    assert exc.value.code == "INCONSISTENT_PAIR"
++
++
++# --------------------------------------------------------------------------- #
++# 业务键与引用
++# --------------------------------------------------------------------------- #
++def test_duplicate_business_key_is_rejected():
++    obs = MacroObservation(
++        series_id="cn_cpi_yoy",
++        period_start=date(2026, 10, 1),
++        period_end=date(2026, 10, 31),
++        release_id="rel_cpi_v1",
++        status=ObservationStatus.REPORTED,
++        source_locator="sheet1!B2",
++        value=2.3,
++    )
++    check_business_key_unique([obs])
++
++    with pytest.raises(GateError) as exc:
++        check_business_key_unique([obs, obs])
++    assert exc.value.code == "DUPLICATE_BUSINESS_KEY"
++
++
++def test_same_period_different_release_is_not_duplicate():
++    base = dict(
++        series_id="cn_cpi_yoy",
++        period_start=date(2026, 10, 1),
++        period_end=date(2026, 10, 31),
++        status=ObservationStatus.REPORTED,
++        source_locator="sheet1!B2",
++        value=2.3,
++    )
++    check_business_key_unique(
++        [MacroObservation(release_id="rel_cpi_v1", **base),
++         MacroObservation(release_id="rel_cpi_v2_revised", **base)]
++    )
++
++
++def test_reference_must_exist():
++    rels = _releases()
++    obs = MacroObservation(
++        series_id="cn_cpi_yoy",
++        period_start=date(2026, 10, 1),
++        period_end=date(2026, 10, 31),
++        release_id="rel_cpi_v1",
++        status=ObservationStatus.REPORTED,
++        source_locator="x",
++        value=2.3,
++    )
++    check_references([obs], release_ids=list(rels), series_ids=["cn_cpi_yoy"])
++
++    with pytest.raises(GateError) as exc:
++        check_references([obs], release_ids=["other"], series_ids=["cn_cpi_yoy"])
++    assert exc.value.code == "REFERENCE_INVALID"
++
++    with pytest.raises(GateError) as exc:
++        check_references([obs], release_ids=list(rels), series_ids=["other_series"])
++    assert exc.value.code == "REFERENCE_INVALID"
++
++
++# --------------------------------------------------------------------------- #
++# 其它基础门禁
++# --------------------------------------------------------------------------- #
++def test_period_order():
++    check_period(date(2026, 10, 1), date(2026, 10, 31))
++    with pytest.raises(GateError) as exc:
++        check_period(date(2026, 10, 31), date(2026, 10, 1))
++    assert exc.value.code == "PERIOD_INVERTED"
++
++
++def test_as_of_must_not_exceed_generated_at():
++    as_of = datetime.fromisoformat("2026-11-17T00:00:00+08:00")
++    check_as_of_order(as_of, datetime.fromisoformat("2026-11-18T09:00:00+08:00"))
++    with pytest.raises(GateError) as exc:
++        check_as_of_order(as_of, datetime.fromisoformat("2026-11-16T00:00:00+08:00"))
++    assert exc.value.code == "AS_OF_AFTER_GENERATED"
++
++
++def test_report_snapshot_must_not_be_published_as_canonical():
++    snap = ReportSnapshot(
++        report_month=date(2026, 11, 1),
++        report_kind="official",
++        report_version=1,
++        as_of=datetime.fromisoformat("2026-11-17T00:00:00+08:00"),
++        generated_at=datetime.fromisoformat("2026-11-18T09:00:00+08:00"),
++        rules_version="v1",
++        manifest_uri="file://m.json",
++        manifest_sha256="sha-m",
++    )
++    check_object_layer(snap, Layer.REPORT)
++    with pytest.raises(GateError) as exc:
++        check_object_layer(snap, Layer.CANONICAL)
++    assert exc.value.code == "LAYER_MISMATCH"
+diff --git a/tests/test_rmb_fx_versioning.py b/tests/test_rmb_fx_versioning.py
+new file mode 100644
+index 0000000..0f650fa
+--- /dev/null
++++ b/tests/test_rmb_fx_versioning.py
+@@ -0,0 +1,179 @@
++"""as_of 选版：发布时点边界、修订、撤回、同时刻冲突。"""
++
++import json
++from datetime import date, datetime
++from pathlib import Path
++
++import pytest
++
++from src.domains.rmb_fx.contracts import (
++    AvailabilityBasis,
++    MacroObservation,
++    ObservationStatus,
++    Release,
++)
++from src.domains.rmb_fx.versioning import (
++    VersionOrderUnverified,
++    select_as_of,
++    select_one,
++)
++
++FIXTURES = Path(__file__).parent / "fixtures" / "rmb_fx"
++KEY = ("cn_cpi_yoy", date(2026, 10, 1), date(2026, 10, 31))
++
++
++def _dt(value: str | None) -> datetime | None:
++    return datetime.fromisoformat(value) if value else None
++
++
++def _release_from(payload: dict) -> Release:
++    return Release(
++        release_id=payload["release_id"],
++        source_url=payload["source_url"],
++        source_vintage=payload["source_vintage"],
++        source_timezone=payload["source_timezone"],
++        availability_basis=AvailabilityBasis(payload["availability_basis"]),
++        available_at=_dt(payload["available_at"]),
++        fetched_at=_dt(payload["fetched_at"]),
++        raw_uri=payload["raw_uri"],
++        raw_sha256=payload["raw_sha256"],
++        published_date=date.fromisoformat(payload["published_date"])
++        if payload.get("published_date")
++        else None,
++        published_at=_dt(payload.get("published_at")),
++    )
++
++
++def _releases() -> dict[str, Release]:
++    data = json.loads((FIXTURES / "releases.json").read_text(encoding="utf-8"))
++    return {p["release_id"]: _release_from(p) for p in data["releases"]}
++
++
++def _obs(payload: dict) -> MacroObservation:
++    return MacroObservation(
++        series_id=payload["series_id"],
++        period_start=date.fromisoformat(payload["period_start"]),
++        period_end=date.fromisoformat(payload["period_end"]),
++        release_id=payload["release_id"],
++        status=ObservationStatus(payload["status"]),
++        source_locator=payload["source_locator"],
++        value=payload["value"],
++    )
++
++
++def _cpi() -> list[MacroObservation]:
++    data = json.loads((FIXTURES / "cpi_vintages.json").read_text(encoding="utf-8"))
++    return [_obs(r) for r in data["observations"]]
++
++
++# --------------------------------------------------------------------------- #
++# 发布时点边界：仅核实日期的发布，在当日 18:00 不可见，次日 00:00 起可见
++# --------------------------------------------------------------------------- #
++def test_publication_boundary_date_only_release():
++    releases = _releases()
++    safe_release = releases["rel_safe_202610"]
++    assert safe_release.available_at.isoformat() == "2026-11-17T00:00:00+08:00"
++
++    obs = MacroObservation(
++        series_id="safe_crossborder_total",
++        period_start=date(2026, 10, 1),
++        period_end=date(2026, 10, 31),
++        release_id="rel_safe_202610",
++        status=ObservationStatus.REPORTED,
++        source_locator="sheet1!B3",
++        value=5133000.0,
++    )
++    key = ("safe_crossborder_total", date(2026, 10, 1), date(2026, 10, 31))
++
++    before = datetime.fromisoformat("2026-11-16T18:00:00+08:00")
++    after = datetime.fromisoformat("2026-11-17T00:00:00+08:00")
++
++    assert select_one([obs], releases, before, key) is None
++    picked = select_one([obs], releases, after, key)
++    assert picked is not None and picked.status is ObservationStatus.REPORTED
++    assert picked.available_at.isoformat() == "2026-11-17T00:00:00+08:00"
++
++
++# --------------------------------------------------------------------------- #
++# 修订：不同 as_of 读到不同版本
++# --------------------------------------------------------------------------- #
++def test_revision_surfaces_by_as_of():
++    releases, observations = _releases(), _cpi()
++
++    early = select_one(observations, releases, datetime.fromisoformat("2026-11-16T18:00:00+08:00"), KEY)
++    assert early is not None and (early.value, early.release_id) == (2.3, "rel_cpi_v1")
++
++    mid = select_one(observations, releases, datetime.fromisoformat("2026-12-01T00:00:00+08:00"), KEY)
++    assert mid is not None and (mid.value, mid.release_id) == (2.3, "rel_cpi_v1")
++
++    late = select_one(observations, releases, datetime.fromisoformat("2026-12-15T00:00:00+08:00"), KEY)
++    assert late is not None and (late.value, late.release_id) == (2.4, "rel_cpi_v2_revised")
++
++
++# --------------------------------------------------------------------------- #
++# 撤回：不复活旧值
++# --------------------------------------------------------------------------- #
++def test_withdrawn_does_not_resurrect_previous_value():
++    releases, observations = _releases(), _cpi()
++
++    before_withdraw = select_one(
++        observations, releases, datetime.fromisoformat("2026-12-20T00:00:00+08:00"), KEY
++    )
++    assert before_withdraw is not None and before_withdraw.value == 2.4
++
++    after_withdraw = select_one(
++        observations, releases, datetime.fromisoformat("2027-01-20T00:00:00+08:00"), KEY
++    )
++    assert after_withdraw is not None
++    assert after_withdraw.status is ObservationStatus.WITHDRAWN
++    assert after_withdraw.value is None
++    assert after_withdraw.release_id == "rel_cpi_v3_withdrawn"
++
++
++# --------------------------------------------------------------------------- #
++# 同一 available_at 上内容不一致 → 不得择真
++# --------------------------------------------------------------------------- #
++def test_same_available_at_conflicting_values_raise():
++    releases = _releases()
++    data = json.loads((FIXTURES / "cpi_vintages.json").read_text(encoding="utf-8"))
++    conflicting = [_obs(r) for r in data["conflicting_same_time"]]
++    as_of = datetime.fromisoformat("2026-12-25T00:00:00+08:00")
++
++    with pytest.raises(VersionOrderUnverified) as exc:
++        select_as_of(conflicting, releases, as_of)
++    assert exc.value.code == "VERSION_ORDER_UNVERIFIED"
++    assert exc.value.release_ids == ("rel_dup_a", "rel_dup_b")
++
++
++def test_same_available_at_identical_content_is_not_a_conflict():
++    """同文件重抓、内容未变：不触发冲突，按 release_id 稳定择一。"""
++    releases = _releases()
++    data = json.loads((FIXTURES / "cpi_vintages.json").read_text(encoding="utf-8"))
++    identical = [_obs(r) for r in data["identical_same_time"]]
++    as_of = datetime.fromisoformat("2026-12-25T00:00:00+08:00")
++
++    picked = select_as_of(identical, releases, as_of)
++    assert len(picked) == 1
++    assert picked[0].value == 2.4
++    assert picked[0].release_id == "rel_dup_a"  # 稳定且仅代表内容对等
++
++
++# --------------------------------------------------------------------------- #
++# 边界输入
++# --------------------------------------------------------------------------- #
++def test_as_of_requires_timezone():
++    releases = _releases()
++    with pytest.raises(ValueError):
++        select_as_of(_cpi(), releases, datetime(2026, 12, 15))
++
++
++def test_missing_release_is_an_error_not_a_silent_skip():
++    observations = _cpi()
++    with pytest.raises(KeyError):
++        select_as_of(observations, {}, datetime.fromisoformat("2026-12-15T00:00:00+08:00"))
++
++
++def test_nothing_visible_yet_returns_empty():
++    releases = _releases()
++    as_of = datetime.fromisoformat("2026-01-01T00:00:00+08:00")
++    assert select_as_of(_cpi(), releases, as_of) == []
+-- 
+2.43.0
+

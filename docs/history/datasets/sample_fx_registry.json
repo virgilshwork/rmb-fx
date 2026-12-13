@@ -1,0 +1,15 @@
+{
+ "batch_set": "sample_fx_month_end_20261210",
+ "batches": [
+  {
+   "dataset": "ref.trading_calendar",
+   "batch_id": "cal-batch",
+   "manifest_sha256": "255a03c07966129ce4a9e871ad3383ce2609088004784e0ee173c44b0205631a"
+  },
+  {
+   "dataset": "fx.price_month_end",
+   "batch_id": "fx-rel_oct_all",
+   "manifest_sha256": "98655a37d8e84f2e6cba61f9c953c5b0c8548b04ed70f89b257e31ffcf3516d4"
+  }
+ ]
+}

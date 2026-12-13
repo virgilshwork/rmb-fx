@@ -1,0 +1,11 @@
+{
+  "ticker": "TESTX",
+  "frequency": "1d",
+  "adjustment": "unadjusted",
+  "currency": "USD",
+  "source_refs": [],
+  "bars": [
+    {"date": "2026-12-08", "open": 10.0, "close": 10.5, "high": 10.8, "low": 9.9, "volume": 1000, "amount": 10500},
+    {"date": "2026-12-09", "open": 10.5, "close": 10.7, "high": 10.9, "low": 10.4, "volume": 1200, "amount": 12840}
+  ]
+}

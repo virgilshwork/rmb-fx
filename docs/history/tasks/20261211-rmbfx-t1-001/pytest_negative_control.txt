@@ -1,0 +1,115 @@
+....FFFF.....                                                            [100%]
+=================================== FAILURES ===================================
+________________ test_missing_quote_does_not_backfill_or_borrow ________________
+
+tmp_path = PosixPath('/tmp/pytest-of-app/pytest-0/test_missing_quote_does_not_ba0')
+
+    def test_missing_quote_does_not_backfill_or_borrow(tmp_path):
+        """日历要求 10-30 的报价；只有 10-29 的有效报价，另一市场 10-30 有报价 → 仍缺，不借。"""
+        out = tmp_path / "s"
+        cny_prior_day = publish_fx(
+            out, rid="rel_cny_1029", available_at=datetime(2026, 10, 30, 9, 0, tzinfo=CST),
+            rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 29),
+                   7.1000, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
+        cnh_expected_day = publish_fx(
+            out, rid="rel_cnh_1030", available_at=datetime(2026, 10, 30, 18, 0, tzinfo=CST),
+            rows=[(USDCNH, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 29),
+                   7.1500, "reported", QuoteDirection.CNY_PER_USD, "17:00 HKT closing", None)])
+        cfets_other_market = publish_fx(
+            out, rid="rel_cfets_1030", available_at=datetime(2026, 10, 30, 16, 30, tzinfo=CST),
+            rows=[(CFETS, OCT, InstrumentKind.INDEX_LEVEL, date(2026, 10, 30),
+                   103.77, "reported", None, None, 0.55)])
+        store = FxStore()
+        store.load([standard_calendar(out), cny_prior_day, cnh_expected_day, cfets_other_market])
+        at = datetime(2026, 11, 10, tzinfo=CST)
+    
+        got = store.get(USDCNY, OCT, as_of=at)
+        assert got["state"] == "missing"
+        assert got["value"] is None
+        assert got["observed_date"] is None
+        assert got["expected_observed_date"] == "2026-10-30"
+>       assert got["error_code"] == "OBSERVATION_MISSING"
+               ^^^^^^^^^^^^^^^^^
+E       KeyError: 'error_code'
+
+tests/test_rmb_fx_fx_monthly.py:192: KeyError
+___________ test_calendar_uncovered_vs_observation_missing_separated ___________
+
+tmp_path = PosixPath('/tmp/pytest-of-app/pytest-0/test_calendar_uncovered_vs_obs0')
+
+    def test_calendar_uncovered_vs_observation_missing_separated(tmp_path):
+        """缺覆盖（日历不覆盖该月）与缺报价（日历应有、无可见报价）必须是两个不同错误码。"""
+        out = tmp_path / "s"
+        prior = publish_fx(
+            out, rid="rel_cny_1029_sep", available_at=datetime(2026, 10, 30, 9, 0, tzinfo=CST),
+            rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 29),
+                   7.1000, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
+        store = FxStore()
+        store.load([standard_calendar(out), prior])
+        at = datetime(2026, 11, 10, tzinfo=CST)
+    
+        missing = store.get(USDCNY, OCT, as_of=at)
+        assert missing["state"] == "missing"
+>       assert missing["error_code"] == "OBSERVATION_MISSING"
+               ^^^^^^^^^^^^^^^^^^^^^
+E       KeyError: 'error_code'
+
+tests/test_rmb_fx_fx_monthly.py:217: KeyError
+__________ test_calendar_coverage_gap_and_version_isolation_uncovered __________
+
+tmp_path = PosixPath('/tmp/pytest-of-app/pytest-0/test_calendar_coverage_gap_and0')
+
+    def test_calendar_coverage_gap_and_version_isolation_uncovered(tmp_path):
+        """同月内两段覆盖之间留空洞 → CALENDAR_UNCOVERED；日历版本不匹配也 → CALENDAR_UNCOVERED。"""
+        out = tmp_path / "gap"
+        gap = publish_calendar_cov(out, [
+            ("cal-cny-2026", USDCNY, date(2026, 9, 30), True, date(2026, 1, 1), date(2026, 10, 15)),
+            ("cal-cny-2026", USDCNY, date(2026, 10, 10), True, date(2026, 1, 1), date(2026, 10, 15)),
+            ("cal-cny-2026", USDCNY, date(2026, 10, 31), True, date(2026, 10, 20), date(2026, 12, 31)),
+            ("cal-cny-2026", USDCNY, date(2026, 10, 20), True, date(2026, 10, 20), date(2026, 12, 31)),
+        ], batch_id="cal-gap")
+        store = FxStore()
+        store.load([gap])
+    
+        # 10 月横跨两段之间 10-16..10-19 的空洞：min..max 看似覆盖，实际无单一连续区间覆盖整月
+>       with pytest.raises(ViewError) as exc:
+             ^^^^^^^^^^^^^^^^^^^^^^^^
+E       Failed: DID NOT RAISE <class 'src.domains.rmb_fx.view.ViewError'>
+
+tests/test_rmb_fx_fx_monthly.py:242: Failed
+___________ test_withdrawn_does_not_resurrect_or_backfill_prior_day ____________
+
+tmp_path = PosixPath('/tmp/pytest-of-app/pytest-0/test_withdrawn_does_not_resurr0')
+
+    def test_withdrawn_does_not_resurrect_or_backfill_prior_day(tmp_path):
+        """前一交易日有报价、当月初版也有报价，最新可见版本撤回 → withdrawn，不复活也不回填。"""
+        out = tmp_path / "s"
+        prior = publish_fx(out, rid="rel_cny_1029_wd", available_at=datetime(2026, 10, 30, 9, 0, tzinfo=CST),
+                           rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 29),
+                                  7.1000, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
+        base = publish_fx(out, rid="rel_cny_base_wd", available_at=datetime(2026, 11, 2, 9, 30, tzinfo=CST),
+                          rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30),
+                                 7.1234, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
+        wd = publish_fx(out, rid="rel_cny_wd", available_at=datetime(2026, 11, 5, 9, 30, tzinfo=CST),
+                        rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30),
+                               None, "withdrawn", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
+        store = FxStore()
+        store.load([standard_calendar(out), prior, base, wd])
+        at = datetime(2026, 11, 10, tzinfo=CST)
+    
+        got = store.get(USDCNY, OCT, as_of=at)
+        assert got["state"] == "withdrawn"
+        assert got["value"] is None
+        assert got["release_id"] == "rel_cny_wd"
+        assert got["observed_date"] == "2026-10-30"
+>       assert got["error_code"] is None, "撤回不得混报为 OBSERVATION_MISSING"
+               ^^^^^^^^^^^^^^^^^
+E       KeyError: 'error_code'
+
+tests/test_rmb_fx_fx_monthly.py:284: KeyError
+=========================== short test summary info ============================
+FAILED tests/test_rmb_fx_fx_monthly.py::test_missing_quote_does_not_backfill_or_borrow
+FAILED tests/test_rmb_fx_fx_monthly.py::test_calendar_uncovered_vs_observation_missing_separated
+FAILED tests/test_rmb_fx_fx_monthly.py::test_calendar_coverage_gap_and_version_isolation_uncovered
+FAILED tests/test_rmb_fx_fx_monthly.py::test_withdrawn_does_not_resurrect_or_backfill_prior_day
+4 failed, 9 passed in 5.62s

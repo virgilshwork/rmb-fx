@@ -1,0 +1,109 @@
+.................FFFF                                                    [100%]
+=================================== FAILURES ===================================
+____________ test_sep_base_oct_mom_computed_and_official_separated _____________
+
+tmp_path = PosixPath('/tmp/pytest-of-app/pytest-0/test_sep_base_oct_mom_computed0')
+
+    def test_sep_base_oct_mom_computed_and_official_separated(tmp_path):
+        """9 月基期 + 10 月环比：自算与官方分字段分来源；三条序列同口径时 Flash 可出结论。"""
+        out = tmp_path / "s"
+        cal = calendar_two_months(out)
+        sep = publish_fx(out, rid="rel_sep", available_at=datetime(2026, 10, 2, 9, 30, tzinfo=CST),
+                         rows=[
+                             (USDCNY, SEP, InstrumentKind.BILATERAL_RATE, date(2026, 9, 30),
+                              7.0000, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None),
+                             (USDCNH, SEP, InstrumentKind.BILATERAL_RATE, date(2026, 9, 29),
+                              7.0900, "reported", QuoteDirection.CNY_PER_USD, "17:00 HKT closing", None),
+                             (CFETS, SEP, InstrumentKind.INDEX_LEVEL, date(2026, 9, 30),
+                              103.20, "reported", None, None, None),
+                         ])
+        oct_ = publish_fx(out, rid="rel_oct", available_at=datetime(2026, 11, 2, 9, 30, tzinfo=CST),
+                          rows=[
+                              (USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30),
+                               7.0700, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None),
+                              (USDCNH, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 29),
+                               7.1500, "reported", QuoteDirection.CNY_PER_USD, "17:00 HKT closing", None),
+                              (CFETS, OCT, InstrumentKind.INDEX_LEVEL, date(2026, 10, 30),
+                               103.77, "reported", None, None, 0.55),
+                          ])
+        store = FxStore()
+        store.load([cal, sep, oct_])
+        at = datetime(2026, 11, 10, tzinfo=CST)
+    
+>       cny = store.compute_mom(USDCNY, OCT, as_of=at)
+              ^^^^^^^^^^^^^^^^^
+E       AttributeError: 'FxStore' object has no attribute 'compute_mom'
+
+tests/test_rmb_fx_fx_monthly.py:595: AttributeError
+_________ test_official_mom_present_but_self_base_missing_blocks_flash _________
+
+tmp_path = PosixPath('/tmp/pytest-of-app/pytest-0/test_official_mom_present_but_0')
+
+    def test_official_mom_present_but_self_base_missing_blocks_flash(tmp_path):
+        """官方环比存在（0.55）但 9 月基期缺失：官方值不冒充自算，Flash 仍阻断。"""
+        out = tmp_path / "s"
+        cal = calendar_two_months(out)
+        oct_ = publish_fx(out, rid="rel_cfets_oct", available_at=datetime(2026, 11, 2, 9, 30, tzinfo=CST),
+                          rows=[(CFETS, OCT, InstrumentKind.INDEX_LEVEL, date(2026, 10, 30),
+                                 103.77, "reported", None, None, 0.55)])
+        store = FxStore()
+        store.load([cal, oct_])
+        at = datetime(2026, 11, 10, tzinfo=CST)
+    
+>       res = store.compute_mom(CFETS, OCT, as_of=at)
+              ^^^^^^^^^^^^^^^^^
+E       AttributeError: 'FxStore' object has no attribute 'compute_mom'
+
+tests/test_rmb_fx_fx_monthly.py:628: AttributeError
+__ test_base_invisible_withdrawn_zero_or_basis_mismatch_blocks_mom_and_flash ___
+
+tmp_path = PosixPath('/tmp/pytest-of-app/pytest-0/test_base_invisible_withdrawn_0')
+
+    def test_base_invisible_withdrawn_zero_or_basis_mismatch_blocks_mom_and_flash(tmp_path):
+        """基期不可见 / 已撤回 / 零值 / 方向口径不匹配：均阻断环比与 Flash，不补零不倒数。"""
+        at = datetime(2026, 11, 10, tzinfo=CST)
+    
+        # (a) 基期在 as_of 尚不可见，推后 as_of 后就绪
+        out_a = tmp_path / "a"
+        cal_a = calendar_two_months(out_a)
+        sep_late = publish_fx(out_a, rid="rel_sep_late",
+                              available_at=datetime(2026, 11, 20, 9, 30, tzinfo=CST),
+                              rows=[(USDCNY, SEP, InstrumentKind.BILATERAL_RATE, date(2026, 9, 30),
+                                     7.0000, "reported", QuoteDirection.CNY_PER_USD,
+                                     "16:30 CST closing", None)])
+        oct_a = publish_fx(out_a, rid="rel_oct_a", available_at=datetime(2026, 11, 2, 9, 30, tzinfo=CST),
+                           rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30),
+                                  7.0700, "reported", QuoteDirection.CNY_PER_USD,
+                                  "16:30 CST closing", None)])
+        store_a = FxStore()
+        store_a.load([cal_a, sep_late, oct_a])
+>       blocked = store_a.compute_mom(USDCNY, OCT, as_of=at)
+                  ^^^^^^^^^^^^^^^^^^^
+E       AttributeError: 'FxStore' object has no attribute 'compute_mom'
+
+tests/test_rmb_fx_fx_monthly.py:664: AttributeError
+________ test_provenance_table_splits_synthetic_and_verifiable_sources _________
+
+tmp_path = PosixPath('/tmp/pytest-of-app/pytest-0/test_provenance_table_splits_s0')
+
+    def test_provenance_table_splits_synthetic_and_verifiable_sources(tmp_path):
+        """合成夹具与可核对来源严格分栏：example/file://fixture/official calendar → 合成栏。"""
+        # 合成栏
+        out_s = tmp_path / "syn"
+        cal_s = calendar_two_months(out_s, basis="official calendar")
+        fx_s = publish_fx(out_s, rid="rel_syn", available_at=datetime(2026, 11, 2, 9, 30, tzinfo=CST),
+                          rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30),
+                                 7.0700, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
+        store_s = FxStore()
+        store_s.load([cal_s, fx_s])
+>       prov_s = store_s.provenance_table([USDCNY], [SEP, OCT], as_of=datetime(2026, 11, 10, tzinfo=CST))
+                 ^^^^^^^^^^^^^^^^^^^^^^^^
+E       AttributeError: 'FxStore' object has no attribute 'provenance_table'
+
+tests/test_rmb_fx_fx_monthly.py:735: AttributeError
+=========================== short test summary info ============================
+FAILED tests/test_rmb_fx_fx_monthly.py::test_sep_base_oct_mom_computed_and_official_separated
+FAILED tests/test_rmb_fx_fx_monthly.py::test_official_mom_present_but_self_base_missing_blocks_flash
+FAILED tests/test_rmb_fx_fx_monthly.py::test_base_invisible_withdrawn_zero_or_basis_mismatch_blocks_mom_and_flash
+FAILED tests/test_rmb_fx_fx_monthly.py::test_provenance_table_splits_synthetic_and_verifiable_sources
+4 failed, 17 passed in 11.28s

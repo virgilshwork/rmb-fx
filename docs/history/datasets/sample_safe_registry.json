@@ -1,0 +1,15 @@
+{
+ "batch_set": "sample_safe_20261210",
+ "batches": [
+  {
+   "dataset": "safe.crossborder_monthly",
+   "batch_id": "obs-cb",
+   "manifest_sha256": "44b1c70c956f07a0e67fea33fb2837d0cd73bd67ff349ee2d6e2b0a99a67b1b0"
+  },
+  {
+   "dataset": "safe.fx_conversion_monthly",
+   "batch_id": "obs-fx",
+   "manifest_sha256": "d42de44773b03606b8c150c450d2d0e3c6e22f534a96e2dd5e66e31e891d6467"
+  }
+ ]
+}

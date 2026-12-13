@@ -1,0 +1,580 @@
+From 58ec3e7125c40c742d222835dc68f4fd6df53e52 Mon Sep 17 00:00:00 2001
+From: hermes <hermes@local>
+Date: Thu, 10 Dec 2026 22:51:52 +0800
+Subject: [PATCH] =?UTF-8?q?feat(rmb=5Ffx):=20=E8=A7=84=E8=8C=83=E8=B7=AF?=
+ =?UTF-8?q?=E5=BE=84=E9=97=A8=E7=A6=81=E6=94=B6=E6=95=9B=20+=20=E9=9A=94?=
+ =?UTF-8?q?=E7=A6=BB=20DuckDB=20=E8=A7=86=E5=9B=BE?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+路径门禁
+- _check_batch_location(root_resolved, dir)：从解析后的发布根直接拼 root/<dataset>/<batch_id>，
+  不再对规范位置调用 resolve()（否则 dataset 层符号链接会被跟随而误判合法）
+- 打开引用清单之前先校验 dataset/batch_id 为单一路径段，再比较解析后的实际位置
+- 同根判定改用字面绝对路径（不跟随符号链接），跨根仍单独报 RELEASE_REF_NOT_SAME_ROOT
+- 发布端与读取端共用同一校验；新增 dataset 父目录为符号链接的负向用例
+
+隔离 DuckDB 视图（src/domains/rmb_fx/view.py）
+- ViewStore.load(batches)：显式批次集合，逐批 load_batch() 取行与已校验 release 映射；
+  全部校验通过后才在一个事务里替换 obs/release 表，失败整次回滚
+- select_as_of(as_of)：SQL 按 release.available_at(epoch) 选版，撤回行 value 恒为 NULL
+- 不扫 Parquet、不自动发现批次
+
+测试：coverage +1（符号链接父目录）、新增 view 4 条（三批次 2.3→2.4→withdrawn、
+naive as_of 拒绝、坏 SAFE 混入整次失败且既有结果与计数不变、空视图失败后仍为空）
+---
+ src/domains/rmb_fx/parquet_batch.py   |  87 +++++++----
+ src/domains/rmb_fx/view.py            | 144 ++++++++++++++++++
+ tests/test_rmb_fx_parquet_coverage.py |  22 +++
+ tests/test_rmb_fx_view.py             | 205 ++++++++++++++++++++++++++
+ 4 files changed, 430 insertions(+), 28 deletions(-)
+ create mode 100644 src/domains/rmb_fx/view.py
+ create mode 100644 tests/test_rmb_fx_view.py
+
+diff --git a/src/domains/rmb_fx/parquet_batch.py b/src/domains/rmb_fx/parquet_batch.py
+index 6511d3e..0712c42 100644
+--- a/src/domains/rmb_fx/parquet_batch.py
++++ b/src/domains/rmb_fx/parquet_batch.py
+@@ -421,6 +421,40 @@ def _raise_batch_read_error(code: str, message: str) -> None:
+     raise BatchReadError(code, message)
+ 
+ 
++def _single_segment(value: str, label: str, fail) -> bool:
++    if (
++        not isinstance(value, str)
++        or not value
++        or value in {".", ".."}
++        or "/" in value
++        or "\\" in value
++    ):
++        fail("RELEASE_REF_DIRECTORY_MISMATCH", f"{label}={value!r} 必须是单一路径段")
++        return False
++    return True
++
++
++def _check_batch_location(root_resolved: Path, batch_dir: Path, fail) -> tuple[str, str] | None:
++    """打开清单前：段合法性 + 实际解析位置 == root/<dataset>/<batch_id>（规范位置不再 resolve）。
++
++    `root_resolved` 必须是**解析后的**发布根；规范化路径由它直接拼接，
++    不再对规范位置调用 resolve()，否则会跟随 dataset 层级的符号链接而误判为合法。
++    """
++    dataset = Path(batch_dir).parent.name
++    batch_id = Path(batch_dir).name
++    if not _single_segment(dataset, "dataset", fail) or not _single_segment(batch_id, "batch_id", fail):
++        return None
++    canonical = root_resolved / dataset / batch_id
++    actual = Path(batch_dir).resolve()
++    if actual != canonical:
++        fail(
++            "RELEASE_REF_DIRECTORY_MISMATCH",
++            f"{batch_dir} 实际解析到 {actual}，规范位置应为 {canonical}",
++        )
++        return None
++    return dataset, batch_id
++
++
+ def _canonical_batch_dir(root: Path, dataset: str, batch_id: str) -> Path:
+     """发布与回放共用：由 dataset/batch_id 构造唯一规范位置。"""
+     for label, value in (("dataset", dataset), ("batch_id", batch_id)):
+@@ -431,26 +465,6 @@ def _canonical_batch_dir(root: Path, dataset: str, batch_id: str) -> Path:
+     return root / dataset / batch_id
+ 
+ 
+-def _check_batch_location(root: Path, batch_dir: Path, dataset: str, batch_id: str, fail) -> None:
+-    """实际解析位置必须就是规范位置（不只看是否位于根内或末两段相同）。"""
+-    try:
+-        canonical = _canonical_batch_dir(root, dataset, batch_id)
+-    except ValueError as exc:
+-        fail("RELEASE_REF_DIRECTORY_MISMATCH", f"{batch_dir}: {exc}")
+-        return
+-    actual = Path(batch_dir)
+-    if actual.is_symlink():
+-        fail("RELEASE_REF_DIRECTORY_MISMATCH", f"{batch_dir} 是指向别处的符号链接，不是规范批次目录")
+-        return
+-    actual_resolved = actual.resolve()
+-    canonical_resolved = canonical.resolve()
+-    if actual_resolved != canonical_resolved:
+-        fail(
+-            "RELEASE_REF_DIRECTORY_MISMATCH",
+-            f"{batch_dir} 实际解析到 {actual_resolved}，规范位置应为 {canonical_resolved}",
+-        )
+-
+-
+ def _collect_release_refs(
+     out: Path, release_batches: Sequence[str | Path] | None
+ ) -> tuple[list[dict], dict[str, Release]]:
+@@ -466,6 +480,18 @@ def _collect_release_refs(
+ 
+     for item in release_batches or ():
+         base = Path(item)
++        # 先判同根（按字面路径，不跟随符号链接），再判规范位置（按解析路径）
++        lexical = Path(os.path.abspath(Path(item)))
++        if not lexical.is_relative_to(Path(os.path.abspath(out))):
++            _fail(
++                "RELEASE_REF_NOT_SAME_ROOT",
++                f"{item} 不在发布根 {root} 下，观测批次只能引用同根 release 批次",
++            )
++        ident = _check_batch_location(root, base, _fail)
++        if ident is None:
++            continue
++        dataset, batch_id = ident
++
+         # 身份/清单/数据：走与读取端同一套校验（结构、列契约、SHA-256、行数、暂存目录）
+         ref_manifest = read_manifest(base)
+         if ref_manifest.object_name != RELEASE_OBJECT:
+@@ -473,13 +499,12 @@ def _collect_release_refs(
+                 "RELEASE_REF_MISMATCH",
+                 f"{base} 的 object_name={ref_manifest.object_name!r}，不是 {RELEASE_OBJECT}",
+             )
+-        # 先判同根，再判规范位置：跨根单独报 RELEASE_REF_NOT_SAME_ROOT
+-        if not base.resolve().is_relative_to(root):
++        if ref_manifest.dataset != dataset or ref_manifest.batch_id != batch_id:
+             _fail(
+-                "RELEASE_REF_NOT_SAME_ROOT",
+-                f"{base} 不在发布根 {root} 下，观测批次只能引用同根 release 批次",
++                "RELEASE_REF_DIRECTORY_MISMATCH",
++                f"{base} 的目录身份 ({dataset}/{batch_id}) 与清单声明"
++                f" ({ref_manifest.dataset}/{ref_manifest.batch_id}) 不一致",
+             )
+-        _check_batch_location(root, base, ref_manifest.dataset, ref_manifest.batch_id, _fail)
+         for row in _read_parquet_rows(Path(ref_manifest.data_file)):
+             rel = _release(row, Path(ref_manifest.data_file))
+             if rel.release_id in releases and signatures[rel.release_id] != _release_signature(rel):
+@@ -788,15 +813,23 @@ def load_releases(batch_dir: str | Path) -> dict[str, Release]:
+             f"{manifest.path}: 批次未引用任何 core.release 批次，无法还原 available_at",
+         )
+ 
+-    root = manifest.path.parent.parent  # <root>/<dataset>/<batch_id>
++    root = manifest.path.parent.parent.resolve()  # <root>/<dataset>/<batch_id>，用解析后的根
+     releases: dict[str, Release] = {}
+     signatures: dict[str, str] = {}
+ 
+     for ref in manifest.release_batches:
++        if not _single_segment(ref.get("dataset", ""), "dataset", _raise_batch_read_error):
++            continue
++        if not _single_segment(ref.get("batch_id", ""), "batch_id", _raise_batch_read_error):
++            continue
+         ref_dir = root / ref["dataset"] / ref["batch_id"]
+         ref_manifest_path = ref_dir / MANIFEST_NAME
+         if not ref_manifest_path.is_file():
+             raise BatchReadError("RELEASE_REF_MISSING", f"{ref_manifest_path} 不存在（引用自 {manifest.path}）")
++        # 打开清单之前：目标解析位置必须就是规范位置
++        ident = _check_batch_location(root, ref_dir, _raise_batch_read_error)
++        if ident is None:
++            continue
+         actual = _sha256(ref_manifest_path)
+         if actual != ref["manifest_sha256"]:
+             raise BatchReadError(
+@@ -809,14 +842,12 @@ def load_releases(batch_dir: str | Path) -> dict[str, Release]:
+                 "RELEASE_REF_MISMATCH",
+                 f"{ref_dir}: object_name={ref_manifest.object_name!r}，不是 {RELEASE_OBJECT}",
+             )
+-        # 引用条目与目标清单的身份必须一致，且解析位置必须就是规范位置（防目录别名/嵌套）
+         if ref_manifest.batch_id != ref["batch_id"] or ref_manifest.dataset != ref["dataset"]:
+             raise BatchReadError(
+                 "RELEASE_REF_DIRECTORY_MISMATCH",
+                 f"{ref_dir}: 目录解析到 {ref['dataset']}/{ref['batch_id']}，"
+                 f"但清单声明 {ref_manifest.dataset}/{ref_manifest.batch_id}",
+             )
+-        _check_batch_location(root, ref_dir, ref["dataset"], ref["batch_id"], _raise_batch_read_error)
+         for row in _read_parquet_rows(Path(ref_manifest.data_file)):
+             rel = _release(row, Path(ref_manifest.data_file))
+             if rel.release_id in releases:
+diff --git a/src/domains/rmb_fx/view.py b/src/domains/rmb_fx/view.py
+new file mode 100644
+index 0000000..cd29646
+--- /dev/null
++++ b/src/domains/rmb_fx/view.py
+@@ -0,0 +1,144 @@
++"""隔离 DuckDB 视图：只消费已校验的批次。
++
++约束
++- 输入是**显式批次集合**；每批通过 load_batch() 取得行与已校验 release 映射。
++- 不扫 Parquet、不自动发现或筛选批次。
++- 全部批次先校验，再写库；任一批次失败则整次加载失败，库内既有结果保持不变。
++- 按时点选版用 release.available_at（epoch 秒），不用批次 published_at。
++"""
++
++from __future__ import annotations
++
++from datetime import datetime
++from pathlib import Path
++from typing import Sequence
++
++import duckdb
++
++from src.domains.rmb_fx.parquet_batch import (
++    BatchReadError,
++    LoadedBatch,
++    load_batch,
++)
++
++_OBS_COLUMNS = (
++    "series_id VARCHAR, period_start DATE, period_end DATE, release_id VARCHAR, "
++    "status VARCHAR, source_locator VARCHAR, value DOUBLE, observation_date DATE, "
++    "object_name VARCHAR, batch_id VARCHAR"
++)
++_REL_COLUMNS = (
++    "release_id VARCHAR, source_vintage VARCHAR, availability_basis VARCHAR, "
++    "available_at_iso VARCHAR, available_at_epoch DOUBLE, published_date DATE, "
++    "source_timezone VARCHAR"
++)
++
++
++class ViewStore:
++    """一个隔离的 DuckDB 视图；只接受 load_batch() 校验通过的批次。"""
++
++    def __init__(self, conn: duckdb.DuckDBPyConnection | None = None) -> None:
++        self._conn = conn or duckdb.connect()
++        self._ensure_empty()
++
++    @property
++    def conn(self) -> duckdb.DuckDBPyConnection:
++        return self._conn
++
++    def _ensure_empty(self) -> None:
++        self._conn.execute(f"CREATE TABLE IF NOT EXISTS obs ({_OBS_COLUMNS})")
++        self._conn.execute(f"CREATE TABLE IF NOT EXISTS release ({_REL_COLUMNS})")
++
++    # ------------------------------------------------------------------ #
++    # 加载
++    # ------------------------------------------------------------------ #
++    def load(self, batches: Sequence[str | Path]) -> int:
++        """加载显式批次集合；全量校验通过后才写库，返回观测行数。"""
++        loaded: list[LoadedBatch] = [load_batch(b) for b in batches]  # 任一批失败 → 此处抛出，库未动
++
++        obs_values: list[list] = []
++        rel_values: dict[str, list] = {}
++        for batch in loaded:
++            for row in batch.rows:
++                obs_values.append(
++                    [
++                        row["series_id"],
++                        row["period_start"],
++                        row["period_end"],
++                        row["release_id"],
++                        row["status"],
++                        row.get("source_locator"),
++                        row.get("value"),
++                        row.get("observation_date"),
++                        batch.object_name,
++                        batch.manifest.batch_id,
++                    ]
++                )
++            for release in batch.releases.values():
++                rel_values[release.release_id] = [
++                    release.release_id,
++                    release.source_vintage,
++                    release.availability_basis.value,
++                    release.available_at.isoformat(),
++                    release.available_at.timestamp(),
++                    release.published_date,
++                    release.source_timezone,
++                ]
++
++        self._conn.execute("BEGIN TRANSACTION")
++        try:
++            self._conn.execute("CREATE TABLE obs_new AS SELECT * FROM obs WHERE 1=0")
++            self._conn.execute("CREATE TABLE release_new AS SELECT * FROM release WHERE 1=0")
++            if obs_values:
++                placeholders = ", ".join(["?"] * 10)
++                self._conn.executemany(f"INSERT INTO obs_new VALUES ({placeholders})", obs_values)
++            if rel_values:
++                placeholders = ", ".join(["?"] * 7)
++                self._conn.executemany(
++                    f"INSERT INTO release_new VALUES ({placeholders})", list(rel_values.values())
++                )
++            self._conn.execute("DROP TABLE obs")
++            self._conn.execute("DROP TABLE release")
++            self._conn.execute("ALTER TABLE obs_new RENAME TO obs")
++            self._conn.execute("ALTER TABLE release_new RENAME TO release")
++            self._conn.execute("COMMIT")
++        except BaseException:
++            self._conn.execute("ROLLBACK")
++            raise
++        return len(obs_values)
++
++    # ------------------------------------------------------------------ #
++    # 查询
++    # ------------------------------------------------------------------ #
++    def select_as_of(self, as_of: datetime) -> list[dict]:
++        """按 release.available_at 选版；撤回行 value 恒为 NULL。"""
++        if as_of.tzinfo is None:
++            raise ValueError("as_of 必须带时区")
++        cur = self._conn.execute(
++            """
++            WITH ranked AS (
++                SELECT o.*, r.available_at_iso, r.available_at_epoch,
++                       ROW_NUMBER() OVER (
++                           PARTITION BY o.series_id, o.period_start, o.period_end, o.object_name
++                           ORDER BY r.available_at_epoch DESC, o.release_id DESC
++                       ) AS rn
++                FROM obs o JOIN release r USING (release_id)
++                WHERE r.available_at_epoch <= ?
++            )
++            SELECT series_id, period_start, period_end, release_id, status,
++                   CASE WHEN status = 'withdrawn' THEN NULL ELSE value END AS value,
++                   available_at_iso
++            FROM ranked WHERE rn = 1
++            ORDER BY series_id, period_start
++            """,
++            [as_of.timestamp()],
++        )
++        cols = [d[0] for d in cur.description]
++        return [dict(zip(cols, rec)) for rec in cur.fetchall()]
++
++    def count(self) -> dict[str, int]:
++        obs = self._conn.execute("SELECT count(*) FROM obs").fetchone()[0]
++        rel = self._conn.execute("SELECT count(*) FROM release").fetchone()[0]
++        return {"obs": obs, "release": rel}
++
++
++__all__ = ["ViewStore"]
+diff --git a/tests/test_rmb_fx_parquet_coverage.py b/tests/test_rmb_fx_parquet_coverage.py
+index a3f8357..b7ea60b 100644
+--- a/tests/test_rmb_fx_parquet_coverage.py
++++ b/tests/test_rmb_fx_parquet_coverage.py
+@@ -357,6 +357,28 @@ def test_directory_alias_is_not_accepted_as_canonical_batch(tmp_path):
+     assert exc.value.code == "RELEASE_REF_DIRECTORY_MISMATCH"
+ 
+ 
++def test_dataset_parent_symlink_is_rejected(tmp_path):
++    """dataset 层级是符号链接：解析后的位置偏离规范位置 → 拒绝（不对规范位置再 resolve）。"""
++    import os
++    import shutil
++
++    out = tmp_path / "store"
++    ref = publish_release(out)  # 生成 out/core.release/rel-1
++
++    real_parent = tmp_path / "real" / "core.release"
++    real_parent.parent.mkdir(parents=True)
++    shutil.move(str(out / "core.release"), str(real_parent))
++    os.symlink(real_parent, out / "core.release")
++
++    with pytest.raises(PublishError) as exc:
++        publish_parquet_batch(
++            obs_spec([safe_conversion()], "safe.fx_conversion_monthly", "safe.fx_conversion_monthly"),
++            out, release_batches=[out / "core.release" / "rel-1"],
++        )
++    assert exc.value.code == "RELEASE_REF_DIRECTORY_MISMATCH"
++    assert not (out / "safe.fx_conversion_monthly" / "obs-1").exists(), "失败不得留下新观测批次清单"
++
++
+ def test_covered_safe_batch_still_reads(tmp_path):
+     out = tmp_path / "store"
+     ref = publish_release(out)
+diff --git a/tests/test_rmb_fx_view.py b/tests/test_rmb_fx_view.py
+new file mode 100644
+index 0000000..1417907
+--- /dev/null
++++ b/tests/test_rmb_fx_view.py
+@@ -0,0 +1,205 @@
++"""隔离 DuckDB 视图：显式批次集合 + 按时点选版 + 失败不留部分结果。"""
++
++import json
++from datetime import date, datetime, timedelta, timezone
++from pathlib import Path
++
++import duckdb
++import pytest
++
++from src.domains.rmb_fx.contracts import (
++    AvailabilityBasis,
++    MacroObservation,
++    ObservationStatus,
++    Release,
++    SafeFxConversionMonthly,
++    Scope,
++)
++from src.domains.rmb_fx.parquet_batch import (
++    MANIFEST_NAME,
++    BatchReadError,
++    publish_parquet_batch,
++)
++from src.domains.rmb_fx.publish import BatchSpec
++from src.domains.rmb_fx.view import ViewStore
++
++CST = timezone(timedelta(hours=8))
++
++
++# --------------------------------------------------------------------------- #
++# 夹具
++# --------------------------------------------------------------------------- #
++def _release(release_id, available_at, published_at=None, basis=AvailabilityBasis.VERIFIED_TIMESTAMP):
++    return Release(
++        release_id=release_id,
++        source_url=f"https://example/{release_id}",
++        source_vintage=release_id.split("_")[-1],
++        source_timezone="Asia/Shanghai",
++        availability_basis=basis,
++        available_at=available_at,
++        fetched_at=available_at + timedelta(hours=1),
++        raw_uri=f"file://fixture/{release_id}.xlsx",
++        raw_sha256=f"sha-{release_id}",
++        published_date=available_at.date(),
++        published_at=published_at if published_at is not None else available_at,
++    )
++
++
++def publish_release(out, rel):
++    return publish_parquet_batch(
++        BatchSpec(batch_id=f"rel-{rel.release_id}", dataset="core.release",
++                  object_name="core.release", schema_version="v1", rows=[rel],
++                  published_at=datetime(2026, 12, 10, 9, 0, tzinfo=CST)),
++        out,
++    )
++
++
++def publish_obs(out, rel_batch, release_id, value, status="reported",
++                batch_id="obs-1", published_at=None):
++    row = MacroObservation(
++        series_id="cn_cpi_yoy",
++        period_start=date(2026, 10, 1),
++        period_end=date(2026, 10, 31),
++        release_id=release_id,
++        status=ObservationStatus(status),
++        source_locator="synthetic",
++        value=value,
++    )
++    return publish_parquet_batch(
++        BatchSpec(batch_id=batch_id, dataset="macro.observation",
++                  object_name="macro.observation", schema_version="v1", rows=[row],
++                  published_at=published_at or datetime(2026, 12, 10, 9, 5, tzinfo=CST)),
++        out,
++        release_batches=[rel_batch.path],
++    )
++
++
++def build_three_vintages(out: Path):
++    """初值 / 修订 / 撤回各自独立批次；初值批次发布时间故意晚于其可用时点。"""
++    v1 = publish_release(out, _release("rel_v1", datetime(2026, 11, 9, 9, 30, tzinfo=CST)))
++    v2 = publish_release(out, _release("rel_v2", datetime(2026, 12, 9, 10, 0, tzinfo=CST)))
++    v3 = publish_release(out, _release("rel_v3", datetime(2027, 1, 10, 10, 0, tzinfo=CST)))
++
++    b1 = publish_obs(out, v1, "rel_v1", 2.3, batch_id="obs-initial",
++                     published_at=datetime(2026, 11, 18, 9, 20, tzinfo=CST))  # ≠ available_at
++    b2 = publish_obs(out, v2, "rel_v2", 2.4, batch_id="obs-revised",
++                     published_at=datetime(2026, 12, 10, 9, 0, tzinfo=CST))
++    b3 = publish_obs(out, v3, "rel_v3", None, status="withdrawn", batch_id="obs-withdrawn",
++                     published_at=datetime(2027, 1, 11, 9, 0, tzinfo=CST))
++    return [b1.path, b2.path, b3.path]
++
++
++def build_bad_safe(out: Path) -> Path:
++    """合法 SAFE 批次发布后，数据文件被追加一行引用未发布 release_id。"""
++    ref = publish_release(out, _release("rel_safe", datetime(2026, 11, 17, 0, 0, tzinfo=CST)))
++    row = SafeFxConversionMonthly(
++        period_month=date(2026, 10, 1), item="total", scope=Scope.ALL, currency="all",
++        release_id="rel_safe", settlement_mn=1816200.0, sale_mn=1446500.0,
++        status=ObservationStatus.REPORTED, source_locator="synthetic",
++    )
++    man = publish_parquet_batch(
++        BatchSpec(batch_id="safe-batch", dataset="safe.fx_conversion_monthly",
++                  object_name="safe.fx_conversion_monthly", schema_version="v1", rows=[row],
++                  published_at=datetime(2026, 12, 10, 9, 5, tzinfo=CST)),
++        out, release_batches=[ref.path],
++    )
++    data = Path(man.data_file)
++    con = duckdb.connect()
++    try:
++        con.execute("CREATE TABLE t AS SELECT * FROM read_parquet(?)", [str(data)])
++        con.execute(
++            "INSERT INTO t VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
++            ["2026-10-01", "total", "customer", "all", "rel_not_published",
++             1.0, 1.0, "reported", "synthetic", None, None],
++        )
++        con.execute("COPY (SELECT * FROM t) TO ? (FORMAT PARQUET)", [str(data)])
++    finally:
++        con.close()
++
++    import hashlib
++
++    manifest_path = Path(man.path) / MANIFEST_NAME
++    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
++    payload["data_sha256"] = hashlib.sha256(data.read_bytes()).hexdigest()
++    payload["row_count"] = 2
++    manifest_path.write_text(json.dumps(payload), encoding="utf-8")
++    return man.path
++
++
++# --------------------------------------------------------------------------- #
++# 1 · 多批次按时点选版
++# --------------------------------------------------------------------------- #
++def test_view_selects_by_available_at_across_three_batches(tmp_path):
++    store = ViewStore()
++    batches = build_three_vintages(tmp_path / "store")
++    assert store.load(batches) == 3
++
++    def pick(as_of: str):
++        rows = store.select_as_of(datetime.fromisoformat(as_of))
++        return rows[0] if rows else None
++
++    assert pick("2026-11-01T00:00:00+08:00") is None, "首个可用时点之前不应有版本"
++
++    first = pick("2026-11-10T00:00:00+08:00")
++    assert first["value"] == 2.3 and first["release_id"] == "rel_v1"
++    # 初值批次的 published_at 是 2026-11-18，若误用它，11-10 就不会有版本
++    assert first["available_at_iso"] == "2026-11-09T09:30:00+08:00"
++
++    revised = pick("2026-12-10T00:00:00+08:00")
++    assert revised["value"] == 2.4 and revised["release_id"] == "rel_v2"
++
++    late = pick("2027-01-20T00:00:00+08:00")
++    assert late["status"] == "withdrawn"
++    assert late["value"] is None, "撤回不得复活旧值"
++    assert late["release_id"] == "rel_v3"
++
++
++def test_view_rejects_naive_as_of(tmp_path):
++    store = ViewStore()
++    store.load(build_three_vintages(tmp_path / "store"))
++    with pytest.raises(ValueError):
++        store.select_as_of(datetime(2026, 12, 10, 0, 0))
++
++
++# --------------------------------------------------------------------------- #
++# 2 · 失败不暴露部分结果
++# --------------------------------------------------------------------------- #
++def test_failed_load_leaves_existing_view_untouched(tmp_path):
++    out = tmp_path / "store"
++    good_batches = build_three_vintages(out)
++    store = ViewStore()
++    assert store.load(good_batches[:2]) == 2
++
++    before_counts = store.count()
++    before_rows = store.select_as_of(datetime(2026, 12, 10, 0, 0, tzinfo=CST))
++
++    bad_safe = build_bad_safe(out)
++    with pytest.raises(BatchReadError) as exc:
++        store.load([good_batches[0], bad_safe])
++    assert exc.value.code == "RELEASE_COVERAGE_MISSING"
++
++    # 库内既有结果完全不变
++    assert store.count() == before_counts
++    assert store.select_as_of(datetime(2026, 12, 10, 0, 0, tzinfo=CST)) == before_rows
++
++    # 用 SQL 直接检查：没有 SAFE 对象行、没有坏批次残留
++    safe_rows = store.conn.execute(
++        "SELECT count(*) FROM obs WHERE object_name = 'safe.fx_conversion_monthly'"
++    ).fetchone()[0]
++    assert safe_rows == 0
++    leaked = store.conn.execute(
++        "SELECT count(*) FROM obs WHERE batch_id = 'safe-batch'"
++    ).fetchone()[0]
++    assert leaked == 0
++
++
++def test_failed_load_on_empty_view_keeps_it_empty(tmp_path):
++    out = tmp_path / "store"
++    bad_safe = build_bad_safe(out)
++    store = ViewStore()
++
++    with pytest.raises(BatchReadError):
++        store.load([bad_safe])
++
++    assert store.count() == {"obs": 0, "release": 0}
++    assert store.select_as_of(datetime(2027, 1, 1, tzinfo=CST)) == []
+-- 
+2.43.0
+

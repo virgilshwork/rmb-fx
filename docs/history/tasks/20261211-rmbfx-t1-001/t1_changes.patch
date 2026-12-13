@@ -1,0 +1,292 @@
+diff --git a/src/domains/rmb_fx/fx_monthly.py b/src/domains/rmb_fx/fx_monthly.py
+index aeb645c..f34ccdf 100644
+--- a/src/domains/rmb_fx/fx_monthly.py
++++ b/src/domains/rmb_fx/fx_monthly.py
+@@ -31,6 +31,9 @@ CFETS = "cfets.rmb_index"
+ 
+ STATE_WITHDRAWN = "withdrawn"
+ 
++CODE_CALENDAR_UNCOVERED = "CALENDAR_UNCOVERED"
++CODE_OBSERVATION_MISSING = "OBSERVATION_MISSING"
++
+ 
+ @dataclass(frozen=True)
+ class SeriesRule:
+@@ -246,19 +249,27 @@ class FxStore:
+         if rule is None:
+             raise ViewError("UNKNOWN_SERIES", f"series_id={series_id!r} 未定义口径")
+         window = month_window(month)
+-        rng = self._conn.execute(
+-            "SELECT min(coverage_start), max(coverage_end) FROM cal "
+-            "WHERE series_id = ? AND calendar_version = ?",
++        spans = self._conn.execute(
++            "SELECT DISTINCT coverage_start, coverage_end FROM cal "
++            "WHERE series_id = ? AND calendar_version = ? "
++            "ORDER BY coverage_start, coverage_end",
+             [series_id, rule.calendar_version],
+-        ).fetchone()
+-        if rng is None or rng[0] is None:
+-            raise ViewError("CALENDAR_UNCOVERED",
++        ).fetchall()
++        if not spans:
++            raise ViewError(CODE_CALENDAR_UNCOVERED,
+                             f"{series_id} 无日历 {rule.calendar_version} 的任何条目")
+-        coverage_start, coverage_end = rng
+-        if window.period_start < coverage_start or window.period_end > coverage_end:
++        merged: list[list[date]] = []
++        for start, end in spans:
++            if merged and start <= merged[-1][1] + timedelta(days=1):
++                if end > merged[-1][1]:
++                    merged[-1][1] = end
++            else:
++                merged.append([start, end])
++        if not any(m[0] <= window.period_start and m[1] >= window.period_end for m in merged):
++            spans_txt = "、".join(f"{m[0]}..{m[1]}" for m in merged)
+             raise ViewError(
+-                "CALENDAR_UNCOVERED",
+-                f"{series_id} 日历 {rule.calendar_version} 覆盖 {coverage_start}..{coverage_end}，"
++                CODE_CALENDAR_UNCOVERED,
++                f"{series_id} 日历 {rule.calendar_version} 覆盖 {spans_txt}，"
+                 f"不含报告月 {window.period_start}..{window.period_end}",
+             )
+         row = self._conn.execute(
+@@ -268,12 +279,20 @@ class FxStore:
+         ).fetchone()
+         if not row or row[0] is None:
+             raise ViewError(
+-                "CALENDAR_UNCOVERED",
++                CODE_CALENDAR_UNCOVERED,
+                 f"{series_id} {month} 日历内没有任何 expected_value=True 的观测日",
+             )
+         return row[0]
+ 
+-    def get(self, series_id: str, month: date, *, as_of: datetime | None = None) -> dict:
++    def get(self, series_id: str, month: date, *, as_of: datetime | None = None,
++            require_observation: bool = False) -> dict:
++        """取该月可见值。
++
++        require_observation=False（默认）：缺报价返回 state=missing 并带
++        error_code=OBSERVATION_MISSING，向后兼容。
++        require_observation=True：缺报价直接抛 ViewError(OBSERVATION_MISSING)，
++        以便调用方把\"日历不覆盖\"与\"应有报价缺失\"两种阻断分开处理。
++        """
+         rule = RULES.get(series_id)
+         if rule is None:
+             raise ViewError("UNKNOWN_SERIES", f"series_id={series_id!r} 未定义口径")
+@@ -292,6 +311,7 @@ class FxStore:
+             "calendar_version": rule.calendar_version,
+             "closing_basis": rule.closing_basis,
+             "closes_at": rule.closes_at,
++            "error_code": None,
+         }
+ 
+         cur = self._conn.execute(
+@@ -307,9 +327,8 @@ class FxStore:
+         cols = [d[0] for d in cur.description]
+         rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+         if not rows:
+-            return {**base, "state": STATE_MISSING, "value": None, "release_id": None,
+-                    "observed_date": None, "quote_direction": None, "time_basis": None,
+-                    "official_mom_pct": None, "reason": "no visible release at as_of"}
++            return self._observation_missing(
++                base, series_id, expected, require_observation, "no visible release at as_of")
+ 
+         latest = datetime.fromisoformat(rows[0]["available_at_iso"])
+         tied = [r for r in rows if datetime.fromisoformat(r["available_at_iso"]) == latest]
+@@ -328,11 +347,9 @@ class FxStore:
+         # 日历明确该日应有报价：只认 observed_date == expected 的版本
+         on_date = [r for r in rows if r["observed_date"] == expected]
+         if not on_date:
+-            return {**base, "state": STATE_MISSING, "value": None, "release_id": None,
+-                    "observed_date": None, "quote_direction": None, "time_basis": None,
+-                    "official_mom_pct": None,
+-                    "reason": "calendar expects a quote on expected_observed_date; "
+-                              "no backfill from earlier business day or other market"}
++            return self._observation_missing(
++                base, series_id, expected, require_observation,
++                "calendar expects a quote on expected_observed_date")
+ 
+         row = on_date[0]
+         if row["status"] == "withdrawn":
+@@ -352,6 +369,29 @@ class FxStore:
+             "official_mom_pct": row["official_mom_pct"],
+         }
+ 
++    def _observation_missing(self, base: dict, series_id: str, expected: date,
++                             require_observation: bool, why: str) -> dict:
++        """日历明确应有报价、但无可见报价：与 CALENDAR_UNCOVERED 分开报。"""
++        detail = (
++            f"{series_id} 报告月 {base['report_month']} 的应有观测日 {expected.isoformat()} "
++            f"无可见报价（{why}）；不回填前一交易日，也不借用其他市场报价"
++        )
++        if require_observation:
++            raise ViewError(CODE_OBSERVATION_MISSING, detail)
++        return {
++            **base,
++            "state": STATE_MISSING,
++            "value": None,
++            "release_id": None,
++            "observed_date": None,
++            "quote_direction": None,
++            "time_basis": None,
++            "official_mom_pct": None,
++            "error_code": CODE_OBSERVATION_MISSING,
++            "reason": f"{why}; no backfill from earlier business day or other market",
++            "missing_detail": detail,
++        }
++
+     def count(self) -> dict[str, int]:
+         return {
+             "fx_obs": self._conn.execute("SELECT count(*) FROM fx_obs").fetchone()[0],
+@@ -360,4 +400,5 @@ class FxStore:
+         }
+ 
+ 
+-__all__ = ["CFETS", "FxStore", "RULES", "SeriesRule", "USDCNH", "USDCNY"]
++__all__ = ["CFETS", "CODE_CALENDAR_UNCOVERED", "CODE_OBSERVATION_MISSING", "FxStore", "RULES",
++           "SeriesRule", "USDCNH", "USDCNY"]
+diff --git a/tests/test_rmb_fx_fx_monthly.py b/tests/test_rmb_fx_fx_monthly.py
+index 70e033e..af730dc 100644
+--- a/tests/test_rmb_fx_fx_monthly.py
++++ b/tests/test_rmb_fx_fx_monthly.py
+@@ -42,6 +42,20 @@ def publish_calendar(out: Path, entries, batch_id="cal-batch"):
+                   published_at=datetime(2026, 12, 10, 9, 0, tzinfo=CST)), out).path
+ 
+ 
++def publish_calendar_cov(out: Path, entries, batch_id="cal-cov-batch"):
++    """带自定义 coverage 区间的日历批次：entries=(cv, sid, calendar_date, expected, cov_start, cov_end)。"""
++    rows = [
++        TradingCalendarEntry(calendar_version=cv, series_id=sid, calendar_date=d,
++                             expected_value=exp, basis="official calendar",
++                             coverage_start=cs, coverage_end=ce)
++        for (cv, sid, d, exp, cs, ce) in entries
++    ]
++    return publish_parquet_batch(
++        BatchSpec(batch_id=batch_id, dataset="ref.trading_calendar",
++                  object_name="ref.trading_calendar", schema_version="v1", rows=rows,
++                  published_at=datetime(2026, 12, 10, 9, 0, tzinfo=CST)), out).path
++
++
+ def publish_fx(out, *, rid, available_at, rows, batch_id=None):
+     rel = publish_parquet_batch(
+         BatchSpec(batch_id=f"rel-{rid}", dataset="core.release", object_name="core.release",
+@@ -162,15 +176,115 @@ def test_missing_quote_does_not_backfill_or_borrow(tmp_path):
+         out, rid="rel_cnh_1030", available_at=datetime(2026, 10, 30, 18, 0, tzinfo=CST),
+         rows=[(USDCNH, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 29),
+                7.1500, "reported", QuoteDirection.CNY_PER_USD, "17:00 HKT closing", None)])
++    cfets_other_market = publish_fx(
++        out, rid="rel_cfets_1030", available_at=datetime(2026, 10, 30, 16, 30, tzinfo=CST),
++        rows=[(CFETS, OCT, InstrumentKind.INDEX_LEVEL, date(2026, 10, 30),
++               103.77, "reported", None, None, 0.55)])
+     store = FxStore()
+-    store.load([standard_calendar(out), cny_prior_day, cnh_expected_day])
++    store.load([standard_calendar(out), cny_prior_day, cnh_expected_day, cfets_other_market])
++    at = datetime(2026, 11, 10, tzinfo=CST)
+ 
+-    got = store.get(USDCNY, OCT, as_of=datetime(2026, 11, 10, tzinfo=CST))
++    got = store.get(USDCNY, OCT, as_of=at)
+     assert got["state"] == "missing"
+     assert got["value"] is None
++    assert got["observed_date"] is None
++    assert got["expected_observed_date"] == "2026-10-30"
++    assert got["error_code"] == "OBSERVATION_MISSING"
+     assert "no backfill" in got["reason"]
+-    # 同时另一个序列在同月有值，证明不是整月无数据
+-    assert store.get(USDCNH, OCT, as_of=datetime(2026, 11, 10, tzinfo=CST))["state"] == "value"
++    # 同时另一个序列在同月有值，证明不是整月无数据；另一市场 10-30 的报价也不被借用
++    assert store.get(USDCNH, OCT, as_of=at)["state"] == "value"
++    assert store.get(CFETS, OCT, as_of=at)["value"] == 103.77
++
++    with pytest.raises(ViewError) as exc:
++        store.get(USDCNY, OCT, as_of=at, require_observation=True)
++    assert exc.value.code == "OBSERVATION_MISSING"
++    assert "2026-10-30" in exc.value.message
++
++
++def test_calendar_uncovered_vs_observation_missing_separated(tmp_path):
++    """缺覆盖（日历不覆盖该月）与缺报价（日历应有、无可见报价）必须是两个不同错误码。"""
++    out = tmp_path / "s"
++    prior = publish_fx(
++        out, rid="rel_cny_1029_sep", available_at=datetime(2026, 10, 30, 9, 0, tzinfo=CST),
++        rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 29),
++               7.1000, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
++    store = FxStore()
++    store.load([standard_calendar(out), prior])
++    at = datetime(2026, 11, 10, tzinfo=CST)
++
++    missing = store.get(USDCNY, OCT, as_of=at)
++    assert missing["state"] == "missing"
++    assert missing["error_code"] == "OBSERVATION_MISSING"
++
++    with pytest.raises(ViewError) as exc_missing:
++        store.get(USDCNY, OCT, as_of=at, require_observation=True)
++    assert exc_missing.value.code == "OBSERVATION_MISSING"
++
++    with pytest.raises(ViewError) as exc_uncovered:
++        store.get(USDCNY, date(2027, 3, 1))
++    assert exc_uncovered.value.code == "CALENDAR_UNCOVERED"
++    assert exc_uncovered.value.code != exc_missing.value.code
++
++
++def test_calendar_coverage_gap_and_version_isolation_uncovered(tmp_path):
++    """同月内两段覆盖之间留空洞 → CALENDAR_UNCOVERED；日历版本不匹配也 → CALENDAR_UNCOVERED。"""
++    out = tmp_path / "gap"
++    gap = publish_calendar_cov(out, [
++        ("cal-cny-2026", USDCNY, date(2026, 9, 30), True, date(2026, 1, 1), date(2026, 10, 15)),
++        ("cal-cny-2026", USDCNY, date(2026, 10, 10), True, date(2026, 1, 1), date(2026, 10, 15)),
++        ("cal-cny-2026", USDCNY, date(2026, 10, 31), True, date(2026, 10, 20), date(2026, 12, 31)),
++        ("cal-cny-2026", USDCNY, date(2026, 10, 20), True, date(2026, 10, 20), date(2026, 12, 31)),
++    ], batch_id="cal-gap")
++    store = FxStore()
++    store.load([gap])
++
++    # 10 月横跨两段之间 10-16..10-19 的空洞：min..max 看似覆盖，实际无单一连续区间覆盖整月
++    with pytest.raises(ViewError) as exc:
++        store.expected_observation(USDCNY, OCT)
++    assert exc.value.code == "CALENDAR_UNCOVERED"
++    assert "2026-10-15" in exc.value.message and "2026-10-20" in exc.value.message
++
++    # 完整落在第一段内的月份仍然可用
++    assert store.expected_observation(USDCNY, date(2026, 9, 1)) == date(2026, 9, 30)
++
++    # 序列只带别的日历版本 → 同样 CALENDAR_UNCOVERED（不共享日历）
++    out2 = tmp_path / "ver"
++    wrong_ver = publish_calendar_cov(out2, [
++        ("cal-cnh-2025", USDCNH, date(2026, 10, 29), True, date(2026, 1, 1), date(2026, 12, 31)),
++    ], batch_id="cal-wrong-ver")
++    store2 = FxStore()
++    store2.load([wrong_ver])
++    with pytest.raises(ViewError) as exc2:
++        store2.expected_observation(USDCNH, OCT)
++    assert exc2.value.code == "CALENDAR_UNCOVERED"
++    assert "cal-cnh-2026" in exc2.value.message
++
++
++def test_withdrawn_does_not_resurrect_or_backfill_prior_day(tmp_path):
++    """前一交易日有报价、当月初版也有报价，最新可见版本撤回 → withdrawn，不复活也不回填。"""
++    out = tmp_path / "s"
++    prior = publish_fx(out, rid="rel_cny_1029_wd", available_at=datetime(2026, 10, 30, 9, 0, tzinfo=CST),
++                       rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 29),
++                              7.1000, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
++    base = publish_fx(out, rid="rel_cny_base_wd", available_at=datetime(2026, 11, 2, 9, 30, tzinfo=CST),
++                      rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30),
++                             7.1234, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
++    wd = publish_fx(out, rid="rel_cny_wd", available_at=datetime(2026, 11, 5, 9, 30, tzinfo=CST),
++                    rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30),
++                           None, "withdrawn", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
++    store = FxStore()
++    store.load([standard_calendar(out), prior, base, wd])
++    at = datetime(2026, 11, 10, tzinfo=CST)
++
++    got = store.get(USDCNY, OCT, as_of=at)
++    assert got["state"] == "withdrawn"
++    assert got["value"] is None
++    assert got["release_id"] == "rel_cny_wd"
++    assert got["observed_date"] == "2026-10-30"
++    assert got["error_code"] is None, "撤回不得混报为 OBSERVATION_MISSING"
++
++    strict = store.get(USDCNY, OCT, as_of=at, require_observation=True)
++    assert strict["state"] == "withdrawn" and strict["value"] is None
+ 
+ 
+ def test_withdrawn_does_not_resurrect(tmp_path):

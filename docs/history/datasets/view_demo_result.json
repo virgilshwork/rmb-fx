@@ -1,0 +1,71 @@
+{
+ "loaded_rows": 3,
+ "counts": {
+  "obs": 3,
+  "release": 3
+ },
+ "as_of": [
+  {
+   "as_of": "2026-11-01T00:00:00+08:00",
+   "rows": []
+  },
+  {
+   "as_of": "2026-11-10T00:00:00+08:00",
+   "rows": [
+    {
+     "series_id": "cn_cpi_yoy",
+     "period_start": "2026-10-01",
+     "period_end": "2026-10-31",
+     "release_id": "rel_v1",
+     "status": "reported",
+     "value": 2.3,
+     "available_at_iso": "2026-11-09T09:30:00+08:00"
+    }
+   ]
+  },
+  {
+   "as_of": "2026-12-10T00:00:00+08:00",
+   "rows": [
+    {
+     "series_id": "cn_cpi_yoy",
+     "period_start": "2026-10-01",
+     "period_end": "2026-10-31",
+     "release_id": "rel_v2",
+     "status": "reported",
+     "value": 2.4,
+     "available_at_iso": "2026-12-09T10:00:00+08:00"
+    }
+   ]
+  },
+  {
+   "as_of": "2027-01-20T00:00:00+08:00",
+   "rows": [
+    {
+     "series_id": "cn_cpi_yoy",
+     "period_start": "2026-10-01",
+     "period_end": "2026-10-31",
+     "release_id": "rel_v3",
+     "status": "withdrawn",
+     "value": null,
+     "available_at_iso": "2027-01-10T10:00:00+08:00"
+    }
+   ]
+  }
+ ],
+ "bad_load": {
+  "raised": true,
+  "code": "RELEASE_COVERAGE_MISSING",
+  "counts_after": {
+   "obs": 3,
+   "release": 3
+  },
+  "counts_before": {
+   "obs": 3,
+   "release": 3
+  },
+  "as_of_rows_unchanged": true,
+  "sql_safe_rows": 0,
+  "sql_bad_batch_rows": 0,
+  "sql_total_obs": 3
+ }
+}

@@ -1,0 +1,21 @@
+{
+ "batch_set": "sample_three_vintages_20261210",
+ "object_name": "macro.observation",
+ "batches": [
+  {
+   "dataset": "macro.observation",
+   "batch_id": "obs-initial",
+   "manifest_sha256": "7abf69cb1fc9b17adbab526795e4956954292872aee713dd696176bbdcd64127"
+  },
+  {
+   "dataset": "macro.observation",
+   "batch_id": "obs-revised",
+   "manifest_sha256": "4092cfe659c519259ad1966e64685cc2183b003d06c3f3979a242d6f9c5972e1"
+  },
+  {
+   "dataset": "macro.observation",
+   "batch_id": "obs-withdrawn",
+   "manifest_sha256": "35c2124e73f1495c6dacb29c7f1ac2e26aec22e6dc3d5e6dd8241a4d2a53a65c"
+  }
+ ]
+}

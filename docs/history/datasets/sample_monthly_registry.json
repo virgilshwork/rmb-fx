@@ -1,0 +1,36 @@
+{
+ "batch_set": "sample_monthly_contract_20261210",
+ "object_name": "macro.observation",
+ "batches": [
+  {
+   "dataset": "macro.observation",
+   "batch_id": "obs-rel_jul_edge",
+   "manifest_sha256": "20b89f68b5d8b80e3f3959e802b692050ffe31ae56536b3f8544c9a03580964f"
+  },
+  {
+   "dataset": "macro.observation",
+   "batch_id": "obs-rel_sep_base",
+   "manifest_sha256": "dacacdacc84b306aefe184384d14fa1d683c12b60c119ae06750bfb4afc436a1"
+  },
+  {
+   "dataset": "macro.observation",
+   "batch_id": "obs-rel_sep_wd",
+   "manifest_sha256": "542106bb912e264b552f7bdd192a331bd53d106b37df06ad3b10881d2f54440a"
+  },
+  {
+   "dataset": "macro.observation",
+   "batch_id": "obs-rel_oct_v1",
+   "manifest_sha256": "4156d116bfb103dbcb2f8c359628cc018e021d009ba6922cc9be6de5bbe0bb1c"
+  },
+  {
+   "dataset": "macro.observation",
+   "batch_id": "obs-rel_oct_v2",
+   "manifest_sha256": "41ba5667b6266b114423724bf9a024542003ea57ba6f4d3c96bbe6c3aaedcec3"
+  },
+  {
+   "dataset": "macro.observation",
+   "batch_id": "obs-rel_nov_late",
+   "manifest_sha256": "64b6444b41f30cdfdaa65b45fb35b0f63fe4012fa047facce207bb6b10bcd51b"
+  }
+ ]
+}

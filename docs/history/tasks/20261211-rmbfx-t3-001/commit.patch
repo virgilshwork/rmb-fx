@@ -1,0 +1,1207 @@
+commit 1137b852e3029ed83bd83272d53122e6300ab4a4
+Author: Hermes <hermes@<LAN_HOST>>
+Date:   Fri Dec 11 22:53:43 2026 +0800
+
+    feat(rmb_fx): T1 日历覆盖门禁 + T2 选版顺序与口径校验 + T3 基期/环比/Flash 与来源分级
+    
+    - expected_observation: 覆盖区间合并，同月断档即 CALENDAR_UNCOVERED
+    - get(): 先定观测日再按时点选版；OBSERVATION_MISSING 与 CALENDAR_UNCOVERED 分离
+    - gates: index_level 不得携带 time_basis（FX_KIND_CONFLICT）
+    - _validate_series_basis / check_fx_comparable: 序列口径与自算可比性（FX_BASIS_MISMATCH）
+    - compute_mom / flash_report: 自算与官方分字段分来源，基期缺失/不可见/撤回/零值/口径不符一律阻断
+    - provenance_table: 合成夹具 vs 可核对来源分栏，数据类阻断不中断汇总
+    - 193 条 rmb_fx 测试全绿（隔离 clone，未碰生产/镜像/reports.py）
+
+diff --git a/src/domains/rmb_fx/fx_monthly.py b/src/domains/rmb_fx/fx_monthly.py
+index aeb645c..673fe45 100644
+--- a/src/domains/rmb_fx/fx_monthly.py
++++ b/src/domains/rmb_fx/fx_monthly.py
+@@ -12,10 +12,11 @@
+ 
+ from __future__ import annotations
+ 
++import math
+ from dataclasses import dataclass
+ from datetime import date, datetime, timedelta, timezone
+ from pathlib import Path
+-from typing import Callable, Sequence
++from typing import Any, Callable, Mapping, Sequence
+ 
+ import duckdb
+ 
+@@ -31,6 +32,46 @@ CFETS = "cfets.rmb_index"
+ 
+ STATE_WITHDRAWN = "withdrawn"
+ 
++CODE_CALENDAR_UNCOVERED = "CALENDAR_UNCOVERED"
++CODE_OBSERVATION_MISSING = "OBSERVATION_MISSING"
++CODE_FX_BASIS_MISMATCH = "FX_BASIS_MISMATCH"
++CODE_BASE_OBSERVATION_MISSING = "BASE_OBSERVATION_MISSING"
++CODE_OBSERVATION_WITHDRAWN = "OBSERVATION_WITHDRAWN"
++CODE_OBSERVATION_SUPPRESSED = "OBSERVATION_SUPPRESSED"
++CODE_BASE_VALUE_ZERO = "BASE_VALUE_ZERO"
++CODE_FLASH_BLOCKED = "FLASH_BLOCKED"
++
++_PLACEHOLDER_MARKERS = ("example/", "example.", "fixture", "invalid")
++_GENERIC_CAL_BASIS = {"", "official calendar", "calendar", "synthetic", "fixture"}
++
++
++def classify_provenance(cal_basis: str | None, release_meta: Mapping[str, Any] | None) -> str:
++    """把一条 (序列, 月份) 的日历与发布时点来源分成两档：合成夹具 / 可核对来源。
++
++    - synthetic_fixture：日历口径为空或合成占位（official calendar / fixture / synthetic），
++      或 release 缺失、来源 URL 是 example/fixture/invalid 占位、raw_uri 是 file://fixture/。
++    - verifiable_source：availability_basis 为 verified_timestamp / verified_date_only，
++      且 source_url 指向非占位来源、raw_uri 非 fixture、raw_sha256 非空、日历口径写明真实出处。
++    """
++    basis = (cal_basis or "").strip()
++    basis_l = basis.lower()
++    if (not basis) or basis_l in _GENERIC_CAL_BASIS or any(k in basis_l for k in ("synthetic", "fixture")):
++        return "synthetic_fixture"
++    if release_meta is None:
++        return "synthetic_fixture"
++
++    availability = str(release_meta.get("availability_basis") or "").lower()
++    source_url = str(release_meta.get("source_url") or "")
++    raw_uri = str(release_meta.get("raw_uri") or "")
++    raw_sha = str(release_meta.get("raw_sha256") or "")
++    placeholder = any(k in source_url.lower() for k in _PLACEHOLDER_MARKERS) or \
++        raw_uri.lower().startswith("file://fixture/")
++    if placeholder:
++        return "synthetic_fixture"
++    if availability in ("verified_timestamp", "verified_date_only") and source_url and raw_uri and raw_sha:
++        return "verifiable_source"
++    return "synthetic_fixture"
++
+ 
+ @dataclass(frozen=True)
+ class SeriesRule:
+@@ -84,7 +125,7 @@ _CAL_COLUMNS = (
+ _REL_COLUMNS = (
+     "release_id VARCHAR, source_vintage VARCHAR, availability_basis VARCHAR, "
+     "available_at_iso VARCHAR, available_at_epoch DOUBLE, published_date DATE, "
+-    "source_timezone VARCHAR, raw_sha256 VARCHAR"
++    "source_timezone VARCHAR, raw_sha256 VARCHAR, source_url VARCHAR, raw_uri VARCHAR"
+ )
+ 
+ 
+@@ -140,9 +181,10 @@ class FxStore:
+                 self._conn.executemany(
+                     f"INSERT INTO cal_new VALUES ({', '.join(['?'] * 8)})", cal_values)
+             if rel_values:
++                rel_rows = list(rel_values.values())
+                 self._conn.executemany(
+-                    f"INSERT INTO rel_new VALUES ({', '.join(['?'] * 8)})",
+-                    list(rel_values.values()))
++                    f"INSERT INTO rel_new VALUES ({', '.join(['?'] * len(rel_rows[0]))})",
++                    rel_rows)
+             if after_insert is not None:
+                 after_insert()
+             self._conn.execute("DROP TABLE fx_obs")
+@@ -202,6 +244,7 @@ class FxStore:
+                     release.release_id, release.source_vintage, release.availability_basis.value,
+                     release.available_at.isoformat(), release.available_at.timestamp(),
+                     release.published_date, release.source_timezone, release.raw_sha256,
++                    release.source_url, release.raw_uri,
+                 ]
+ 
+             for row in batch.rows:
+@@ -246,19 +289,27 @@ class FxStore:
+         if rule is None:
+             raise ViewError("UNKNOWN_SERIES", f"series_id={series_id!r} 未定义口径")
+         window = month_window(month)
+-        rng = self._conn.execute(
+-            "SELECT min(coverage_start), max(coverage_end) FROM cal "
+-            "WHERE series_id = ? AND calendar_version = ?",
++        spans = self._conn.execute(
++            "SELECT DISTINCT coverage_start, coverage_end FROM cal "
++            "WHERE series_id = ? AND calendar_version = ? "
++            "ORDER BY coverage_start, coverage_end",
+             [series_id, rule.calendar_version],
+-        ).fetchone()
+-        if rng is None or rng[0] is None:
+-            raise ViewError("CALENDAR_UNCOVERED",
++        ).fetchall()
++        if not spans:
++            raise ViewError(CODE_CALENDAR_UNCOVERED,
+                             f"{series_id} 无日历 {rule.calendar_version} 的任何条目")
+-        coverage_start, coverage_end = rng
+-        if window.period_start < coverage_start or window.period_end > coverage_end:
++        merged: list[list[date]] = []
++        for start, end in spans:
++            if merged and start <= merged[-1][1] + timedelta(days=1):
++                if end > merged[-1][1]:
++                    merged[-1][1] = end
++            else:
++                merged.append([start, end])
++        if not any(m[0] <= window.period_start and m[1] >= window.period_end for m in merged):
++            spans_txt = "、".join(f"{m[0]}..{m[1]}" for m in merged)
+             raise ViewError(
+-                "CALENDAR_UNCOVERED",
+-                f"{series_id} 日历 {rule.calendar_version} 覆盖 {coverage_start}..{coverage_end}，"
++                CODE_CALENDAR_UNCOVERED,
++                f"{series_id} 日历 {rule.calendar_version} 覆盖 {spans_txt}，"
+                 f"不含报告月 {window.period_start}..{window.period_end}",
+             )
+         row = self._conn.execute(
+@@ -268,12 +319,20 @@ class FxStore:
+         ).fetchone()
+         if not row or row[0] is None:
+             raise ViewError(
+-                "CALENDAR_UNCOVERED",
++                CODE_CALENDAR_UNCOVERED,
+                 f"{series_id} {month} 日历内没有任何 expected_value=True 的观测日",
+             )
+         return row[0]
+ 
+-    def get(self, series_id: str, month: date, *, as_of: datetime | None = None) -> dict:
++    def get(self, series_id: str, month: date, *, as_of: datetime | None = None,
++            require_observation: bool = False) -> dict:
++        """取该月可见值。
++
++        require_observation=False（默认）：缺报价返回 state=missing 并带
++        error_code=OBSERVATION_MISSING，向后兼容。
++        require_observation=True：缺报价直接抛 ViewError(OBSERVATION_MISSING)，
++        以便调用方把\"日历不覆盖\"与\"应有报价缺失\"两种阻断分开处理。
++        """
+         rule = RULES.get(series_id)
+         if rule is None:
+             raise ViewError("UNKNOWN_SERIES", f"series_id={series_id!r} 未定义口径")
+@@ -292,12 +351,13 @@ class FxStore:
+             "calendar_version": rule.calendar_version,
+             "closing_basis": rule.closing_basis,
+             "closes_at": rule.closes_at,
++            "error_code": None,
+         }
+ 
+         cur = self._conn.execute(
+             """
+-            SELECT release_id, value, status, observed_date, quote_direction, time_basis,
+-                   official_mom_pct, available_at_iso
++            SELECT series_id, instrument_kind, release_id, value, status, observed_date,
++                   quote_direction, time_basis, official_mom_pct, available_at_iso
+             FROM fx_obs JOIN release USING (release_id)
+             WHERE series_id = ? AND report_month = ? AND available_at_epoch <= ?
+             ORDER BY available_at_epoch DESC, release_id DESC
+@@ -307,34 +367,34 @@ class FxStore:
+         cols = [d[0] for d in cur.description]
+         rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+         if not rows:
+-            return {**base, "state": STATE_MISSING, "value": None, "release_id": None,
+-                    "observed_date": None, "quote_direction": None, "time_basis": None,
+-                    "official_mom_pct": None, "reason": "no visible release at as_of"}
++            return self._observation_missing(
++                base, series_id, expected, require_observation, "no visible release at as_of")
++
++        # 先定观测日：只认该序列日历指定日的候选（其他观测日的噪音不得参与选版）
++        on_date = [r for r in rows if r["observed_date"] == expected]
++        if not on_date:
++            return self._observation_missing(
++                base, series_id, expected, require_observation,
++                "calendar expects a quote on expected_observed_date")
+ 
+-        latest = datetime.fromisoformat(rows[0]["available_at_iso"])
++        # 再按时点选版：应有观测日上的最新可用时点，比对同刻候选的完整业务载荷
++        latest = datetime.fromisoformat(on_date[0]["available_at_iso"])
+         tied = [r for r in rows if datetime.fromisoformat(r["available_at_iso"]) == latest]
+         payloads = {
+-            (r["value"], r["status"], r["observed_date"], r["quote_direction"],
+-             r["time_basis"], r["official_mom_pct"])
++            (r["value"], r["status"], r["observed_date"], r["instrument_kind"],
++             r["quote_direction"], r["time_basis"], r["official_mom_pct"])
+             for r in tied
+         }
+         if len(payloads) > 1:
+             raise ViewError(
+                 "FX_AVAILABLE_AT_AMBIGUOUS",
+-                f"{series_id} {month}: 最新可见时点 {latest.isoformat()} 的候选在数值/状态/"
+-                f"观测日/报价方向上不一致（{sorted(r['release_id'] for r in tied)}）",
++                f"{series_id} {month}: 应有观测日 {expected} 的可见时点 {latest.isoformat()} "
++                f"上候选在数值/状态/观测日/类型/报价方向/取价口径/环比上不一致"
++                f"（{sorted(r['release_id'] for r in tied)}）",
+             )
+ 
+-        # 日历明确该日应有报价：只认 observed_date == expected 的版本
+-        on_date = [r for r in rows if r["observed_date"] == expected]
+-        if not on_date:
+-            return {**base, "state": STATE_MISSING, "value": None, "release_id": None,
+-                    "observed_date": None, "quote_direction": None, "time_basis": None,
+-                    "official_mom_pct": None,
+-                    "reason": "calendar expects a quote on expected_observed_date; "
+-                              "no backfill from earlier business day or other market"}
+-
+         row = on_date[0]
++        _validate_series_basis(rule, row)
+         if row["status"] == "withdrawn":
+             return {**base, "state": STATE_WITHDRAWN, "value": None,
+                     "release_id": row["release_id"],
+@@ -352,6 +412,229 @@ class FxStore:
+             "official_mom_pct": row["official_mom_pct"],
+         }
+ 
++    def _observation_missing(self, base: dict, series_id: str, expected: date,
++                             require_observation: bool, why: str) -> dict:
++        """日历明确应有报价、但无可见报价：与 CALENDAR_UNCOVERED 分开报。"""
++        detail = (
++            f"{series_id} 报告月 {base['report_month']} 的应有观测日 {expected.isoformat()} "
++            f"无可见报价（{why}）；不回填前一交易日，也不借用其他市场报价"
++        )
++        if require_observation:
++            raise ViewError(CODE_OBSERVATION_MISSING, detail)
++        return {
++            **base,
++            "state": STATE_MISSING,
++            "value": None,
++            "release_id": None,
++            "observed_date": None,
++            "quote_direction": None,
++            "time_basis": None,
++            "official_mom_pct": None,
++            "error_code": CODE_OBSERVATION_MISSING,
++            "reason": f"{why}; no backfill from earlier business day or other market",
++            "missing_detail": detail,
++        }
++
++    # ------------------------------------------------------------------ #
++    # T3：来源分级 / 环比自算 / Flash 结论
++    # ------------------------------------------------------------------ #
++    def provenance_table(self, series_ids: Sequence[str], months: Sequence[date], *,
++                         as_of: datetime | None = None) -> dict[str, list[dict]]:
++        """按 合成夹具 / 可核对来源 两栏汇总每个 (series_id, month) 的日历与发布来源。"""
++        buckets: dict[str, list[dict]] = {"synthetic_fixture": [], "verifiable_source": []}
++        for sid in series_ids:
++            rule = RULES.get(sid)
++            if rule is None:
++                raise ViewError("UNKNOWN_SERIES", f"series_id={sid!r} 未定义口径")
++            for month in months:
++                window = month_window(month)
++                cal_row = self._conn.execute(
++                    "SELECT basis FROM cal WHERE series_id = ? AND calendar_version = ? "
++                    "AND calendar_date BETWEEN ? AND ? ORDER BY calendar_date DESC LIMIT 1",
++                    [sid, rule.calendar_version, window.period_start, window.period_end],
++                ).fetchone()
++                cal_basis = cal_row[0] if cal_row else None
++
++                release_id = None
++                meta: dict[str, Any] | None = None
++                state = "missing"
++                try:
++                    got = self.get(sid, month, as_of=as_of)
++                    state = got["state"]
++                    release_id = got.get("release_id")
++                except ViewError as exc:
++                    if exc.code in ("AS_OF_NAIVE", "UNKNOWN_SERIES"):
++                        raise
++                    # 数据/口径类阻断不得中断来源汇总：保守记状态并归合成栏
++                    state = "uncovered" if exc.code == CODE_CALENDAR_UNCOVERED else f"blocked:{exc.code}"
++                if release_id:
++                    rel = self._conn.execute(
++                        "SELECT availability_basis, available_at_iso, source_url, raw_uri, raw_sha256 "
++                        "FROM release WHERE release_id = ?", [release_id]).fetchone()
++                    if rel:
++                        meta = {
++                            "availability_basis": rel[0], "available_at": rel[1],
++                            "source_url": rel[2], "raw_uri": rel[3], "raw_sha256": rel[4],
++                        }
++                tier = classify_provenance(cal_basis, meta)
++                buckets[tier].append({
++                    "series_id": sid,
++                    "month": window.period_start.isoformat(),
++                    "state": state,
++                    "calendar_version": rule.calendar_version,
++                    "calendar_basis": cal_basis,
++                    "release_id": release_id,
++                    "availability_basis": (meta or {}).get("availability_basis"),
++                    "available_at": (meta or {}).get("available_at"),
++                    "source_url": (meta or {}).get("source_url"),
++                    "raw_uri": (meta or {}).get("raw_uri"),
++                })
++        return buckets
++
++    def compute_mom(self, series_id: str, month: date, *, base_month: date | None = None,
++                    as_of: datetime | None = None, strict: bool = False) -> dict:
++        """9 月基期 / 10 月环比：自算与官方分字段分来源；基期不合格一律阻断，不补零不借值。"""
++        rule = RULES.get(series_id)
++        if rule is None:
++            raise ViewError("UNKNOWN_SERIES", f"series_id={series_id!r} 未定义口径")
++        curr_start = month_window(month).period_start
++        base_start = month_window(base_month).period_start if base_month else \
++            (curr_start - timedelta(days=1)).replace(day=1)
++
++        result: dict[str, Any] = {
++            "series_id": series_id,
++            "report_month": curr_start.isoformat(),
++            "base_month": base_start.isoformat(),
++            "as_of": (as_of.isoformat() if as_of else None),
++            "instrument_kind": rule.instrument_kind,
++            "calendar_version": rule.calendar_version,
++            "time_basis": rule.time_basis,
++            "self_mom_pct": None,
++            "self_mom_source": None,
++            "official_mom_pct": None,
++            "official_mom_source": None,
++            "mom_status": "blocked",
++            "blocker_code": None,
++            "blocker_detail": None,
++        }
++
++        try:
++            base = self.get(series_id, base_start, as_of=as_of)
++            current = self.get(series_id, curr_start, as_of=as_of)
++        except ViewError as exc:
++            if exc.code in ("AS_OF_NAIVE", "UNKNOWN_SERIES") or strict:
++                raise
++            result.update({
++                "blocker_code": exc.code,
++                "blocker_detail": exc.message,
++                "base_state": None,
++                "current_state": None,
++            })
++            return result
++
++        result.update({
++            "base_state": base["state"],
++            "current_state": current["state"],
++            "base_value": base.get("value"),
++            "current_value": current.get("value"),
++            "quote_direction": current.get("quote_direction"),
++        })
++
++        if (current["state"] == "value" and current["instrument_kind"] == "index_level"
++                and current.get("official_mom_pct") is not None):
++            result["official_mom_pct"] = current["official_mom_pct"]
++            result["official_mom_source"] = "official:cfets.announcement"
++
++        blocker = None
++        detail = None
++        if base["state"] == "missing":
++            blocker, detail = CODE_BASE_OBSERVATION_MISSING, (
++                f"{series_id} 基期 {base_start} 截至 as_of 无可见值（不补零、不借值）")
++        elif current["state"] == "missing":
++            blocker, detail = CODE_OBSERVATION_MISSING, (
++                f"{series_id} 当期 {curr_start} 截至 as_of 无可见值")
++        elif "withdrawn" in (base["state"], current["state"]):
++            blocker, detail = CODE_OBSERVATION_WITHDRAWN, (
++                f"{series_id} 基期/当期最新可见版本已撤回（不复活旧值）")
++        elif "suppressed" in (base["state"], current["state"]):
++            blocker, detail = CODE_OBSERVATION_SUPPRESSED, (
++                f"{series_id} 基期/当期被源端屏蔽")
++        else:
++            try:
++                check_fx_comparable(base, current)
++            except ViewError as exc:
++                blocker, detail = exc.code, exc.message
++            else:
++                if not (math.isfinite(base["value"]) and math.isfinite(current["value"])):
++                    blocker, detail = CODE_FX_BASIS_MISMATCH, "基期或当期数值非有限"
++                elif base["value"] == 0.0:
++                    blocker, detail = CODE_BASE_VALUE_ZERO, (
++                        f"{series_id} 基期 {base_start} 值为 0，不补零、不做除零")
++
++        if blocker:
++            result["blocker_code"], result["blocker_detail"] = blocker, detail
++            if strict:
++                raise ViewError(blocker, detail)
++            return result
++
++        result.update({
++            "mom_status": "ok",
++            "self_mom_pct": (current["value"] - base["value"]) / base["value"] * 100.0,
++            "self_mom_source": "computed:fx.price_month_end",
++        })
++        return result
++
++    def flash_report(self, series_ids: Sequence[str], month: date, *,
++                     base_month: date | None = None, as_of: datetime | None = None,
++                     raise_on_block: bool = False) -> dict:
++        """Flash 结论：任一依赖序列的环比被阻断 → 整份结论阻断，不输出替代值。"""
++        if not series_ids:
++            raise ViewError(CODE_FLASH_BLOCKED, "flash_report 需要至少一个序列")
++        curr_start = month_window(month).period_start
++        base_start = month_window(base_month).period_start if base_month else \
++            (curr_start - timedelta(days=1)).replace(day=1)
++
++        items = {
++            sid: self.compute_mom(sid, month, base_month=base_start, as_of=as_of, strict=False)
++            for sid in series_ids
++        }
++        blockers = [
++            {"series_id": sid, "code": res["blocker_code"], "detail": res["blocker_detail"]}
++            for sid, res in items.items() if res["mom_status"] != "ok"
++        ]
++        provenance = self.provenance_table(list(series_ids), [base_start, curr_start], as_of=as_of)
++
++        report: dict[str, Any] = {
++            "report_month": curr_start.isoformat(),
++            "base_month": base_start.isoformat(),
++            "as_of": (as_of.isoformat() if as_of else None),
++            "series_ids": list(series_ids),
++            "items": items,
++            "blockers": blockers,
++            "provenance": provenance,
++            "flash_status": "blocked",
++            "conclusion": None,
++        }
++        if blockers:
++            if raise_on_block:
++                msg = "；".join(f"{b['series_id']}={b['code']}" for b in blockers)
++                raise ViewError(CODE_FLASH_BLOCKED, f"Flash 结论被阻断：{msg}")
++            return report
++
++        report["flash_status"] = "ready"
++        report["conclusion"] = {
++            sid: {
++                "level": res["current_value"],
++                "level_source": "fx.price_month_end",
++                "self_mom_pct": res["self_mom_pct"],
++                "self_mom_source": res["self_mom_source"],
++                "official_mom_pct": res["official_mom_pct"],
++                "official_mom_source": res["official_mom_source"],
++            }
++            for sid, res in items.items()
++        }
++        return report
++
+     def count(self) -> dict[str, int]:
+         return {
+             "fx_obs": self._conn.execute("SELECT count(*) FROM fx_obs").fetchone()[0],
+@@ -360,4 +643,66 @@ class FxStore:
+         }
+ 
+ 
+-__all__ = ["CFETS", "FxStore", "RULES", "SeriesRule", "USDCNH", "USDCNY"]
++def _validate_series_basis(rule: SeriesRule, row: Mapping[str, Any]) -> None:
++    """选中行必须符合该序列登记的口径；不一致即 FX_BASIS_MISMATCH（不改写、不倒数）。"""
++    if row["instrument_kind"] != rule.instrument_kind:
++        raise ViewError(
++            CODE_FX_BASIS_MISMATCH,
++            f"{rule.series_id}: 行类型 {row['instrument_kind']!r} 与登记口径 "
++            f"{rule.instrument_kind!r} 不一致",
++        )
++    if rule.instrument_kind == "bilateral_rate":
++        if row["quote_direction"] not in ("cny_per_usd", "usd_per_cny"):
++            raise ViewError(
++                CODE_FX_BASIS_MISMATCH,
++                f"{rule.series_id}: 双边汇率报价方向 {row['quote_direction']!r} 非法",
++            )
++        if row["time_basis"] != rule.time_basis:
++            raise ViewError(
++                CODE_FX_BASIS_MISMATCH,
++                f"{rule.series_id}: 取价口径 {row['time_basis']!r} 与登记口径 "
++                f"{rule.time_basis!r} 不一致",
++            )
++    elif row["quote_direction"] is not None or row["time_basis"] is not None:
++        raise ViewError(
++            CODE_FX_BASIS_MISMATCH,
++            f"{rule.series_id}: 指数口径不得携带 quote_direction/time_basis"
++            f"（{row['quote_direction']!r}/{row['time_basis']!r}）",
++        )
++
++
++def check_fx_comparable(base: Mapping[str, Any], target: Mapping[str, Any]) -> None:
++    """两期自算前的口径一致性门禁：同序列、同类型、同日历版本、同取价口径、同报价方向。
++
++    任一不一致抛 ViewError(FX_BASIS_MISMATCH)；不补值、不倒数、不跨序列借用。
++    """
++    for field, label in (
++        ("series_id", "序列"),
++        ("instrument_kind", "类型"),
++        ("calendar_version", "日历版本"),
++        ("time_basis", "取价口径"),
++    ):
++        if base.get(field) != target.get(field):
++            raise ViewError(
++                CODE_FX_BASIS_MISMATCH,
++                f"自算可比性失败：{label}({field}) 不一致 "
++                f"base={base.get(field)!r} target={target.get(field)!r}",
++            )
++    if base.get("instrument_kind") == "bilateral_rate":
++        bd, td = base.get("quote_direction"), target.get("quote_direction")
++        if bd is None or td is None:
++            raise ViewError(CODE_FX_BASIS_MISMATCH, "双边汇率自算必须有报价方向")
++        if bd != td:
++            raise ViewError(
++                CODE_FX_BASIS_MISMATCH,
++                f"自算可比性失败：报价方向不一致 base={bd!r} target={td!r}（不自动倒数）",
++            )
++    elif base.get("quote_direction") is not None or target.get("quote_direction") is not None:
++        raise ViewError(CODE_FX_BASIS_MISMATCH, "指数口径自算不得携带报价方向")
++
++
++__all__ = ["CFETS", "CODE_BASE_OBSERVATION_MISSING", "CODE_BASE_VALUE_ZERO",
++           "CODE_CALENDAR_UNCOVERED", "CODE_FLASH_BLOCKED", "CODE_FX_BASIS_MISMATCH",
++           "CODE_OBSERVATION_MISSING", "CODE_OBSERVATION_SUPPRESSED",
++           "CODE_OBSERVATION_WITHDRAWN", "FxStore", "RULES", "SeriesRule", "USDCNH", "USDCNY",
++           "check_fx_comparable", "classify_provenance"]
+diff --git a/src/domains/rmb_fx/gates.py b/src/domains/rmb_fx/gates.py
+index 7940027..f8a880a 100644
+--- a/src/domains/rmb_fx/gates.py
++++ b/src/domains/rmb_fx/gates.py
+@@ -215,6 +215,10 @@ def check_fx_price_row(row: FxPriceMonthEnd) -> FxPriceMonthEnd:
+             raise GateError(
+                 "FX_KIND_CONFLICT", "index_level 不得携带 quote_direction（篮子指数不是双边汇率）"
+             )
++        if row.time_basis is not None:
++            raise GateError(
++                "FX_KIND_CONFLICT", "index_level 不得携带双边收盘 time_basis"
++            )
+     else:
+         if row.quote_direction is None:
+             raise GateError("FX_KIND_CONFLICT", "bilateral_rate 必须有 quote_direction")
+diff --git a/tests/test_rmb_fx_fx_monthly.py b/tests/test_rmb_fx_fx_monthly.py
+index 70e033e..8235d2b 100644
+--- a/tests/test_rmb_fx_fx_monthly.py
++++ b/tests/test_rmb_fx_fx_monthly.py
+@@ -29,10 +29,10 @@ def _release(rid, at):
+     )
+ 
+ 
+-def publish_calendar(out: Path, entries, batch_id="cal-batch"):
++def publish_calendar(out: Path, entries, batch_id="cal-batch", basis="official calendar"):
+     rows = [
+         TradingCalendarEntry(calendar_version=cv, series_id=sid, calendar_date=d,
+-                             expected_value=exp, basis="official calendar",
++                             expected_value=exp, basis=basis,
+                              coverage_start=COV_START, coverage_end=COV_END)
+         for (cv, sid, d, exp) in entries
+     ]
+@@ -42,6 +42,20 @@ def publish_calendar(out: Path, entries, batch_id="cal-batch"):
+                   published_at=datetime(2026, 12, 10, 9, 0, tzinfo=CST)), out).path
+ 
+ 
++def publish_calendar_cov(out: Path, entries, batch_id="cal-cov-batch"):
++    """带自定义 coverage 区间的日历批次：entries=(cv, sid, calendar_date, expected, cov_start, cov_end)。"""
++    rows = [
++        TradingCalendarEntry(calendar_version=cv, series_id=sid, calendar_date=d,
++                             expected_value=exp, basis="official calendar",
++                             coverage_start=cs, coverage_end=ce)
++        for (cv, sid, d, exp, cs, ce) in entries
++    ]
++    return publish_parquet_batch(
++        BatchSpec(batch_id=batch_id, dataset="ref.trading_calendar",
++                  object_name="ref.trading_calendar", schema_version="v1", rows=rows,
++                  published_at=datetime(2026, 12, 10, 9, 0, tzinfo=CST)), out).path
++
++
+ def publish_fx(out, *, rid, available_at, rows, batch_id=None):
+     rel = publish_parquet_batch(
+         BatchSpec(batch_id=f"rel-{rid}", dataset="core.release", object_name="core.release",
+@@ -85,6 +99,50 @@ def make_store(tmp_path, fx_batches):
+     return store
+ 
+ 
++SEP = date(2026, 9, 1)
++
++
++def calendar_two_months(out: Path, basis="official calendar"):
++    """9 月与 10 月两个月的日历：CNY 月末 30/30、CNH 29/29（10-30 非观测日）、CFETS 30/30。"""
++    return publish_calendar(out, [
++        ("cal-cny-2026", USDCNY, date(2026, 9, 30), True),
++        ("cal-cny-2026", USDCNY, date(2026, 10, 30), True),
++        ("cal-cnh-2026", USDCNH, date(2026, 9, 29), True),
++        ("cal-cnh-2026", USDCNH, date(2026, 10, 29), True),
++        ("cal-cnh-2026", USDCNH, date(2026, 10, 30), False),
++        ("cal-cfets-2026", CFETS, date(2026, 9, 30), True),
++        ("cal-cfets-2026", CFETS, date(2026, 10, 30), True),
++    ], batch_id="cal-two-months", basis=basis)
++
++
++def publish_fx_meta(out, *, rid, available_at, rows, source_url, raw_uri, raw_sha256,
++                    availability=AvailabilityBasis.VERIFIED_TIMESTAMP, batch_id=None):
++    """带可核对来源元数据的 fx 批次（用于来源分级测试）。"""
++    rel = publish_parquet_batch(
++        BatchSpec(batch_id=f"rel-{rid}", dataset="core.release", object_name="core.release",
++                  schema_version="v1", rows=[Release(
++                      release_id=rid, source_url=source_url, source_vintage=rid,
++                      source_timezone="Asia/Shanghai", availability_basis=availability,
++                      available_at=available_at, fetched_at=available_at + timedelta(hours=1),
++                      raw_uri=raw_uri, raw_sha256=raw_sha256,
++                      published_date=available_at.date(), published_at=available_at)],
++                  published_at=datetime(2026, 12, 10, 9, 0, tzinfo=CST)), out)
++    payload = [
++        FxPriceMonthEnd(
++            series_id=sid, report_month=month, release_id=rid, instrument_kind=kind,
++            observed_date=observed, value=value, status=ObservationStatus(status),
++            source_locator=f"sheet!{sid}", quote_direction=direction, time_basis=tb,
++            official_mom_pct=mom,
++        )
++        for (sid, month, kind, observed, value, status, direction, tb, mom) in rows
++    ]
++    return publish_parquet_batch(
++        BatchSpec(batch_id=batch_id or f"fx-{rid}", dataset="fx.price_month_end",
++                  object_name="fx.price_month_end", schema_version="v1", rows=payload,
++                  published_at=datetime(2026, 12, 10, 9, 5, tzinfo=CST)),
++        out, release_batches=[rel.path]).path
++
++
+ # --------------------------------------------------------------------------- #
+ # 1 · 各序列应有观测日不同（不共享一个月末日期）
+ # --------------------------------------------------------------------------- #
+@@ -162,15 +220,115 @@ def test_missing_quote_does_not_backfill_or_borrow(tmp_path):
+         out, rid="rel_cnh_1030", available_at=datetime(2026, 10, 30, 18, 0, tzinfo=CST),
+         rows=[(USDCNH, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 29),
+                7.1500, "reported", QuoteDirection.CNY_PER_USD, "17:00 HKT closing", None)])
++    cfets_other_market = publish_fx(
++        out, rid="rel_cfets_1030", available_at=datetime(2026, 10, 30, 16, 30, tzinfo=CST),
++        rows=[(CFETS, OCT, InstrumentKind.INDEX_LEVEL, date(2026, 10, 30),
++               103.77, "reported", None, None, 0.55)])
+     store = FxStore()
+-    store.load([standard_calendar(out), cny_prior_day, cnh_expected_day])
++    store.load([standard_calendar(out), cny_prior_day, cnh_expected_day, cfets_other_market])
++    at = datetime(2026, 11, 10, tzinfo=CST)
+ 
+-    got = store.get(USDCNY, OCT, as_of=datetime(2026, 11, 10, tzinfo=CST))
++    got = store.get(USDCNY, OCT, as_of=at)
+     assert got["state"] == "missing"
+     assert got["value"] is None
++    assert got["observed_date"] is None
++    assert got["expected_observed_date"] == "2026-10-30"
++    assert got["error_code"] == "OBSERVATION_MISSING"
+     assert "no backfill" in got["reason"]
+-    # 同时另一个序列在同月有值，证明不是整月无数据
+-    assert store.get(USDCNH, OCT, as_of=datetime(2026, 11, 10, tzinfo=CST))["state"] == "value"
++    # 同时另一个序列在同月有值，证明不是整月无数据；另一市场 10-30 的报价也不被借用
++    assert store.get(USDCNH, OCT, as_of=at)["state"] == "value"
++    assert store.get(CFETS, OCT, as_of=at)["value"] == 103.77
++
++    with pytest.raises(ViewError) as exc:
++        store.get(USDCNY, OCT, as_of=at, require_observation=True)
++    assert exc.value.code == "OBSERVATION_MISSING"
++    assert "2026-10-30" in exc.value.message
++
++
++def test_calendar_uncovered_vs_observation_missing_separated(tmp_path):
++    """缺覆盖（日历不覆盖该月）与缺报价（日历应有、无可见报价）必须是两个不同错误码。"""
++    out = tmp_path / "s"
++    prior = publish_fx(
++        out, rid="rel_cny_1029_sep", available_at=datetime(2026, 10, 30, 9, 0, tzinfo=CST),
++        rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 29),
++               7.1000, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
++    store = FxStore()
++    store.load([standard_calendar(out), prior])
++    at = datetime(2026, 11, 10, tzinfo=CST)
++
++    missing = store.get(USDCNY, OCT, as_of=at)
++    assert missing["state"] == "missing"
++    assert missing["error_code"] == "OBSERVATION_MISSING"
++
++    with pytest.raises(ViewError) as exc_missing:
++        store.get(USDCNY, OCT, as_of=at, require_observation=True)
++    assert exc_missing.value.code == "OBSERVATION_MISSING"
++
++    with pytest.raises(ViewError) as exc_uncovered:
++        store.get(USDCNY, date(2027, 3, 1))
++    assert exc_uncovered.value.code == "CALENDAR_UNCOVERED"
++    assert exc_uncovered.value.code != exc_missing.value.code
++
++
++def test_calendar_coverage_gap_and_version_isolation_uncovered(tmp_path):
++    """同月内两段覆盖之间留空洞 → CALENDAR_UNCOVERED；日历版本不匹配也 → CALENDAR_UNCOVERED。"""
++    out = tmp_path / "gap"
++    gap = publish_calendar_cov(out, [
++        ("cal-cny-2026", USDCNY, date(2026, 9, 30), True, date(2026, 1, 1), date(2026, 10, 15)),
++        ("cal-cny-2026", USDCNY, date(2026, 10, 10), True, date(2026, 1, 1), date(2026, 10, 15)),
++        ("cal-cny-2026", USDCNY, date(2026, 10, 31), True, date(2026, 10, 20), date(2026, 12, 31)),
++        ("cal-cny-2026", USDCNY, date(2026, 10, 20), True, date(2026, 10, 20), date(2026, 12, 31)),
++    ], batch_id="cal-gap")
++    store = FxStore()
++    store.load([gap])
++
++    # 10 月横跨两段之间 10-16..10-19 的空洞：min..max 看似覆盖，实际无单一连续区间覆盖整月
++    with pytest.raises(ViewError) as exc:
++        store.expected_observation(USDCNY, OCT)
++    assert exc.value.code == "CALENDAR_UNCOVERED"
++    assert "2026-10-15" in exc.value.message and "2026-10-20" in exc.value.message
++
++    # 完整落在第一段内的月份仍然可用
++    assert store.expected_observation(USDCNY, date(2026, 9, 1)) == date(2026, 9, 30)
++
++    # 序列只带别的日历版本 → 同样 CALENDAR_UNCOVERED（不共享日历）
++    out2 = tmp_path / "ver"
++    wrong_ver = publish_calendar_cov(out2, [
++        ("cal-cnh-2025", USDCNH, date(2026, 10, 29), True, date(2026, 1, 1), date(2026, 12, 31)),
++    ], batch_id="cal-wrong-ver")
++    store2 = FxStore()
++    store2.load([wrong_ver])
++    with pytest.raises(ViewError) as exc2:
++        store2.expected_observation(USDCNH, OCT)
++    assert exc2.value.code == "CALENDAR_UNCOVERED"
++    assert "cal-cnh-2026" in exc2.value.message
++
++
++def test_withdrawn_does_not_resurrect_or_backfill_prior_day(tmp_path):
++    """前一交易日有报价、当月初版也有报价，最新可见版本撤回 → withdrawn，不复活也不回填。"""
++    out = tmp_path / "s"
++    prior = publish_fx(out, rid="rel_cny_1029_wd", available_at=datetime(2026, 10, 30, 9, 0, tzinfo=CST),
++                       rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 29),
++                              7.1000, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
++    base = publish_fx(out, rid="rel_cny_base_wd", available_at=datetime(2026, 11, 2, 9, 30, tzinfo=CST),
++                      rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30),
++                             7.1234, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
++    wd = publish_fx(out, rid="rel_cny_wd", available_at=datetime(2026, 11, 5, 9, 30, tzinfo=CST),
++                    rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30),
++                           None, "withdrawn", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
++    store = FxStore()
++    store.load([standard_calendar(out), prior, base, wd])
++    at = datetime(2026, 11, 10, tzinfo=CST)
++
++    got = store.get(USDCNY, OCT, as_of=at)
++    assert got["state"] == "withdrawn"
++    assert got["value"] is None
++    assert got["release_id"] == "rel_cny_wd"
++    assert got["observed_date"] == "2026-10-30"
++    assert got["error_code"] is None, "撤回不得混报为 OBSERVATION_MISSING"
++
++    strict = store.get(USDCNY, OCT, as_of=at, require_observation=True)
++    assert strict["state"] == "withdrawn" and strict["value"] is None
+ 
+ 
+ def test_withdrawn_does_not_resurrect(tmp_path):
+@@ -263,3 +421,420 @@ def test_same_instant_identical_payload_is_not_ambiguous(tmp_path):
+     store.load([standard_calendar(out), mk("rel_dup_x"), mk("rel_dup_y")])
+     got = store.get(USDCNY, OCT, as_of=at)
+     assert got["state"] == "value" and got["value"] == 7.1234
++
++
++# --------------------------------------------------------------------------- #
++# T2 · 先定观测日再按时点选版 / 同刻业务字段比对
++# --------------------------------------------------------------------------- #
++def test_expected_date_selected_before_available_at_ordering(tmp_path):
++    """应有观测日的同刻冲突不被更晚的非应有观测日记录掩盖；无关日噪音也不阻断清晰报价。"""
++    out = tmp_path / "a"
++    # 应有观测日 10-30：11-02 09:30 两条同刻异值候选
++    a1 = publish_fx(out, rid="rel_e_1029", available_at=datetime(2026, 11, 3, 9, 30, tzinfo=CST),
++                    rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 29),
++                           7.2000, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
++    a2 = publish_fx(out, rid="rel_e_1030_a", available_at=datetime(2026, 11, 2, 9, 30, tzinfo=CST),
++                    rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30),
++                           7.1234, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
++    a3 = publish_fx(out, rid="rel_e_1030_b", available_at=datetime(2026, 11, 2, 9, 30, tzinfo=CST),
++                    rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30),
++                           7.9999, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
++    store = FxStore()
++    store.load([standard_calendar(out), a1, a2, a3])
++    with pytest.raises(ViewError) as exc:
++        store.get(USDCNY, OCT, as_of=datetime(2026, 11, 10, tzinfo=CST))
++    assert exc.value.code == "FX_AVAILABLE_AT_AMBIGUOUS"
++
++    # 反向：应有观测日清晰唯一，非应有观测日在更晚时点冲突 → 正常返回，不被噪音阻断
++    out2 = tmp_path / "b"
++    b1 = publish_fx(out2, rid="rel_c_1030", available_at=datetime(2026, 11, 2, 9, 30, tzinfo=CST),
++                    rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30),
++                           7.1234, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
++    b2 = publish_fx(out2, rid="rel_n_1029_x", available_at=datetime(2026, 11, 3, 9, 30, tzinfo=CST),
++                    rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 29),
++                           7.2000, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
++    b3 = publish_fx(out2, rid="rel_n_1029_y", available_at=datetime(2026, 11, 3, 9, 30, tzinfo=CST),
++                    rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 29),
++                           7.3000, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
++    store2 = FxStore()
++    store2.load([standard_calendar(out2), b1, b2, b3])
++    got = store2.get(USDCNY, OCT, as_of=datetime(2026, 11, 10, tzinfo=CST))
++    assert got["state"] == "value"
++    assert got["value"] == 7.1234
++    assert got["observed_date"] == "2026-10-30"
++
++
++def test_same_instant_same_date_different_direction_or_time_basis_rejected(tmp_path):
++    """同刻、同观测日、同值，但报价方向或取价口径不同 → FX_AVAILABLE_AT_AMBIGUOUS。"""
++    at = datetime(2026, 11, 2, 9, 30, tzinfo=CST)
++    out = tmp_path / "dir"
++    d1 = publish_fx(out, rid="rel_dir_a", available_at=at,
++                    rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30),
++                           7.1234, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
++    d2 = publish_fx(out, rid="rel_dir_b", available_at=at,
++                    rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30),
++                           7.1234, "reported", QuoteDirection.USD_PER_CNY, "16:30 CST closing", None)])
++    store = FxStore()
++    store.load([standard_calendar(out), d1, d2])
++    with pytest.raises(ViewError) as exc:
++        store.get(USDCNY, OCT, as_of=datetime(2026, 11, 10, tzinfo=CST))
++    assert exc.value.code == "FX_AVAILABLE_AT_AMBIGUOUS"
++
++    out2 = tmp_path / "tb"
++    t1 = publish_fx(out2, rid="rel_tb_a", available_at=at,
++                    rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30),
++                           7.1234, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
++    t2 = publish_fx(out2, rid="rel_tb_b", available_at=at,
++                    rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30),
++                           7.1234, "reported", QuoteDirection.CNY_PER_USD, "17:00 HKT closing", None)])
++    store2 = FxStore()
++    store2.load([standard_calendar(out2), t1, t2])
++    with pytest.raises(ViewError) as exc2:
++        store2.get(USDCNY, OCT, as_of=datetime(2026, 11, 10, tzinfo=CST))
++    assert exc2.value.code == "FX_AVAILABLE_AT_AMBIGUOUS"
++
++
++# --------------------------------------------------------------------------- #
++# T2 · 序列口径校验与自算可比性
++# --------------------------------------------------------------------------- #
++def test_series_basis_mismatch_is_blocked(tmp_path):
++    """序列登记口径与行不符即 FX_BASIS_MISMATCH；指数口径不得带方向/取价口径。"""
++    out = tmp_path / "basis"
++    wrong_tb = publish_fx(out, rid="rel_basis_cnh_on_cny",
++                          available_at=datetime(2026, 11, 2, 9, 30, tzinfo=CST),
++                          rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30),
++                                 7.1234, "reported", QuoteDirection.CNY_PER_USD,
++                                 "17:00 HKT closing", None)])
++    store = FxStore()
++    store.load([standard_calendar(out), wrong_tb])
++    with pytest.raises(ViewError) as exc:
++        store.get(USDCNY, OCT, as_of=datetime(2026, 11, 10, tzinfo=CST))
++    assert exc.value.code == "FX_BASIS_MISMATCH"
++    assert "17:00 HKT closing" in exc.value.message
++
++    # 指数口径的行若带方向/取价口径，行级门禁先拒（FX_KIND_CONFLICT）；
++    # 视图层校验用同一函数直接验证，防止绕过门禁的数据进入。
++    from src.domains.rmb_fx.fx_monthly import RULES as FX_RULES, _validate_series_basis
++    with pytest.raises(ViewError) as exc2:
++        _validate_series_basis(FX_RULES[CFETS], {"instrument_kind": "index_level",
++                                                 "quote_direction": "cny_per_usd",
++                                                 "time_basis": None})
++    assert exc2.value.code == "FX_BASIS_MISMATCH"
++
++
++def test_check_fx_comparable_blocks_cross_series_direction_or_time_basis(tmp_path):
++    """同口径放行；跨序列/跨方向/跨取价口径/跨类型全部 FX_BASIS_MISMATCH，不自动倒数。"""
++    from src.domains.rmb_fx.fx_monthly import check_fx_comparable
++    out = tmp_path / "cmp"
++    same = publish_fx(out, rid="rel_cmp", available_at=datetime(2026, 11, 2, 9, 30, tzinfo=CST),
++                      rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30),
++                             7.1234, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None),
++                            (USDCNH, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 29),
++                             7.1500, "reported", QuoteDirection.CNY_PER_USD, "17:00 HKT closing", None),
++                            (CFETS, OCT, InstrumentKind.INDEX_LEVEL, date(2026, 10, 30),
++                             103.77, "reported", None, None, 0.55)])
++    store = FxStore()
++    store.load([standard_calendar(out), same])
++    at = datetime(2026, 11, 10, tzinfo=CST)
++    cny = store.get(USDCNY, OCT, as_of=at)
++    cnh = store.get(USDCNH, OCT, as_of=at)
++    cfets = store.get(CFETS, OCT, as_of=at)
++
++    check_fx_comparable(cny, cny)           # 同口径两期
++    check_fx_comparable(cfets, cfets)       # 指数两期，方向均 None
++
++    with pytest.raises(ViewError) as exc:
++        check_fx_comparable(cny, cnh)       # 跨序列 + 跨取价口径
++    assert exc.value.code == "FX_BASIS_MISMATCH"
++
++    flipped = {**cny, "quote_direction": "usd_per_cny"}
++    with pytest.raises(ViewError) as exc2:
++        check_fx_comparable(cny, flipped)   # 跨报价方向，不自动倒数
++    assert exc2.value.code == "FX_BASIS_MISMATCH"
++    assert "usd_per_cny" in exc2.value.message
++
++    other_basis = {**cny, "time_basis": "17:00 HKT closing"}
++    with pytest.raises(ViewError) as exc3:
++        check_fx_comparable(cny, other_basis)
++    assert exc3.value.code == "FX_BASIS_MISMATCH"
++
++    with pytest.raises(ViewError) as exc4:
++        check_fx_comparable(cny, cfets)     # 跨类型
++    assert exc4.value.code == "FX_BASIS_MISMATCH"
++
++
++# --------------------------------------------------------------------------- #
++# T3 · 9 月基期 / 10 月环比 / Flash / 来源分级
++# --------------------------------------------------------------------------- #
++def test_sep_base_oct_mom_computed_and_official_separated(tmp_path):
++    """9 月基期 + 10 月环比：自算与官方分字段分来源；三条序列同口径时 Flash 可出结论。"""
++    out = tmp_path / "s"
++    cal = calendar_two_months(out)
++    sep = publish_fx(out, rid="rel_sep", available_at=datetime(2026, 10, 2, 9, 30, tzinfo=CST),
++                     rows=[
++                         (USDCNY, SEP, InstrumentKind.BILATERAL_RATE, date(2026, 9, 30),
++                          7.0000, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None),
++                         (USDCNH, SEP, InstrumentKind.BILATERAL_RATE, date(2026, 9, 29),
++                          7.0900, "reported", QuoteDirection.CNY_PER_USD, "17:00 HKT closing", None),
++                         (CFETS, SEP, InstrumentKind.INDEX_LEVEL, date(2026, 9, 30),
++                          103.20, "reported", None, None, None),
++                     ])
++    oct_ = publish_fx(out, rid="rel_oct", available_at=datetime(2026, 11, 2, 9, 30, tzinfo=CST),
++                      rows=[
++                          (USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30),
++                           7.0700, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None),
++                          (USDCNH, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 29),
++                           7.1500, "reported", QuoteDirection.CNY_PER_USD, "17:00 HKT closing", None),
++                          (CFETS, OCT, InstrumentKind.INDEX_LEVEL, date(2026, 10, 30),
++                           103.77, "reported", None, None, 0.55),
++                      ])
++    store = FxStore()
++    store.load([cal, sep, oct_])
++    at = datetime(2026, 11, 10, tzinfo=CST)
++
++    cny = store.compute_mom(USDCNY, OCT, as_of=at)
++    assert cny["mom_status"] == "ok"
++    assert cny["self_mom_pct"] == (7.0700 - 7.0000) / 7.0000 * 100.0
++    assert cny["self_mom_source"] == "computed:fx.price_month_end"
++    assert cny["official_mom_pct"] is None and cny["official_mom_source"] is None
++
++    cfets = store.compute_mom(CFETS, OCT, as_of=at)
++    assert cfets["mom_status"] == "ok"
++    assert cfets["self_mom_pct"] == (103.77 - 103.20) / 103.20 * 100.0
++    assert cfets["self_mom_source"] == "computed:fx.price_month_end"
++    assert cfets["official_mom_pct"] == 0.55
++    assert cfets["official_mom_source"] == "official:cfets.announcement"
++
++    flash = store.flash_report([USDCNY, USDCNH, CFETS], OCT, as_of=at)
++    assert flash["flash_status"] == "ready"
++    assert flash["blockers"] == []
++    assert flash["conclusion"][USDCNY]["self_mom_pct"] == (7.07 - 7.00) / 7.00 * 100.0
++    assert flash["conclusion"][CFETS]["official_mom_pct"] == 0.55
++    assert flash["conclusion"][CFETS]["self_mom_source"] == "computed:fx.price_month_end"
++    assert set(flash["provenance"]) == {"synthetic_fixture", "verifiable_source"}
++
++
++def test_official_mom_present_but_self_base_missing_blocks_flash(tmp_path):
++    """官方环比存在（0.55）但 9 月基期缺失：官方值不冒充自算，Flash 仍阻断。"""
++    out = tmp_path / "s"
++    cal = calendar_two_months(out)
++    oct_ = publish_fx(out, rid="rel_cfets_oct", available_at=datetime(2026, 11, 2, 9, 30, tzinfo=CST),
++                      rows=[(CFETS, OCT, InstrumentKind.INDEX_LEVEL, date(2026, 10, 30),
++                             103.77, "reported", None, None, 0.55)])
++    store = FxStore()
++    store.load([cal, oct_])
++    at = datetime(2026, 11, 10, tzinfo=CST)
++
++    res = store.compute_mom(CFETS, OCT, as_of=at)
++    assert res["official_mom_pct"] == 0.55
++    assert res["official_mom_source"] == "official:cfets.announcement"
++    assert res["self_mom_pct"] is None
++    assert res["self_mom_source"] is None
++    assert res["mom_status"] == "blocked"
++    assert res["blocker_code"] == "BASE_OBSERVATION_MISSING"
++
++    flash = store.flash_report([CFETS], OCT, as_of=at)
++    assert flash["flash_status"] == "blocked"
++    assert flash["conclusion"] is None
++    assert flash["blockers"][0]["code"] == "BASE_OBSERVATION_MISSING"
++
++    with pytest.raises(ViewError) as exc:
++        store.flash_report([CFETS], OCT, as_of=at, raise_on_block=True)
++    assert exc.value.code == "FLASH_BLOCKED"
++
++
++def test_base_invisible_withdrawn_zero_or_basis_mismatch_blocks_mom_and_flash(tmp_path):
++    """基期不可见 / 已撤回 / 零值 / 方向口径不匹配：均阻断环比与 Flash，不补零不倒数。"""
++    at = datetime(2026, 11, 10, tzinfo=CST)
++
++    # (a) 基期在 as_of 尚不可见，推后 as_of 后就绪
++    out_a = tmp_path / "a"
++    cal_a = calendar_two_months(out_a)
++    sep_late = publish_fx(out_a, rid="rel_sep_late",
++                          available_at=datetime(2026, 11, 20, 9, 30, tzinfo=CST),
++                          rows=[(USDCNY, SEP, InstrumentKind.BILATERAL_RATE, date(2026, 9, 30),
++                                 7.0000, "reported", QuoteDirection.CNY_PER_USD,
++                                 "16:30 CST closing", None)])
++    oct_a = publish_fx(out_a, rid="rel_oct_a", available_at=datetime(2026, 11, 2, 9, 30, tzinfo=CST),
++                       rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30),
++                              7.0700, "reported", QuoteDirection.CNY_PER_USD,
++                              "16:30 CST closing", None)])
++    store_a = FxStore()
++    store_a.load([cal_a, sep_late, oct_a])
++    blocked = store_a.compute_mom(USDCNY, OCT, as_of=at)
++    assert blocked["mom_status"] == "blocked"
++    assert blocked["blocker_code"] == "BASE_OBSERVATION_MISSING"
++    assert blocked["self_mom_pct"] is None
++    assert store_a.flash_report([USDCNY], OCT, as_of=at)["flash_status"] == "blocked"
++    ready = store_a.compute_mom(USDCNY, OCT, as_of=datetime(2026, 11, 25, tzinfo=CST))
++    assert ready["mom_status"] == "ok"
++
++    # (b) 基期已撤回
++    out_b = tmp_path / "b"
++    cal_b = calendar_two_months(out_b)
++    sep_b = publish_fx(out_b, rid="rel_sep_b", available_at=datetime(2026, 10, 2, 9, 30, tzinfo=CST),
++                       rows=[(USDCNY, SEP, InstrumentKind.BILATERAL_RATE, date(2026, 9, 30),
++                              7.0000, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
++    wd_b = publish_fx(out_b, rid="rel_sep_wd", available_at=datetime(2026, 10, 20, 9, 30, tzinfo=CST),
++                      rows=[(USDCNY, SEP, InstrumentKind.BILATERAL_RATE, date(2026, 9, 30),
++                             None, "withdrawn", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
++    oct_b = publish_fx(out_b, rid="rel_oct_b", available_at=datetime(2026, 11, 2, 9, 30, tzinfo=CST),
++                       rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30),
++                              7.0700, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
++    store_b = FxStore()
++    store_b.load([cal_b, sep_b, wd_b, oct_b])
++    res_b = store_b.compute_mom(USDCNY, OCT, as_of=at)
++    assert res_b["blocker_code"] == "OBSERVATION_WITHDRAWN"
++    assert res_b["self_mom_pct"] is None
++
++    # (c) 基期零值：不补零、不除零
++    out_c = tmp_path / "c"
++    cal_c = calendar_two_months(out_c)
++    sep_c = publish_fx(out_c, rid="rel_sep_zero", available_at=datetime(2026, 10, 2, 9, 30, tzinfo=CST),
++                       rows=[(USDCNY, SEP, InstrumentKind.BILATERAL_RATE, date(2026, 9, 30),
++                              0.0, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
++    oct_c = publish_fx(out_c, rid="rel_oct_c", available_at=datetime(2026, 11, 2, 9, 30, tzinfo=CST),
++                       rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30),
++                              7.0700, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
++    store_c = FxStore()
++    store_c.load([cal_c, sep_c, oct_c])
++    res_c = store_c.compute_mom(USDCNY, OCT, as_of=at)
++    assert res_c["blocker_code"] == "BASE_VALUE_ZERO"
++    assert res_c["self_mom_pct"] is None
++
++    # (d) 基期与当期报价方向不一致：不倒数，直接阻断
++    out_d = tmp_path / "d"
++    cal_d = calendar_two_months(out_d)
++    sep_d = publish_fx(out_d, rid="rel_sep_dir", available_at=datetime(2026, 10, 2, 9, 30, tzinfo=CST),
++                       rows=[(USDCNY, SEP, InstrumentKind.BILATERAL_RATE, date(2026, 9, 30),
++                              7.0000, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
++    oct_d = publish_fx(out_d, rid="rel_oct_dir", available_at=datetime(2026, 11, 2, 9, 30, tzinfo=CST),
++                       rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30),
++                              1.0 / 7.07, "reported", QuoteDirection.USD_PER_CNY, "16:30 CST closing", None)])
++    store_d = FxStore()
++    store_d.load([cal_d, sep_d, oct_d])
++    res_d = store_d.compute_mom(USDCNY, OCT, as_of=at)
++    assert res_d["blocker_code"] == "FX_BASIS_MISMATCH"
++    assert res_d["self_mom_pct"] is None
++    assert store_d.flash_report([USDCNY], OCT, as_of=at)["conclusion"] is None
++    with pytest.raises(ViewError) as exc:
++        store_d.compute_mom(USDCNY, OCT, as_of=at, strict=True)
++    assert exc.value.code == "FX_BASIS_MISMATCH"
++
++
++def test_provenance_table_splits_synthetic_and_verifiable_sources(tmp_path):
++    """合成夹具与可核对来源严格分栏：example/file://fixture/official calendar → 合成栏。"""
++    # 合成栏
++    out_s = tmp_path / "syn"
++    cal_s = calendar_two_months(out_s, basis="official calendar")
++    fx_s = publish_fx(out_s, rid="rel_syn", available_at=datetime(2026, 11, 2, 9, 30, tzinfo=CST),
++                      rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30),
++                             7.0700, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
++    store_s = FxStore()
++    store_s.load([cal_s, fx_s])
++    prov_s = store_s.provenance_table([USDCNY], [SEP, OCT], as_of=datetime(2026, 11, 10, tzinfo=CST))
++    assert len(prov_s["synthetic_fixture"]) == 2
++    assert prov_s["verifiable_source"] == []
++    for entry in prov_s["synthetic_fixture"]:
++        assert entry["calendar_basis"] == "official calendar"
++
++    # 可核对来源栏：官方域名 + verified_timestamp + 非 fixture raw_uri + 明确日历出处
++    out_v = tmp_path / "ver"
++    cal_v = calendar_two_months(out_v, basis="CFETS 银行间交易日历公告（2026 年版）")
++    fx_v = publish_fx_meta(
++        out_v, rid="rel_ver", available_at=datetime(2026, 11, 2, 9, 30, tzinfo=CST),
++        rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30),
++               7.0700, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)],
++        source_url="https://www.chinamoney.com.cn/rmb-fx/close-quote-20261030",
++        raw_uri="https://www.chinamoney.com.cn/files/20261030-usdcny-close.xlsx",
++        raw_sha256="9f2c" + "0" * 60,
++    )
++    store_v = FxStore()
++    store_v.load([cal_v, fx_v])
++    prov_v = store_v.provenance_table([USDCNY], [SEP, OCT], as_of=datetime(2026, 11, 10, tzinfo=CST))
++    # 9 月没有发布时点 → 保守归入合成栏（无 release 元数据即不可核对）；10 月可核对
++    assert len(prov_v["synthetic_fixture"]) == 1
++    sep_entry = prov_v["synthetic_fixture"][0]
++    assert sep_entry["month"] == "2026-09-01"
++    assert sep_entry["release_id"] is None, "缺发布时点的月份按保守规则归合成栏"
++    assert len(prov_v["verifiable_source"]) == 1
++    oct_entry = [e for e in prov_v["verifiable_source"] if e["month"] == "2026-10-01"][0]
++    assert oct_entry["release_id"] == "rel_ver"
++    assert oct_entry["availability_basis"] == "verified_timestamp"
++    assert oct_entry["source_url"].startswith("https://www.chinamoney.com.cn/")
++    assert oct_entry["calendar_version"] == "cal-cny-2026"
++    assert "交易日历公告" in oct_entry["calendar_basis"]
++
++
++# --------------------------------------------------------------------------- #
++# 复审补修 · Flash 在单行阻断时不得崩溃 + 导出/月初归一化
++# --------------------------------------------------------------------------- #
++def test_flash_report_blocks_cleanly_on_single_row_basis_mismatch_and_ambiguous(tmp_path):
++    """单行口径不匹配或同刻歧义时，flash_report 必须正常返回 blocked，不在来源汇总处崩溃。"""
++    at = datetime(2026, 11, 10, tzinfo=CST)
++
++    # (a) 10 月行带离岸口径 → FX_BASIS_MISMATCH
++    out_a = tmp_path / "a"
++    cal_a = calendar_two_months(out_a)
++    bad = publish_fx(out_a, rid="rel_bad_tb", available_at=datetime(2026, 11, 2, 9, 30, tzinfo=CST),
++                     rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30),
++                            7.0700, "reported", QuoteDirection.CNY_PER_USD, "17:00 HKT closing", None)])
++    store_a = FxStore()
++    store_a.load([cal_a, bad])
++    flash_a = store_a.flash_report([USDCNY], OCT, as_of=at)   # 不得抛异常
++    assert flash_a["flash_status"] == "blocked"
++    assert flash_a["conclusion"] is None
++    assert flash_a["blockers"][0]["code"] == "FX_BASIS_MISMATCH"
++    assert len(flash_a["provenance"]["synthetic_fixture"]) == 2, "阻断行仍要在来源表里保守列出"
++    with pytest.raises(ViewError) as exc:
++        store_a.flash_report([USDCNY], OCT, as_of=at, raise_on_block=True)
++    assert exc.value.code == "FLASH_BLOCKED"
++
++    # (b) 10 月同刻冲突候选 → FX_AVAILABLE_AT_AMBIGUOUS
++    out_b = tmp_path / "b"
++    cal_b = calendar_two_months(out_b)
++    c1 = publish_fx(out_b, rid="rel_amb_a", available_at=datetime(2026, 11, 2, 9, 30, tzinfo=CST),
++                    rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30),
++                           7.0700, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
++    c2 = publish_fx(out_b, rid="rel_amb_b", available_at=datetime(2026, 11, 2, 9, 30, tzinfo=CST),
++                    rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30),
++                           7.9999, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
++    store_b = FxStore()
++    store_b.load([cal_b, c1, c2])
++    flash_b = store_b.flash_report([USDCNY], OCT, as_of=at)
++    assert flash_b["flash_status"] == "blocked"
++    assert flash_b["conclusion"] is None
++    assert flash_b["blockers"][0]["code"] == "FX_AVAILABLE_AT_AMBIGUOUS"
++
++
++def test_exports_and_non_first_day_base_month_normalized(tmp_path):
++    """__all__ 导出齐全；base_month 传非月初日期须归一化为月初。"""
++    from src.domains.rmb_fx import fx_monthly as mod
++
++    for name in ("classify_provenance", "check_fx_comparable",
++                 "CODE_CALENDAR_UNCOVERED", "CODE_OBSERVATION_MISSING", "CODE_FX_BASIS_MISMATCH",
++                 "CODE_BASE_OBSERVATION_MISSING", "CODE_OBSERVATION_WITHDRAWN",
++                 "CODE_OBSERVATION_SUPPRESSED", "CODE_BASE_VALUE_ZERO", "CODE_FLASH_BLOCKED"):
++        assert name in mod.__all__, f"{name} 未导出"
++
++    out = tmp_path / "s"
++    cal = calendar_two_months(out)
++    sep = publish_fx(out, rid="rel_sep_norm", available_at=datetime(2026, 10, 2, 9, 30, tzinfo=CST),
++                     rows=[(USDCNY, SEP, InstrumentKind.BILATERAL_RATE, date(2026, 9, 30),
++                            7.0000, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
++    oct_ = publish_fx(out, rid="rel_oct_norm", available_at=datetime(2026, 11, 2, 9, 30, tzinfo=CST),
++                      rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30),
++                             7.0700, "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)])
++    store = FxStore()
++    store.load([cal, sep, oct_])
++    at = datetime(2026, 11, 10, tzinfo=CST)
++
++    res = store.compute_mom(USDCNY, date(2026, 10, 15), base_month=date(2026, 9, 20), as_of=at)
++    assert res["report_month"] == "2026-10-01"
++    assert res["base_month"] == "2026-09-01"
++    assert res["mom_status"] == "ok"
++
++    flash = store.flash_report([USDCNY], date(2026, 10, 20), base_month=date(2026, 9, 20), as_of=at)
++    assert flash["report_month"] == "2026-10-01"
++    assert flash["base_month"] == "2026-09-01"
++    assert flash["flash_status"] == "ready"
+diff --git a/tests/test_rmb_fx_gates_strict.py b/tests/test_rmb_fx_gates_strict.py
+index d5fa871..499b799 100644
+--- a/tests/test_rmb_fx_gates_strict.py
++++ b/tests/test_rmb_fx_gates_strict.py
+@@ -215,3 +215,22 @@ def test_official_mom_only_for_index_level():
+     with pytest.raises(GateError) as exc:
+         check_fx_price_row(row)
+     assert exc.value.code == "FX_KIND_CONFLICT"
++
++
++def test_index_level_rejects_time_basis():
++    """指数口径不得携带双边收盘口径（T2 行级门禁收紧）。"""
++    row = FxPriceMonthEnd(
++        series_id="cfets_rmb_index",
++        report_month=date(2026, 10, 1),
++        release_id="r1",
++        instrument_kind=InstrumentKind.INDEX_LEVEL,
++        observed_date=date(2026, 10, 30),
++        value=103.77,
++        status=ObservationStatus.REPORTED,
++        source_locator="announcement",
++        time_basis="16:30 CST closing",
++        official_mom_pct=0.55,
++    )
++    with pytest.raises(GateError) as exc:
++        check_fx_price_row(row)
++    assert exc.value.code == "FX_KIND_CONFLICT"

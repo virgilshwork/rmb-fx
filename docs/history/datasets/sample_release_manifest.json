@@ -1,0 +1,17 @@
+{
+  "batch_id": "release-20261210",
+  "business_keys": [
+    "'rel_cpi_v1'",
+    "'rel_cpi_v2_revised'"
+  ],
+  "data_file": "rows.parquet",
+  "data_sha256": "7ae5158c9a7d2449d52eb2f6acf4c925001c57764790909e6d57d0182134519b",
+  "dataset": "core.release",
+  "format": "parquet",
+  "note": "parquet batch candidate; manifest is the only read entry",
+  "object_name": "core.release",
+  "published_at": "2026-12-10T09:00:00+08:00",
+  "release_batches": [],
+  "row_count": 2,
+  "schema_version": "v1"
+}

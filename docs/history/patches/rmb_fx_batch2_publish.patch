@@ -1,0 +1,590 @@
+From 72d697a127727cd9ebdb2e99c5ccb62b458c0ffc Mon Sep 17 00:00:00 2001
+From: hermes <hermes@local>
+Date: Thu, 10 Dec 2026 11:11:09 +0800
+Subject: [PATCH] =?UTF-8?q?feat(rmb=5Ffx):=20Batch=202=20=E7=AC=AC?=
+ =?UTF-8?q?=E4=B8=80=E6=AD=A5=20=E2=80=94=20=E6=89=B9=E6=AC=A1=E5=8F=91?=
+ =?UTF-8?q?=E5=B8=83=E5=85=A5=E5=8F=A3=E4=B8=8E=E9=A1=BA=E5=BA=8F=E9=97=A8?=
+ =?UTF-8?q?=E7=A6=81?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+入口顺序固定：行级校验 → 构造业务键 → 业务键唯一性 → 发布批次清单
+失败不落清单：staging 目录 + 原子改名，异常时清除临时文件
+新增 ROW_GATES 分派（SAFE 两类/FX/宏观），空批次、混对象、未知对象、重复批次各有稳定 code
+集成测试 11 条，产物仅写 pytest tmp_path
+---
+ src/domains/rmb_fx/__init__.py |  14 ++
+ src/domains/rmb_fx/gates.py    |  15 ++
+ src/domains/rmb_fx/publish.py  | 201 +++++++++++++++++++++++
+ tests/test_rmb_fx_publish.py   | 280 +++++++++++++++++++++++++++++++++
+ 4 files changed, 510 insertions(+)
+ create mode 100644 src/domains/rmb_fx/publish.py
+ create mode 100644 tests/test_rmb_fx_publish.py
+
+diff --git a/src/domains/rmb_fx/__init__.py b/src/domains/rmb_fx/__init__.py
+index 1d8a330..d70b057 100644
+--- a/src/domains/rmb_fx/__init__.py
++++ b/src/domains/rmb_fx/__init__.py
+@@ -47,6 +47,14 @@ from src.domains.rmb_fx.gates import (  # noqa: F401
+     check_safe_double_column,
+     check_status_value_consistency,
+ )
++from src.domains.rmb_fx.publish import (  # noqa: F401
++    ROW_GATES,
++    BatchSpec,
++    Manifest,
++    PublishError,
++    publish_batch,
++    read_manifest,
++)
+ from src.domains.rmb_fx.versioning import (  # noqa: F401
+     Selection,
+     SelectionError,
+@@ -96,4 +104,10 @@ __all__ = [
+     "VersionOrderUnverified",
+     "select_as_of",
+     "select_one",
++    "BatchSpec",
++    "Manifest",
++    "PublishError",
++    "ROW_GATES",
++    "publish_batch",
++    "read_manifest",
+ ]
+diff --git a/src/domains/rmb_fx/gates.py b/src/domains/rmb_fx/gates.py
+index 3c4bc2c..80c39fb 100644
+--- a/src/domains/rmb_fx/gates.py
++++ b/src/domains/rmb_fx/gates.py
+@@ -19,6 +19,7 @@ from src.domains.rmb_fx.contracts import (
+     FxPriceMonthEnd,
+     InstrumentKind,
+     Layer,
++    MacroObservation,
+     OBJECT_LAYERS,
+     ObservationStatus,
+     QuoteDirection,
+@@ -246,6 +247,19 @@ def check_safe_conversion_row(row: SafeFxConversionMonthly) -> SafeFxConversionM
+     return row
+ 
+ 
++def check_macro_observation_row(row: MacroObservation) -> MacroObservation:
++    """宏观观测行：统计区间有序 + 状态与数值一致。"""
++    check_period(row.period_start, row.period_end)
++    check_status_value_consistency(row.status, row.value)
++    if row.observation_date is not None:
++        if not (row.period_start <= row.observation_date <= row.period_end):
++            raise GateError(
++                "OBSERVATION_DATE_OUT_OF_PERIOD",
++                f"observation_date={row.observation_date} 不在 {row.period_start}~{row.period_end} 内",
++            )
++    return row
++
++
+ # --------------------------------------------------------------------------- #
+ # 业务键与引用
+ # --------------------------------------------------------------------------- #
+@@ -313,6 +327,7 @@ __all__ = [
+     "check_safe_crossborder_row",
+     "check_safe_conversion_row",
+     "check_fx_price_row",
++    "check_macro_observation_row",
+     "check_business_key_unique",
+     "check_references",
+     "check_object_layer",
+diff --git a/src/domains/rmb_fx/publish.py b/src/domains/rmb_fx/publish.py
+new file mode 100644
+index 0000000..09adeb4
+--- /dev/null
++++ b/src/domains/rmb_fx/publish.py
+@@ -0,0 +1,201 @@
++"""批次发布入口（Batch 2 第一步）：只做入口与顺序约束，不做 Parquet。
++
++强制顺序（验收项）：
++    1 行级校验（逐行过 ROW_GATES）
++    2 构造业务键（business_key()）
++    3 业务键唯一性检查
++    4 发布批次清单（manifest 原子落地）
++
++任一环节失败：不产生任何可供下游读取的清单，已写入的临时文件被清除。
++产物只写调用方给的目录（测试里是 tmp_path），不碰生产 Canonical 或 DuckDB。
++"""
++
++from __future__ import annotations
++
++import dataclasses
++import hashlib
++import json
++import os
++import shutil
++import uuid
++from dataclasses import dataclass
++from datetime import datetime, timezone
++from enum import Enum
++from pathlib import Path
++from typing import Any, Callable, Mapping, Sequence
++
++from src.domains.rmb_fx.gates import (
++    check_business_key_unique,
++    check_fx_price_row,
++    check_macro_observation_row,
++    check_safe_conversion_row,
++    check_safe_crossborder_row,
++)
++
++
++class PublishError(Exception):
++    """发布入口自身的错误。code 稳定可断言。"""
++
++    def __init__(self, code: str, message: str) -> None:
++        super().__init__(f"{code}: {message}")
++        self.code = code
++        self.message = message
++
++
++# 对象类型 → 行级校验函数。顺序在 publish_batch 内强制，不在调用方。
++ROW_GATES: Mapping[str, Callable[[Any], Any]] = {
++    "safe.crossborder_monthly": check_safe_crossborder_row,
++    "safe.fx_conversion_monthly": check_safe_conversion_row,
++    "fx.price_month_end": check_fx_price_row,
++    "macro.observation": check_macro_observation_row,
++}
++
++
++@dataclass(frozen=True)
++class BatchSpec:
++    """一次发布的输入。rows 必须是同一 object_name 的契约对象。"""
++
++    batch_id: str
++    dataset: str
++    object_name: str
++    schema_version: str
++    rows: Sequence[Any]
++    published_at: datetime | None = None
++
++
++@dataclass(frozen=True)
++class Manifest:
++    """已发布批次的读取入口。"""
++
++    batch_id: str
++    dataset: str
++    object_name: str
++    schema_version: str
++    row_count: int
++    data_file: str
++    data_sha256: str
++    published_at: datetime
++    business_keys: tuple[str, ...]
++    path: Path
++
++
++def _gate_for(object_name: str) -> Callable[[Any], Any]:
++    gate = ROW_GATES.get(object_name)
++    if gate is None:
++        raise PublishError(
++            "UNSUPPORTED_OBJECT",
++            f"{object_name} 没有行级门禁，不能进入发布入口（已登记 {sorted(ROW_GATES)}）",
++        )
++    return gate
++
++
++def _jsonable(value: Any) -> Any:
++    if isinstance(value, Enum):
++        return value.value
++    if isinstance(value, datetime):
++        return value.isoformat()
++    if hasattr(value, "isoformat"):
++        return value.isoformat()
++    return value
++
++
++def _serialize_row(row: Any) -> dict:
++    if not dataclasses.is_dataclass(row):
++        raise PublishError("NOT_A_CONTRACT_OBJECT", f"{type(row).__name__} 不是契约对象")
++    return {f.name: _jsonable(getattr(row, f.name)) for f in dataclasses.fields(row)}
++
++
++def publish_batch(spec: BatchSpec, out_dir: str | Path) -> Manifest:
++    """按固定顺序校验并发布一个批次；失败不留清单。"""
++    rows = list(spec.rows)
++    if not rows:
++        raise PublishError("EMPTY_BATCH", "批次没有任何行")
++
++    out = Path(out_dir)
++
++    # 1 · 行级校验（先于任何键构造）
++    gate = _gate_for(spec.object_name)
++    for row in rows:
++        owner = getattr(row, "object_name", type(row).__name__)
++        if owner != spec.object_name:
++            raise PublishError(
++                "OBJECT_MISMATCH", f"批次声明 {spec.object_name}，但行属于 {owner}"
++            )
++        gate(row)
++
++    # 2 · 构造业务键
++    keys = [row.business_key() for row in rows]
++
++    # 3 · 唯一性
++    check_business_key_unique(rows)
++
++    # 4 · 发布
++    final_dir = out / spec.dataset / spec.batch_id
++    if final_dir.exists():
++        raise PublishError("BATCH_EXISTS", f"批次目录已存在: {final_dir}")
++
++    published_at = spec.published_at or datetime.now(timezone.utc)
++    staging = out / f".staging-{uuid.uuid4().hex}"
++    staging.mkdir(parents=True)
++    try:
++        data_path = staging / "rows.jsonl"
++        payload = "".join(
++            json.dumps(_serialize_row(row), ensure_ascii=False, sort_keys=True) + "\n"
++            for row in rows
++        )
++        data_path.write_text(payload, encoding="utf-8")
++        digest = hashlib.sha256(data_path.read_bytes()).hexdigest()
++
++        manifest_payload = {
++            "batch_id": spec.batch_id,
++            "dataset": spec.dataset,
++            "object_name": spec.object_name,
++            "schema_version": spec.schema_version,
++            "row_count": len(rows),
++            "data_file": "rows.jsonl",
++            "data_sha256": digest,
++            "published_at": published_at.isoformat(),
++            "business_keys": [repr(key) for key in keys],
++            "note": "batch candidate; not production canonical",
++        }
++        (staging / "manifest.json").write_text(
++            json.dumps(manifest_payload, ensure_ascii=False, indent=2, sort_keys=True),
++            encoding="utf-8",
++        )
++
++        final_dir.parent.mkdir(parents=True, exist_ok=True)
++        os.replace(staging, final_dir)  # 同一文件系统内原子改名
++    except BaseException:
++        shutil.rmtree(staging, ignore_errors=True)
++        raise
++
++    return Manifest(
++        batch_id=spec.batch_id,
++        dataset=spec.dataset,
++        object_name=spec.object_name,
++        schema_version=spec.schema_version,
++        row_count=len(rows),
++        data_file=str(final_dir / "rows.jsonl"),
++        data_sha256=digest,
++        published_at=published_at,
++        business_keys=tuple(repr(key) for key in keys),
++        path=final_dir,
++    )
++
++
++def read_manifest(batch_dir: str | Path) -> dict:
++    """下游唯一读取入口；没有清单就明确失败，不做兜底推断。"""
++    path = Path(batch_dir) / "manifest.json"
++    if not path.is_file():
++        raise PublishError("MANIFEST_MISSING", f"{batch_dir} 没有可读的批次清单")
++    return json.loads(path.read_text(encoding="utf-8"))
++
++
++__all__ = [
++    "BatchSpec",
++    "Manifest",
++    "PublishError",
++    "ROW_GATES",
++    "publish_batch",
++    "read_manifest",
++]
+diff --git a/tests/test_rmb_fx_publish.py b/tests/test_rmb_fx_publish.py
+new file mode 100644
+index 0000000..096cc5a
+--- /dev/null
++++ b/tests/test_rmb_fx_publish.py
+@@ -0,0 +1,280 @@
++"""Batch 2 第一步：批次发布入口集成测试。
++
++验收顺序：行级校验 → 构造业务键 → 唯一性 → 发布清单。
++所有产物只写 pytest 的 tmp_path，不碰生产 Canonical / DuckDB。
++"""
++
++import json
++from datetime import date, datetime
++from pathlib import Path
++
++import pytest
++
++from src.domains.rmb_fx.contracts import (
++    InstrumentKind,
++    MacroObservation,
++    ObservationStatus,
++    QuoteDirection,
++    SafeCrossborderMonthly,
++    SafeFxConversionMonthly,
++    Scope,
++)
++from src.domains.rmb_fx.gates import GateError
++from src.domains.rmb_fx.publish import (
++    BatchSpec,
++    PublishError,
++    publish_batch,
++    read_manifest,
++)
++
++OCT = date(2026, 10, 1)
++PUBLISHED_AT = datetime.fromisoformat("2026-11-17T09:00:00+08:00")
++
++
++def conversion(scope, settlement=1816200.0, sale=1446500.0, item="total"):
++    return SafeFxConversionMonthly(
++        period_month=OCT,
++        item=item,
++        scope=scope,
++        currency="all",
++        release_id="rel_safe_202610",
++        settlement_mn=settlement,
++        sale_mn=sale,
++        status=ObservationStatus.REPORTED,
++        source_locator=f"sheet:结售汇!{scope}",
++    )
++
++
++def spec(rows, *, batch_id="batch-202610-conv", dataset="safe.fx_conversion_monthly"):
++    return BatchSpec(
++        batch_id=batch_id,
++        dataset=dataset,
++        object_name="safe.fx_conversion_monthly",
++        schema_version="v1",
++        rows=rows,
++        published_at=PUBLISHED_AT,
++    )
++
++
++# --------------------------------------------------------------------------- #
++# 失败路径：非法 scope 走完整入口 → ENUM_INVALID，且不留清单
++# --------------------------------------------------------------------------- #
++def test_illegal_scope_returns_enum_invalid_and_publishes_nothing(tmp_path):
++    out = tmp_path / "batches"
++    rows = [conversion(Scope.ALL), conversion("bogus")]  # 第二行非法
++
++    with pytest.raises(GateError) as exc:
++        publish_batch(spec(rows), out)
++    assert exc.value.code == "ENUM_INVALID"
++
++    assert not out.exists() or list(out.rglob("*")) == [], "失败批次不得留下任何文件"
++    assert list(tmp_path.rglob("manifest.json")) == [], "失败批次不得留下清单"
++
++    with pytest.raises(PublishError) as read_exc:
++        read_manifest(out / "safe.fx_conversion_monthly" / "batch-202610-conv")
++    assert read_exc.value.code == "MANIFEST_MISSING"
++
++
++def test_row_gate_runs_before_business_key_construction(tmp_path, monkeypatch):
++    """顺序证据：非法行在构造业务键之前就被拒，键构造根本没被调用。"""
++    called = []
++
++    def exploding_business_key(self):
++        called.append(self)
++        raise AssertionError("business_key() 不应在行级校验通过前被调用")
++
++    monkeypatch.setattr(
++        SafeFxConversionMonthly, "business_key", exploding_business_key, raising=True
++    )
++
++    with pytest.raises(GateError) as exc:
++        publish_batch(spec([conversion("bogus")]), tmp_path / "batches")
++    assert exc.value.code == "ENUM_INVALID"
++    assert called == [], "业务键构造必须晚于行级校验"
++
++
++def test_duplicate_business_key_stops_before_publish(tmp_path):
++    out = tmp_path / "batches"
++    rows = [conversion(Scope.ALL), conversion(Scope.ALL)]  # 同 scope 同 item → 同业务键
++
++    with pytest.raises(GateError) as exc:
++        publish_batch(spec(rows), out)
++    assert exc.value.code == "DUPLICATE_BUSINESS_KEY"
++    assert list(tmp_path.rglob("manifest.json")) == []
++
++
++def test_mixed_object_rows_are_rejected(tmp_path):
++    cross = SafeCrossborderMonthly(
++        period_month=OCT,
++        item="total",
++        currency="all",
++        scope="non_bank_private",
++        release_id="rel_safe_202610",
++        income_mn=5133000.0,
++        expenditure_mn=4616000.0,
++        status=ObservationStatus.REPORTED,
++        source_locator="x",
++    )
++    with pytest.raises(PublishError) as exc:
++        publish_batch(spec([conversion(Scope.ALL), cross]), tmp_path / "batches")
++    assert exc.value.code == "OBJECT_MISMATCH"
++
++
++def test_unregistered_object_name_is_rejected(tmp_path):
++    report_like = MacroObservation(
++        series_id="cn_cpi_yoy",
++        period_start=OCT,
++        period_end=date(2026, 10, 31),
++        release_id="rel_cpi_v1",
++        status=ObservationStatus.REPORTED,
++        source_locator="x",
++        value=2.3,
++    )
++    bad = BatchSpec(
++        batch_id="b1",
++        dataset="report.snapshot",
++        object_name="report.snapshot",
++        schema_version="v1",
++        rows=[report_like],
++        published_at=PUBLISHED_AT,
++    )
++    with pytest.raises(PublishError) as exc:
++        publish_batch(bad, tmp_path / "batches")
++    assert exc.value.code == "UNSUPPORTED_OBJECT"
++
++
++def test_empty_batch_is_rejected(tmp_path):
++    with pytest.raises(PublishError) as exc:
++        publish_batch(spec([]), tmp_path / "batches")
++    assert exc.value.code == "EMPTY_BATCH"
++
++
++# --------------------------------------------------------------------------- #
++# 正向：合法批次真的发布，清单可被下游读取
++# --------------------------------------------------------------------------- #
++def test_legal_batch_publishes_readable_manifest(tmp_path):
++    out = tmp_path / "batches"
++    rows = [conversion(Scope.ALL), conversion(Scope.CUSTOMER, settlement=1680000.0, sale=1500000.0)]
++
++    manifest = publish_batch(spec(rows), out)
++
++    assert manifest.path.is_dir()
++    assert manifest.row_count == 2
++    assert Path(manifest.data_file).is_file()
++
++    on_disk = read_manifest(manifest.path)
++    assert on_disk["batch_id"] == "batch-202610-conv"
++    assert on_disk["dataset"] == "safe.fx_conversion_monthly"
++    assert on_disk["object_name"] == "safe.fx_conversion_monthly"
++    assert on_disk["schema_version"] == "v1"
++    assert on_disk["row_count"] == 2
++    assert on_disk["published_at"] == PUBLISHED_AT.isoformat()
++    assert on_disk["data_sha256"] == manifest.data_sha256
++    assert len(on_disk["business_keys"]) == 2
++    assert "not production canonical" in on_disk["note"]
++
++    # 数据文件与清单哈希一致，且逐行可解析
++    import hashlib
++
++    digest = hashlib.sha256(Path(manifest.data_file).read_bytes()).hexdigest()
++    assert digest == on_disk["data_sha256"]
++    lines = Path(manifest.data_file).read_text(encoding="utf-8").strip().splitlines()
++    assert len(lines) == 2
++    first = json.loads(lines[0])
++    assert first["scope"] == "all"
++    assert first["settlement_mn"] == 1816200.0
++
++    # 无残留临时目录
++    assert not [p for p in out.iterdir() if p.name.startswith(".staging-")]
++
++
++def test_republishing_same_batch_id_is_rejected(tmp_path):
++    out = tmp_path / "batches"
++    publish_batch(spec([conversion(Scope.ALL)]), out)
++    with pytest.raises(PublishError) as exc:
++        publish_batch(spec([conversion(Scope.ALL)]), out)
++    assert exc.value.code == "BATCH_EXISTS"
++
++
++def test_fx_batch_publishes_through_same_entry(tmp_path):
++    from src.domains.rmb_fx.contracts import FxPriceMonthEnd
++
++    row = FxPriceMonthEnd(
++        series_id="cfets_rmb_index",
++        report_month=OCT,
++        release_id="rel_cfets_202610",
++        instrument_kind=InstrumentKind.INDEX_LEVEL,
++        observed_date=date(2026, 10, 30),
++        value=103.77,
++        status=ObservationStatus.REPORTED,
++        source_locator="announcement:3443302",
++        official_mom_pct=0.55,
++    )
++    batch = BatchSpec(
++        batch_id="batch-202610-fx",
++        dataset="fx.price_month_end",
++        object_name="fx.price_month_end",
++        schema_version="v1",
++        rows=[row],
++        published_at=PUBLISHED_AT,
++    )
++    manifest = publish_batch(batch, tmp_path / "batches")
++    assert read_manifest(manifest.path)["row_count"] == 1
++    # 批次清单记录的是业务键（含 release），不是选版用的逻辑键
++    assert manifest.business_keys == (
++        "('cfets_rmb_index', datetime.date(2026, 10, 1), 'rel_cfets_202610')",
++    )
++
++
++def test_macro_batch_rejects_observation_date_outside_period(tmp_path):
++    row = MacroObservation(
++        series_id="cn_cpi_yoy",
++        period_start=OCT,
++        period_end=date(2026, 10, 31),
++        release_id="rel_cpi_v1",
++        status=ObservationStatus.REPORTED,
++        source_locator="x",
++        value=2.3,
++        observation_date=date(2026, 11, 9),
++    )
++    batch = BatchSpec(
++        batch_id="batch-202610-cpi",
++        dataset="macro.observation",
++        object_name="macro.observation",
++        schema_version="v1",
++        rows=[row],
++        published_at=PUBLISHED_AT,
++    )
++    with pytest.raises(GateError) as exc:
++        publish_batch(batch, tmp_path / "batches")
++    assert exc.value.code == "OBSERVATION_DATE_OUT_OF_PERIOD"
++    assert list(tmp_path.rglob("manifest.json")) == []
++
++
++def test_quote_direction_enum_is_validated_through_publish(tmp_path):
++    from src.domains.rmb_fx.contracts import FxPriceMonthEnd
++
++    row = FxPriceMonthEnd(
++        series_id="usd_cny_onshore",
++        report_month=OCT,
++        release_id="rel_fx_202610",
++        instrument_kind=InstrumentKind.BILATERAL_RATE,
++        observed_date=date(2026, 10, 30),
++        quote_direction="bogus",
++        time_basis="interbank_close_1630",
++        value=7.1023,
++        status=ObservationStatus.REPORTED,
++        source_locator="quote",
++    )
++    batch = BatchSpec(
++        batch_id="batch-202610-usdcny",
++        dataset="fx.price_month_end",
++        object_name="fx.price_month_end",
++        schema_version="v1",
++        rows=[row],
++        published_at=PUBLISHED_AT,
++    )
++    with pytest.raises(GateError) as exc:
++        publish_batch(batch, tmp_path / "batches")
++    assert exc.value.code == "ENUM_INVALID"
++    assert list(tmp_path.rglob("manifest.json")) == []
+-- 
+2.43.0
+

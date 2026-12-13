@@ -1,0 +1,24 @@
+{
+  "ticker": "TESTX",
+  "market": "US",
+  "cik": "0000009999",
+  "entity_name": "Synthetic Test Co",
+  "basis": "synthetic",
+  "source_url": "file://synthetic/quarterly_financials.json",
+  "quarters": [
+    {"period_end": "2025-12-31", "period_type": "quarter", "fiscal_year": 2025, "fiscal_period": "FY", "form": "10-K", "filed": "2026-02-15", "currency": "USD", "unit": "USD", "basis": "synthetic",
+     "metrics": {"revenue": 1000000.0, "net_income_parent": 100000.0, "operating_cash_flow": 150000.0, "capex": -40000.0, "cash_and_equivalents": 500000.0, "inventory": 20000.0, "total_debt": 300000.0, "share_based_compensation": 12000.0},
+     "metric_sources": {}, "source_refs": []},
+    {"period_end": "2026-03-31", "period_type": "quarter", "fiscal_year": 2026, "fiscal_period": "Q1", "form": "10-Q", "filed": "2026-05-10", "currency": "USD", "unit": "USD", "basis": "synthetic",
+     "metrics": {"revenue": 1100000.0, "net_income_parent": 110000.0, "operating_cash_flow": 160000.0, "capex": -42000.0, "cash_and_equivalents": 520000.0, "inventory": 21000.0, "total_debt": 295000.0, "share_based_compensation": 13000.0},
+     "metric_sources": {}, "source_refs": []},
+    {"period_end": "2026-06-30", "period_type": "quarter", "fiscal_year": 2026, "fiscal_period": "Q2", "form": "10-Q", "filed": "2026-08-09", "currency": "USD", "unit": "USD", "basis": "synthetic",
+     "metrics": {"revenue": 1200000.0, "net_income_parent": 120000.0, "operating_cash_flow": 170000.0, "capex": -44000.0, "cash_and_equivalents": 540000.0, "inventory": 22000.0, "total_debt": 290000.0, "share_based_compensation": 14000.0},
+     "metric_sources": {}, "source_refs": []},
+    {"period_end": "2026-09-30", "period_type": "quarter", "fiscal_year": 2026, "fiscal_period": "Q3", "form": "10-Q", "filed": "2026-11-08", "currency": "USD", "unit": "USD", "basis": "synthetic",
+     "metrics": {"revenue": 1300000.0, "net_income_parent": 130000.0, "operating_cash_flow": 180000.0, "capex": -46000.0, "cash_and_equivalents": 560000.0, "inventory": 23000.0, "total_debt": 285000.0, "share_based_compensation": 15000.0},
+     "metric_sources": {}, "source_refs": []}
+  ],
+  "schema_version": 1,
+  "updated_at": "2026-12-10T00:00:00+08:00"
+}
