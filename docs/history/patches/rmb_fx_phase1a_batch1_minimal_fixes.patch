@@ -1,0 +1,579 @@
+From 54f8221290198ca639d91eef7a5f76149f50b2f2 Mon Sep 17 00:00:00 2001
+From: hermes <hermes@local>
+Date: Thu, 10 Dec 2026 11:02:35 +0800
+Subject: [PATCH] =?UTF-8?q?fix(rmb=5Ffx):=20Batch=201=20=E6=9C=80=E5=B0=8F?=
+ =?UTF-8?q?=E4=BF=AE=E8=AE=A2=20=E2=80=94=20select=5Fone=20=E6=8C=89?=
+ =?UTF-8?q?=E7=B1=BB=E5=9E=8B+=E9=94=AE=E5=AE=9A=E4=BD=8D=E3=80=81FX=20?=
+ =?UTF-8?q?=E6=92=A4=E5=9B=9E=E8=A1=8C=E4=B8=8D=E5=B8=A6=E7=8E=AF=E6=AF=94?=
+ =?UTF-8?q?=E3=80=81SAFE=20=E8=A1=8C=E7=BA=A7=E9=97=A8=E7=A6=81?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+1 select_one(object_name=...) 先按类型与 logical_key 过滤再选版；同形键跨类型报 AMBIGUOUS_LOGICAL_KEY
+2 FX 非 reported 行携带 official_mom_pct → FX_MOM_UNEXPECTED（撤回/未披露各有用例）
+3 新增 check_safe_crossborder_row / check_safe_conversion_row：非法 scope 在构造业务键前报 ENUM_INVALID；空字段报 FIELD_INVALID；Scope 取值非法抛 ValueError 而非 AttributeError
+4 SAFE 日期边界夹具改为只填 published_date、published_at=None，并先 check_release 再验可见性
+---
+ src/domains/rmb_fx/__init__.py    |   4 +
+ src/domains/rmb_fx/contracts.py   |  13 +-
+ src/domains/rmb_fx/gates.py       |  54 +++++-
+ src/domains/rmb_fx/versioning.py  |  32 ++-
+ tests/test_rmb_fx_batch1_fixes.py | 312 ++++++++++++++++++++++++++++++
+ tests/test_rmb_fx_selection.py    |  22 ++-
+ 6 files changed, 420 insertions(+), 17 deletions(-)
+ create mode 100644 tests/test_rmb_fx_batch1_fixes.py
+
+diff --git a/src/domains/rmb_fx/__init__.py b/src/domains/rmb_fx/__init__.py
+index 9a0dadf..1d8a330 100644
+--- a/src/domains/rmb_fx/__init__.py
++++ b/src/domains/rmb_fx/__init__.py
+@@ -42,6 +42,8 @@ from src.domains.rmb_fx.gates import (  # noqa: F401
+     check_period,
+     check_references,
+     check_release,
++    check_safe_conversion_row,
++    check_safe_crossborder_row,
+     check_safe_double_column,
+     check_status_value_consistency,
+ )
+@@ -86,6 +88,8 @@ __all__ = [
+     "check_references",
+     "check_release",
+     "check_safe_double_column",
++    "check_safe_crossborder_row",
++    "check_safe_conversion_row",
+     "check_status_value_consistency",
+     "Selection",
+     "SelectionError",
+diff --git a/src/domains/rmb_fx/contracts.py b/src/domains/rmb_fx/contracts.py
+index 98e94a4..57856f0 100644
+--- a/src/domains/rmb_fx/contracts.py
++++ b/src/domains/rmb_fx/contracts.py
+@@ -100,6 +100,13 @@ class InstrumentKind(str, Enum):
+     INDEX_LEVEL = "index_level"
+ 
+ 
++def _scope_text(scope: object) -> str:
++    """取 scope 的文本值。非法类型抛 ValueError（不是 AttributeError），便于门禁先行拦截。"""
++    if isinstance(scope, Scope):
++        return scope.value
++    raise ValueError(f"scope 非法（需要 Scope 枚举）: {scope!r}")
++
++
+ @dataclass(frozen=True)
+ class Release:
+     """core.release —— 可辨认的发布版本。"""
+@@ -266,17 +273,17 @@ class SafeFxConversionMonthly:
+     object_name = "safe.fx_conversion_monthly"
+ 
+     def business_key(self) -> tuple[date, str, str, str, str]:
+-        return (self.period_month, self.item, self.scope.value, self.currency, self.release_id)
++        return (self.period_month, self.item, _scope_text(self.scope), self.currency, self.release_id)
+ 
+     def logical_key(self) -> tuple[date, str, str, str]:
+-        return (self.period_month, self.item, self.scope.value, self.currency)
++        return (self.period_month, self.item, _scope_text(self.scope), self.currency)
+ 
+     def content_signature(self) -> tuple:
+         return (
+             self.settlement_mn,
+             self.sale_mn,
+             self.status.value if self.status else None,
+-            self.scope.value if self.scope else None,
++            _scope_text(self.scope),
+         )
+ 
+     def net_mn(self) -> float | None:
+diff --git a/src/domains/rmb_fx/gates.py b/src/domains/rmb_fx/gates.py
+index 0383f30..3c4bc2c 100644
+--- a/src/domains/rmb_fx/gates.py
++++ b/src/domains/rmb_fx/gates.py
+@@ -23,6 +23,9 @@ from src.domains.rmb_fx.contracts import (
+     ObservationStatus,
+     QuoteDirection,
+     Release,
++    SafeCrossborderMonthly,
++    SafeFxConversionMonthly,
++    Scope,
+ )
+ 
+ 
+@@ -178,9 +181,15 @@ def check_safe_double_column(
+ def check_fx_price_row(row: FxPriceMonthEnd) -> FxPriceMonthEnd:
+     """校验 fx.price_month_end 的类型一致性。"""
+     kind = check_enum(row.instrument_kind, InstrumentKind, "instrument_kind")
+-    check_status_value_consistency(row.status, row.value)
+-    if row.official_mom_pct is not None:
+-        check_amount(row.official_mom_pct, "official_mom_pct")
++    status = check_enum(row.status, ObservationStatus, "status")
++    check_status_value_consistency(status, row.value)
++    check_amount(row.official_mom_pct, "official_mom_pct")
++
++    # 撤回/未披露的行不得携带环比：非 reported 的任何数值都是谎报
++    if status is not ObservationStatus.REPORTED and row.official_mom_pct is not None:
++        raise GateError(
++            "FX_MOM_UNEXPECTED", f"{status.value} 行不得携带 official_mom_pct"
++        )
+ 
+     if kind is InstrumentKind.INDEX_LEVEL:
+         if row.quote_direction is not None:
+@@ -200,6 +209,43 @@ def check_fx_price_row(row: FxPriceMonthEnd) -> FxPriceMonthEnd:
+     return row
+ 
+ 
++# --------------------------------------------------------------------------- #
++# SAFE 行级门禁：非法 scope / 空字段必须在构造业务键之前被拦
++# --------------------------------------------------------------------------- #
++def _require_text(value: object, field: str) -> str:
++    if not isinstance(value, str) or not value.strip():
++        raise GateError("FIELD_INVALID", f"{field} 必须是非空字符串（收到 {value!r}）")
++    return value
++
++
++def check_safe_crossborder_row(row: SafeCrossborderMonthly) -> SafeCrossborderMonthly:
++    """涉外收付款行：文本口径齐全 + 双金额列自洽。"""
++    _require_text(row.item, "item")
++    _require_text(row.currency, "currency")
++    _require_text(row.scope, "scope")  # 代客/银行自身/全口径等口径标签
++    check_safe_double_column(
++        row.income_mn,
++        row.expenditure_mn,
++        row.status,
++        labels=f"crossborder:{row.item}",
++    )
++    return row
++
++
++def check_safe_conversion_row(row: SafeFxConversionMonthly) -> SafeFxConversionMonthly:
++    """结售汇行：先校验 scope 枚举（先于 business_key），再校验双金额列。"""
++    scope = check_enum(row.scope, Scope, "scope")
++    _require_text(row.item, "item")
++    _require_text(row.currency, "currency")
++    check_safe_double_column(
++        row.settlement_mn,
++        row.sale_mn,
++        row.status,
++        labels=f"conversion:{row.item}:{scope.value}",
++    )
++    return row
++
++
+ # --------------------------------------------------------------------------- #
+ # 业务键与引用
+ # --------------------------------------------------------------------------- #
+@@ -264,6 +310,8 @@ __all__ = [
+     "check_period",
+     "check_status_value_consistency",
+     "check_safe_double_column",
++    "check_safe_crossborder_row",
++    "check_safe_conversion_row",
+     "check_fx_price_row",
+     "check_business_key_unique",
+     "check_references",
+diff --git a/src/domains/rmb_fx/versioning.py b/src/domains/rmb_fx/versioning.py
+index c001dac..ea358ec 100644
+--- a/src/domains/rmb_fx/versioning.py
++++ b/src/domains/rmb_fx/versioning.py
+@@ -142,12 +142,34 @@ def select_one(
+     releases: Mapping[str, Release],
+     as_of: datetime,
+     logical_key: tuple,
++    *,
++    object_name: str | None = None,
+ ) -> Selection | None:
+-    """按逻辑键取单条；尚不可见或不存在时返回 None（不伪造缺失语义）。"""
+-    for sel in select_as_of(objects, releases, as_of):
+-        if sel.logical_key == logical_key:
+-            return sel
+-    return None
++    """按「对象类型 + logical_key」定位单条记录。
++
++    先按类型与键过滤，再在过滤后的池里选版：池内其它类型的版本冲突不会污染结果。
++    同形键命中多个对象类型时报 AMBIGUOUS_LOGICAL_KEY，必须显式给 object_name。
++    """
++    pool: list[Any] = []
++    for obj in objects:
++        name = getattr(obj, "object_name", type(obj).__name__)
++        if object_name is not None and name != object_name:
++            continue
++        pool.append(obj)
++
++    matches = [obj for obj in pool if _logical_key_of(obj) == logical_key]
++    if not matches:
++        return None
++
++    names = {getattr(obj, "object_name", type(obj).__name__) for obj in matches}
++    if len(names) > 1:
++        raise SelectionError(
++            "AMBIGUOUS_LOGICAL_KEY",
++            f"logical_key {logical_key} 命中多个对象类型 {sorted(names)}，请指定 object_name",
++        )
++
++    picked = select_as_of(matches, releases, as_of)
++    return picked[0] if picked else None
+ 
+ 
+ __all__ = [
+diff --git a/tests/test_rmb_fx_batch1_fixes.py b/tests/test_rmb_fx_batch1_fixes.py
+new file mode 100644
+index 0000000..09a741c
+--- /dev/null
++++ b/tests/test_rmb_fx_batch1_fixes.py
+@@ -0,0 +1,312 @@
++"""Batch 1 最小修订（第二轮评审 4 项）：先失败测试。
++
++1 select_one 用「对象类型 + logical_key」定位，先过滤再选版
++2 FX 非 reported 行不得携带 official_mom_pct
++3 SAFE 行级门禁：非法 scope 在构造业务键前返回 ENUM_INVALID
++4 SAFE 日期边界夹具：只填 published_date，先校验 release，再验可见性
++"""
++
++from datetime import date, datetime
++
++import pytest
++
++from src.domains.rmb_fx.contracts import (
++    AvailabilityBasis,
++    InstrumentKind,
++    MacroObservation,
++    ObservationStatus,
++    Release,
++    SafeCrossborderMonthly,
++    SafeFxConversionMonthly,
++    Scope,
++)
++from src.domains.rmb_fx.gates import (
++    GateError,
++    check_fx_price_row,
++    check_release,
++    check_safe_conversion_row,
++    check_safe_crossborder_row,
++)
++from src.domains.rmb_fx.versioning import SelectionError, select_as_of, select_one
++
++SHANGHAI = "Asia/Shanghai"
++OCT = date(2026, 10, 1)
++KEYS = ("2026-11-17T00:00:00+08:00", "2026-11-20T00:00:00+08:00")
++
++
++def _release(rid: str, available_at: str, published_at: str | None = None) -> Release:
++    return Release(
++        release_id=rid,
++        source_url=f"https://example.invalid/{rid}",
++        source_vintage=rid,
++        source_timezone=SHANGHAI,
++        availability_basis=AvailabilityBasis.VERIFIED_TIMESTAMP,
++        available_at=datetime.fromisoformat(available_at),
++        fetched_at=datetime.fromisoformat(available_at),
++        raw_uri=f"file://{rid}",
++        raw_sha256=f"sha-{rid}",
++        published_date=date.fromisoformat((published_at or available_at)[:10]),
++        published_at=datetime.fromisoformat(published_at or available_at),
++    )
++
++
++def _datesafe_release() -> Release:
++    """SAFE：只核实到源站日期 2026-11-16，published_at 必须为空。"""
++    return Release(
++        release_id="rel_safe_202610",
++        source_url="https://www.safe.gov.cn/fixture/2026-11-16",
++        source_vintage="v1",
++        source_timezone=SHANGHAI,
++        availability_basis=AvailabilityBasis.VERIFIED_DATE_ONLY,
++        available_at=datetime.fromisoformat("2026-11-17T00:00:00+08:00"),
++        fetched_at=datetime.fromisoformat("2026-11-18T09:12:00+08:00"),
++        raw_uri="file://fixture/safe_202610.xlsx",
++        raw_sha256="sha-safe-202610-v1",
++        published_date=date(2026, 11, 16),
++        published_at=None,
++    )
++
++
++# --------------------------------------------------------------------------- #
++# 1 · select_one：对象类型 + logical_key，先过滤再选版
++# --------------------------------------------------------------------------- #
++def test_select_one_rejects_ambiguous_key_across_object_types():
++    """两类 SAFE 行的 logical_key 可能完全同形，只按 key 定位会取错行。"""
++    release = _release("r1", KEYS[0])
++    crossborder = SafeCrossborderMonthly(
++        period_month=OCT,
++        item="total",
++        currency="all",
++        scope="customer",
++        release_id="r1",
++        income_mn=5133000.0,
++        expenditure_mn=4616000.0,
++        status=ObservationStatus.REPORTED,
++        source_locator="x",
++    )
++    conversion = SafeFxConversionMonthly(
++        period_month=OCT,
++        item="total",
++        scope=Scope.ALL,
++        currency="customer",
++        release_id="r1",
++        settlement_mn=1816200.0,
++        sale_mn=1446500.0,
++        status=ObservationStatus.REPORTED,
++        source_locator="x",
++    )
++    assert crossborder.logical_key() == conversion.logical_key()  # 同形键
++
++    as_of = datetime.fromisoformat(KEYS[1])
++    with pytest.raises(SelectionError) as exc:
++        select_one([crossborder, conversion], {"r1": release}, as_of, crossborder.logical_key())
++    assert exc.value.code == "AMBIGUOUS_LOGICAL_KEY"
++
++    picked = select_one(
++        [crossborder, conversion],
++        {"r1": release},
++        as_of,
++        crossborder.logical_key(),
++        object_name="safe.fx_conversion_monthly",
++    )
++    assert picked is not None
++    assert picked.payload is conversion
++
++
++def test_select_one_filters_before_selection_so_unrelated_conflicts_dont_leak():
++    """先过滤再选版：池中其它类型的冲突版本不应影响目标键的取值。"""
++    rel_a = _release("dup_a", "2026-12-20T10:00:00+08:00")
++    rel_b = _release("dup_b", "2026-12-20T10:00:00+08:00")
++    rel_safe = _release("r_safe", KEYS[0])
++
++    row = SafeCrossborderMonthly(
++        period_month=OCT,
++        item="total",
++        currency="all",
++        scope="non_bank_private",
++        release_id="r_safe",
++        income_mn=5133000.0,
++        expenditure_mn=4616000.0,
++        status=ObservationStatus.REPORTED,
++        source_locator="x",
++    )
++
++    def macro(release_id: str, value: float) -> MacroObservation:
++        return MacroObservation(
++            series_id="cn_cpi_yoy",
++            period_start=OCT,
++            period_end=date(2026, 10, 31),
++            release_id=release_id,
++            status=ObservationStatus.REPORTED,
++            source_locator="x",
++            value=value,
++        )
++
++    pool = [row, macro("dup_a", 2.3), macro("dup_b", 2.4)]
++    releases = {"r_safe": rel_safe, "dup_a": rel_a, "dup_b": rel_b}
++
++    # 同一池整体选版会因宏观重复版本冲突报错
++    with pytest.raises(Exception) as exc:
++        select_as_of(pool, releases, datetime.fromisoformat("2026-12-25T00:00:00+08:00"))
++    assert getattr(exc.value, "code", "") == "VERSION_ORDER_UNVERIFIED"
++
++    # 但按类型+键定位时，冲突对象被先过滤掉
++    picked = select_one(
++        pool,
++        releases,
++        datetime.fromisoformat("2026-12-25T00:00:00+08:00"),
++        row.logical_key(),
++        object_name="safe.crossborder_monthly",
++    )
++    assert picked is not None and picked.payload is row
++
++
++def test_select_one_surfaces_objects_without_logical_key():
++    class NoKey:
++        object_name = "macro.observation"
++
++    release = _release("r1", KEYS[0])
++    with pytest.raises(SelectionError) as exc:
++        select_one([NoKey()], {"r1": release}, datetime.fromisoformat(KEYS[1]), ("x",))
++    assert exc.value.code == "NOT_SELECTABLE"
++
++
++# --------------------------------------------------------------------------- #
++# 2 · FX 非 reported 行不得携带 official_mom_pct
++# --------------------------------------------------------------------------- #
++def _fx_row(status: ObservationStatus, *, official_mom_pct: float | None, value: float | None) -> object:
++    from src.domains.rmb_fx.contracts import FxPriceMonthEnd
++
++    return FxPriceMonthEnd(
++        series_id="cfets_rmb_index",
++        report_month=OCT,
++        release_id="r1",
++        instrument_kind=InstrumentKind.INDEX_LEVEL,
++        observed_date=date(2026, 10, 30),
++        value=value,
++        status=status,
++        source_locator="announcement",
++        official_mom_pct=official_mom_pct,
++    )
++
++
++def test_withdrawn_fx_row_must_not_carry_official_mom():
++    row = _fx_row(ObservationStatus.WITHDRAWN, official_mom_pct=0.55, value=None)
++    with pytest.raises(GateError) as exc:
++        check_fx_price_row(row)
++    assert exc.value.code == "FX_MOM_UNEXPECTED"
++
++
++def test_suppressed_fx_row_must_not_carry_official_mom():
++    row = _fx_row(ObservationStatus.SUPPRESSED, official_mom_pct=-0.12, value=None)
++    with pytest.raises(GateError) as exc:
++        check_fx_price_row(row)
++    assert exc.value.code == "FX_MOM_UNEXPECTED"
++
++
++def test_withdrawn_fx_row_without_mom_passes():
++    check_fx_price_row(_fx_row(ObservationStatus.WITHDRAWN, official_mom_pct=None, value=None))
++
++
++# --------------------------------------------------------------------------- #
++# 3 · SAFE 行级门禁：非法 scope 必须在构造业务键前被拦
++# --------------------------------------------------------------------------- #
++def test_conversion_row_with_illegal_scope_returns_enum_invalid():
++    row = SafeFxConversionMonthly(
++        period_month=OCT,
++        item="total",
++        scope="bogus",  # type: ignore[arg-type]
++        currency="all",
++        release_id="r1",
++        settlement_mn=1816200.0,
++        sale_mn=1446500.0,
++        status=ObservationStatus.REPORTED,
++        source_locator="x",
++    )
++    with pytest.raises(GateError) as exc:
++        check_safe_conversion_row(row)
++    assert exc.value.code == "ENUM_INVALID"
++
++    # 直接取键也不能是 AttributeError
++    with pytest.raises(ValueError) as key_exc:
++        row.business_key()
++    assert not isinstance(key_exc.value, AttributeError)
++    assert "scope" in str(key_exc.value)
++
++
++def test_conversion_row_single_side_missing_is_still_rejected():
++    row = SafeFxConversionMonthly(
++        period_month=OCT,
++        item="total",
++        scope=Scope.CUSTOMER,
++        currency="all",
++        release_id="r1",
++        settlement_mn=1680000.0,
++        sale_mn=None,
++        status=ObservationStatus.REPORTED,
++        source_locator="x",
++    )
++    with pytest.raises(GateError) as exc:
++        check_safe_conversion_row(row)
++    assert exc.value.code == "INCONSISTENT_PAIR"
++
++
++def test_legal_conversion_row_passes_and_key_is_built():
++    row = SafeFxConversionMonthly(
++        period_month=OCT,
++        item="total",
++        scope=Scope.ALL,
++        currency="all",
++        release_id="r1",
++        settlement_mn=1816200.0,
++        sale_mn=1446500.0,
++        status=ObservationStatus.REPORTED,
++        source_locator="x",
++    )
++    assert check_safe_conversion_row(row) is row
++    assert row.business_key()[2] == "all"
++    assert row.net_mn() == 369700.0
++
++
++def test_crossborder_row_requires_non_empty_scope_and_item():
++    row = SafeCrossborderMonthly(
++        period_month=OCT,
++        item="total",
++        currency="all",
++        scope="",
++        release_id="r1",
++        income_mn=5133000.0,
++        expenditure_mn=4616000.0,
++        status=ObservationStatus.REPORTED,
++        source_locator="x",
++    )
++    with pytest.raises(GateError) as exc:
++        check_safe_crossborder_row(row)
++    assert exc.value.code == "FIELD_INVALID"
++
++
++# --------------------------------------------------------------------------- #
++# 4 · SAFE 日期边界：只填 published_date，先校验 release 再验可见性
++# --------------------------------------------------------------------------- #
++def test_safe_boundary_fixture_has_no_published_at():
++    rel = _datesafe_release()
++    assert rel.published_at is None
++    assert rel.published_date == date(2026, 11, 16)
++    assert check_release(rel) is rel  # 先过发布门禁
++
++    row = SafeCrossborderMonthly(
++        period_month=OCT,
++        item="total",
++        currency="all",
++        scope="non_bank_private",
++        release_id="rel_safe_202610",
++        income_mn=5133000.0,
++        expenditure_mn=4616000.0,
++        status=ObservationStatus.REPORTED,
++        source_locator="x",
++    )
++    before = datetime.fromisoformat("2026-11-16T18:00:00+08:00")
++    after = datetime.fromisoformat("2026-11-17T00:00:00+08:00")
++
++    assert select_as_of([row], {"rel_safe_202610": rel}, before) == []
++    assert len(select_as_of([row], {"rel_safe_202610": rel}, after)) == 1
+diff --git a/tests/test_rmb_fx_selection.py b/tests/test_rmb_fx_selection.py
+index 4985957..61e3c1f 100644
+--- a/tests/test_rmb_fx_selection.py
++++ b/tests/test_rmb_fx_selection.py
+@@ -23,6 +23,7 @@ from src.domains.rmb_fx.versioning import (
+     VersionOrderUnverified,
+     select_as_of,
+ )
++from src.domains.rmb_fx.gates import check_release
+ 
+ SHANGHAI = "Asia/Shanghai"
+ OCT = date(2026, 10, 1)
+@@ -85,13 +86,22 @@ def _conversion(release_id: str, scope: Scope, *, settlement: float, sale: float
+ # 真实 SAFE 行通过发布边界测试（仅核实日期的发布 → 次日零点可见）
+ # --------------------------------------------------------------------------- #
+ def test_real_safe_crossborder_row_respects_publication_boundary():
+-    rel = _release(
+-        "rel_safe_202610",
+-        basis=AvailabilityBasis.VERIFIED_DATE_ONLY,
+-        available_at="2026-11-17T00:00:00+08:00",
+-        published_at="2026-11-16T00:00:00+08:00",
+-        fetched_at="2026-11-18T09:12:00+08:00",
++    # 只核实到源站日期：published_date 填，published_at 必须为空
++    rel = Release(
++        release_id="rel_safe_202610",
++        source_url="https://www.safe.gov.cn/fixture/2026-11-16",
++        source_vintage="v1",
++        source_timezone=SHANGHAI,
++        availability_basis=AvailabilityBasis.VERIFIED_DATE_ONLY,
++        available_at=datetime.fromisoformat("2026-11-17T00:00:00+08:00"),
++        fetched_at=datetime.fromisoformat("2026-11-18T09:12:00+08:00"),
++        raw_uri="file://fixture/safe_202610.xlsx",
++        raw_sha256="sha-safe-202610-v1",
++        published_date=date(2026, 11, 16),
++        published_at=None,
+     )
++    assert rel.published_at is None
++    assert check_release(rel) is rel  # 先过发布门禁
+     row = _crossborder("rel_safe_202610", income=5133000.0, expenditure=4616000.0)
+ 
+     before = datetime.fromisoformat("2026-11-16T18:00:00+08:00")
+-- 
+2.43.0
+

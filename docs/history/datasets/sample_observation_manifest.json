@@ -1,0 +1,23 @@
+{
+  "batch_id": "obs-20261210",
+  "business_keys": [
+    "('cn_cpi_yoy', datetime.date(2026, 10, 1), datetime.date(2026, 10, 31), 'rel_cpi_v1')",
+    "('cn_cpi_yoy', datetime.date(2026, 10, 1), datetime.date(2026, 10, 31), 'rel_cpi_v2_revised')"
+  ],
+  "data_file": "rows.parquet",
+  "data_sha256": "39544bb3c6b8fbd70a3030fa0abbc515f97923b51dab3c6b065e11fbc47ff866",
+  "dataset": "macro.observation",
+  "format": "parquet",
+  "note": "parquet batch candidate; manifest is the only read entry",
+  "object_name": "macro.observation",
+  "published_at": "2026-12-10T09:05:00+08:00",
+  "release_batches": [
+    {
+      "batch_id": "release-20261210",
+      "dataset": "core.release",
+      "manifest_sha256": "47b78e5c7573e1a21dbc67fa0fdc820db38f5eace642691199d13a1227114d24"
+    }
+  ],
+  "row_count": 2,
+  "schema_version": "v1"
+}

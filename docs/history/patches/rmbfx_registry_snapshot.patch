@@ -1,0 +1,168 @@
+From c76d184438fe3ccb2922fa85946aeea2a89c2949 Mon Sep 17 00:00:00 2001
+From: hermes <hermes@local>
+Date: Thu, 10 Dec 2026 23:18:19 +0800
+Subject: [PATCH] =?UTF-8?q?fix(rmb=5Ffx):=20=E7=99=BB=E8=AE=B0=E5=BF=AB?=
+ =?UTF-8?q?=E7=85=A7=E5=9C=A8=E5=86=99=E5=BA=93=E5=89=8D=E7=BB=91=E5=AE=9A?=
+ =?UTF-8?q?=EF=BC=8CCOMMIT=20=E5=90=8E=E5=8F=AA=E8=B5=8B=E5=80=BC?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- 原实现 COMMIT 之后用 _registry_for() 重新读清单并重算哈希：一旦此处失败，
+  表已提交、登记却仍是旧的；且提交阶段仍在访问清单
+- 改为加载校验完成后、BEGIN 之前构造 snapshot（路径输入取已加载清单的 dataset/batch_id
+  + 当时清单字节哈希；登记输入直接用已校验的 BatchRef），COMMIT 成功后仅 self._registry = snapshot
+- 删除 _registry_for（提交后再读清单的入口）
+
+测试 +2：
+- 错身份与写后失败后，旧查询结果、表清单、登记快照三者均不变
+- 成功路径在提交阶段（after_insert 置位后）不再调用 read_manifest/_manifest_sha，
+  提交后查询也不触发清单访问；同一条测试在旧版 view.py 上失败（负向对照）
+---
+ src/domains/rmb_fx/view.py | 17 +++++---
+ tests/test_rmb_fx_view.py  | 87 ++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 97 insertions(+), 7 deletions(-)
+
+diff --git a/src/domains/rmb_fx/view.py b/src/domains/rmb_fx/view.py
+index 424e58a..55309bc 100644
+--- a/src/domains/rmb_fx/view.py
++++ b/src/domains/rmb_fx/view.py
+@@ -139,6 +139,15 @@ class ViewStore:
+         loaded = [self._load_one(d) for d in dirs]  # 任一批坏 → 整次失败，库未动
+         obs_values, rel_values = self._merge(loaded)
+ 
++        # 写库前就把登记快照绑定到本次实际加载的输入（此后不再读清单、不再算哈希）
++        if isinstance(batches[0], BatchRef):
++            snapshot = tuple(batches)
++        else:
++            snapshot = tuple(
++                BatchRef(lb.manifest.dataset, lb.manifest.batch_id, _manifest_sha(Path(d)))
++                for d, lb in zip(dirs, loaded)
++            )
++
+         self._conn.execute("BEGIN TRANSACTION")
+         try:
+             self._conn.execute("CREATE TABLE obs_new AS SELECT * FROM obs WHERE 1=0")
+@@ -163,7 +172,7 @@ class ViewStore:
+             self._conn.execute("ROLLBACK")
+             raise
+ 
+-        self._registry = tuple(self._registry_for(dirs))
++        self._registry = snapshot  # COMMIT 成功后只赋值
+         return len(obs_values)
+ 
+     def _resolve_dirs(
+@@ -200,12 +209,6 @@ class ViewStore:
+             )
+         return loaded
+ 
+-    def _registry_for(self, dirs: Sequence[Path]) -> list[BatchRef]:
+-        return [
+-            BatchRef(m.dataset, m.batch_id, _manifest_sha(Path(d)))
+-            for d, m in ((Path(d), read_manifest(d)) for d in dirs)
+-        ]
+-
+     def _merge(self, loaded: Sequence[LoadedBatch]) -> tuple[list[list], dict[str, list]]:
+         obs: dict[tuple, list] = {}
+         seen_payloads: dict[tuple, tuple] = {}
+diff --git a/tests/test_rmb_fx_view.py b/tests/test_rmb_fx_view.py
+index 4eaed53..9984bdd 100644
+--- a/tests/test_rmb_fx_view.py
++++ b/tests/test_rmb_fx_view.py
+@@ -422,6 +422,93 @@ def test_same_version_key_different_payload_rejected_in_both_orders(tmp_path):
+         assert store.count() == {"obs": 0, "release": 0}
+ 
+ 
++# --------------------------------------------------------------------------- #
++# 8 · 登记快照绑定提交（错身份 / 写后失败 / 提交后不访问清单）
++# --------------------------------------------------------------------------- #
++def test_registry_and_tables_unchanged_after_error_paths(tmp_path):
++    out = tmp_path / "store"
++    dirs = build_three_vintages(out)
++
++    store = ViewStore()
++    store.load(dirs)
++    before_registry = store.registry
++    before_counts = store.count()
++    before_tables = store.table_names()
++    before_rows = store.select_as_of(datetime(2026, 12, 10, tzinfo=CST))
++    assert len(before_registry) == 3
++
++    # 错身份：登记、表、查询结果都不得变
++    swapped = (
++        BatchRef(before_registry[0].dataset, before_registry[1].batch_id,
++                 before_registry[0].manifest_sha256),
++        BatchRef(before_registry[1].dataset, before_registry[0].batch_id,
++                 before_registry[1].manifest_sha256),
++        before_registry[2],
++    )
++    with pytest.raises(ViewError) as exc:
++        store.load(swapped, batch_dirs=dirs)
++    assert exc.value.code == "REGISTRY_IDENTITY_MISMATCH"
++    assert store.registry == before_registry
++    assert store.count() == before_counts
++    assert store.table_names() == before_tables
++    assert store.select_as_of(datetime(2026, 12, 10, tzinfo=CST)) == before_rows
++
++    # 写后失败：登记同样不得变
++    def boom():
++        raise RuntimeError("写库之后、提交之前失败")
++
++    with pytest.raises(RuntimeError):
++        store.load(dirs, after_insert=boom)
++    assert store.registry == before_registry
++    assert store.count() == before_counts
++    assert store.table_names() == before_tables
++    assert store.select_as_of(datetime(2026, 12, 10, tzinfo=CST)) == before_rows
++
++
++def test_success_path_does_not_read_manifests_after_writes(tmp_path, monkeypatch):
++    import src.domains.rmb_fx.view as view_mod
++
++    out = tmp_path / "store"
++    dirs = build_three_vintages(out)
++    refs = register_batches(dirs)
++
++    calls: list[tuple[str, bool]] = []
++    post_write = {"flag": False}
++    orig_read, orig_sha = view_mod.read_manifest, view_mod._manifest_sha
++
++    def wrapped_read(*args, **kwargs):
++        calls.append(("read_manifest", post_write["flag"]))
++        return orig_read(*args, **kwargs)
++
++    def wrapped_sha(*args, **kwargs):
++        calls.append(("_manifest_sha", post_write["flag"]))
++        return orig_sha(*args, **kwargs)
++
++    monkeypatch.setattr(view_mod, "read_manifest", wrapped_read)
++    monkeypatch.setattr(view_mod, "_manifest_sha", wrapped_sha)
++
++    def mark():
++        post_write["flag"] = True  # 事务已开始、两表都已写入
++
++    path_store = ViewStore()
++    path_store.load(dirs, after_insert=mark)
++    assert len(path_store.registry) == 3
++    assert [c for c in calls if c[1]] == [], "提交阶段仍在读清单/算哈希（路径输入）"
++
++    calls.clear()
++    post_write["flag"] = False
++    ref_store = ViewStore()
++    ref_store.load(refs, batch_dirs=dirs, after_insert=mark)
++    assert ref_store.registry == refs
++    assert [c for c in calls if c[1]] == [], "提交阶段仍在读清单/算哈希（登记输入）"
++
++    # 提交后再查，也不触发清单访问
++    calls.clear()
++    ref_store.select_as_of(datetime(2026, 12, 10, tzinfo=CST))
++    ref_store.count()
++    assert calls == []
++
++
+ # --------------------------------------------------------------------------- #
+ # 5 · 事务内回滚（事务已开始、已有写入之后失败）
+ # --------------------------------------------------------------------------- #
+-- 
+2.43.0
+

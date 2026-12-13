@@ -1,0 +1,16 @@
+{
+  "batch_id": "batch-202610-conv",
+  "business_keys": [
+    "(datetime.date(2026, 10, 1), 'total', 'all', 'all', 'rel_safe_202610')",
+    "(datetime.date(2026, 10, 1), 'total', 'customer', 'all', 'rel_safe_202610')"
+  ],
+  "data_file": "rows.parquet",
+  "data_sha256": "51e7e1875aa208c32016f6223a6d4d79dd02123e43f0a43718aab747580b03a3",
+  "dataset": "safe.fx_conversion_monthly",
+  "format": "parquet",
+  "note": "parquet batch candidate; manifest is the only read entry",
+  "object_name": "safe.fx_conversion_monthly",
+  "published_at": "2026-12-10T13:58:49.642887+00:00",
+  "row_count": 2,
+  "schema_version": "v1"
+}

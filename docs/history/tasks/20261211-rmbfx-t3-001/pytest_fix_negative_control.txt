@@ -1,0 +1,80 @@
+FF                                                                       [100%]
+=================================== FAILURES ===================================
+_ test_flash_report_blocks_cleanly_on_single_row_basis_mismatch_and_ambiguous __
+
+tmp_path = PosixPath('/tmp/pytest-of-app/pytest-0/test_flash_report_blocks_clean0')
+
+    def test_flash_report_blocks_cleanly_on_single_row_basis_mismatch_and_ambiguous(tmp_path):
+        """单行口径不匹配或同刻歧义时，flash_report 必须正常返回 blocked，不在来源汇总处崩溃。"""
+        at = datetime(2026, 11, 10, tzinfo=CST)
+    
+        # (a) 10 月行带离岸口径 → FX_BASIS_MISMATCH
+        out_a = tmp_path / "a"
+        cal_a = calendar_two_months(out_a)
+        bad = publish_fx(out_a, rid="rel_bad_tb", available_at=datetime(2026, 11, 2, 9, 30, tzinfo=CST),
+                         rows=[(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30),
+                                7.0700, "reported", QuoteDirection.CNY_PER_USD, "17:00 HKT closing", None)])
+        store_a = FxStore()
+        store_a.load([cal_a, bad])
+>       flash_a = store_a.flash_report([USDCNY], OCT, as_of=at)   # 不得抛异常
+                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_rmb_fx_fx_monthly.py:784: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+src/domains/rmb_fx/fx_monthly.py:602: in flash_report
+    provenance = self.provenance_table(list(series_ids), [base_start, curr_start], as_of=as_of)
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+src/domains/rmb_fx/fx_monthly.py:462: in provenance_table
+    got = self.get(sid, month, as_of=as_of)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+src/domains/rmb_fx/fx_monthly.py:397: in get
+    _validate_series_basis(rule, row)
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+rule = SeriesRule(series_id='fx.usd_cny', instrument_kind='bilateral_rate', calendar_version='cal-cny-2026', closing_basis='CFETS 银行间 16:30 收盘价', closes_at='16:30 Asia/Shanghai (UTC+08:00)', time_basis='16:30 CST closing')
+row = {'available_at_iso': '2026-11-02T09:30:00+08:00', 'instrument_kind': 'bilateral_rate', 'observed_date': datetime.date(2026, 10, 30), 'official_mom_pct': None, ...}
+
+    def _validate_series_basis(rule: SeriesRule, row: Mapping[str, Any]) -> None:
+        """选中行必须符合该序列登记的口径；不一致即 FX_BASIS_MISMATCH（不改写、不倒数）。"""
+        if row["instrument_kind"] != rule.instrument_kind:
+            raise ViewError(
+                CODE_FX_BASIS_MISMATCH,
+                f"{rule.series_id}: 行类型 {row['instrument_kind']!r} 与登记口径 "
+                f"{rule.instrument_kind!r} 不一致",
+            )
+        if rule.instrument_kind == "bilateral_rate":
+            if row["quote_direction"] not in ("cny_per_usd", "usd_per_cny"):
+                raise ViewError(
+                    CODE_FX_BASIS_MISMATCH,
+                    f"{rule.series_id}: 双边汇率报价方向 {row['quote_direction']!r} 非法",
+                )
+            if row["time_basis"] != rule.time_basis:
+>               raise ViewError(
+                    CODE_FX_BASIS_MISMATCH,
+                    f"{rule.series_id}: 取价口径 {row['time_basis']!r} 与登记口径 "
+                    f"{rule.time_basis!r} 不一致",
+E                   src.domains.rmb_fx.view.ViewError: FX_BASIS_MISMATCH: fx.usd_cny: 取价口径 '17:00 HKT closing' 与登记口径 '16:30 CST closing' 不一致
+
+src/domains/rmb_fx/fx_monthly.py:658: ViewError
+_____________ test_exports_and_non_first_day_base_month_normalized _____________
+
+tmp_path = PosixPath('/tmp/pytest-of-app/pytest-0/test_exports_and_non_first_day0')
+
+    def test_exports_and_non_first_day_base_month_normalized(tmp_path):
+        """__all__ 导出齐全；base_month 传非月初日期须归一化为月初。"""
+        from src.domains.rmb_fx import fx_monthly as mod
+    
+        for name in ("classify_provenance", "check_fx_comparable",
+                     "CODE_CALENDAR_UNCOVERED", "CODE_OBSERVATION_MISSING", "CODE_FX_BASIS_MISMATCH",
+                     "CODE_BASE_OBSERVATION_MISSING", "CODE_OBSERVATION_WITHDRAWN",
+                     "CODE_OBSERVATION_SUPPRESSED", "CODE_BASE_VALUE_ZERO", "CODE_FLASH_BLOCKED"):
+>           assert name in mod.__all__, f"{name} 未导出"
+E           AssertionError: classify_provenance 未导出
+E           assert 'classify_provenance' in ['CFETS', 'CODE_CALENDAR_UNCOVERED', 'CODE_FX_BASIS_MISMATCH', 'CODE_OBSERVATION_MISSING', 'FxStore', 'RULES', ...]
+E            +  where ['CFETS', 'CODE_CALENDAR_UNCOVERED', 'CODE_FX_BASIS_MISMATCH', 'CODE_OBSERVATION_MISSING', 'FxStore', 'RULES', ...] = <module 'src.domains.rmb_fx.fx_monthly' from '/workspace/src/domains/rmb_fx/fx_monthly.py'>.__all__
+
+tests/test_rmb_fx_fx_monthly.py:818: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_rmb_fx_fx_monthly.py::test_flash_report_blocks_cleanly_on_single_row_basis_mismatch_and_ambiguous
+FAILED tests/test_rmb_fx_fx_monthly.py::test_exports_and_non_first_day_base_month_normalized
+2 failed, 21 deselected in 0.68s

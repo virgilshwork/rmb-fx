@@ -1,0 +1,1 @@
+{"task":"20261211-hydrogen-probe-001","state":"done","plan_sha256":"c9deb9e03640838044d4e70d19db1324ba6e2c57452fb69a05b26ffd53b0b225","started_at":"2026-12-11T21:50:16+08:00","finished_at":"2026-12-11T21:50:16+08:00","steps":{"P1":"pass","P2":"pass"},"blocker":null,"note":"plan written as operator, not agentloop"}

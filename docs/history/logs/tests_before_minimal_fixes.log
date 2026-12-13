@@ -1,0 +1,16 @@
+
+==================================== ERRORS ====================================
+______________ ERROR collecting tests/test_rmb_fx_batch1_fixes.py ______________
+ImportError while importing test module '/work/tests/test_rmb_fx_batch1_fixes.py'.
+Hint: make sure your test modules/packages have valid Python names.
+Traceback:
+/usr/local/lib/python3.12/importlib/__init__.py:90: in import_module
+    return _bootstrap._gcd_import(name[level:], package, level)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/test_rmb_fx_batch1_fixes.py:23: in <module>
+    from src.domains.rmb_fx.gates import (
+E   ImportError: cannot import name 'check_safe_conversion_row' from 'src.domains.rmb_fx.gates' (/work/src/domains/rmb_fx/gates.py)
+=========================== short test summary info ============================
+ERROR tests/test_rmb_fx_batch1_fixes.py
+!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!
+1 error in 0.16s

@@ -1,0 +1,808 @@
+[
+ {
+  "name": "analyze_research_alert",
+  "description": "Classify failures from a completed research run into alerts.\n\nReads the bundle artifact under research-runs/<ticker>/<run_id>/ and\nreturns {overall_status, alert_count, high_count, alerts[]} where eac",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "ticker": {
+     "type": "string"
+    },
+    "run_id": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "ticker",
+    "run_id"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "name": "archive_research_note_tool",
+  "description": "Generate + archive a markdown research note for a ticker.\n\nLoads the canonical quarterly financials, renders a human-readable\nnote (recent 8 quarters table, YoY growth, screens hits) and writes\nit to ",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "ticker": {
+     "type": "string"
+    },
+    "cik": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    }
+   },
+   "required": [
+    "ticker"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "name": "build_research_bundle",
+  "description": "Run the full research pipeline in one call for US or A-share tickers.\n\nmarket: \"auto\" (6-digit A-share code -> CN, else US), \"US\", or \"CN\".\n\nUS chain: US daily bars -> SEC companyfacts fetch/archive -",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "ticker": {
+     "type": "string"
+    },
+    "cik": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "market": {
+     "default": "auto",
+     "type": "string"
+    },
+    "period": {
+     "default": "1y",
+     "type": "string"
+    },
+    "interval": {
+     "default": "1d",
+     "type": "string"
+    },
+    "cn_limit": {
+     "default": 320,
+     "type": "integer"
+    },
+    "announcement_window_days": {
+     "default": 400,
+     "type": "integer"
+    },
+    "run_id": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "reported_ttm_fcf": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "forward_pe": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    }
+   },
+   "required": [
+    "ticker"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "name": "calculate_ttm_cashflow_for_ticker",
+  "description": "Calculate TTM CFO, capex, and FCF from canonical quarterly financials.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "ticker": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "ticker"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "name": "cn_pdf_crosscheck",
+  "description": "Cross-check canonical CN financials against the annual report PDF.\n\nLocates the annual report on cninfo, downloads it, extracts key metrics\nfrom the text layer with pymupdf, and compares against the E",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "ticker": {
+     "type": "string"
+    },
+    "year": {
+     "type": "integer"
+    },
+    "tolerance": {
+     "default": 0.001,
+     "type": "number"
+    }
+   },
+   "required": [
+    "ticker",
+    "year"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "name": "get_facts_package",
+  "description": "Create a read-only facts package from canonical datasets.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "ticker": {
+     "type": "string"
+    },
+    "run_id": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "ticker",
+    "run_id"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "name": "get_reit_ffo_tool",
+  "description": "Extract FFO/AFFO from a REIT's latest 10-K filing HTML.\n\nFFO/AFFO are non-GAAP metrics disclosed in the 10-K's Non-GAAP\nFinancial Measures section (not in XBRL). Returns {ticker, filing,\nfiled, status",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "ticker": {
+     "type": "string"
+    },
+    "cik": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    }
+   },
+   "required": [
+    "ticker"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "name": "governance_snapshot",
+  "description": "Metric dictionary + ticker->CIK registry snapshot.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {},
+   "type": "object"
+  }
+ },
+ {
+  "name": "ingest_cn_daily_bars",
+  "description": "Fetch and archive A-share forward-adjusted daily OHLCV data.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "symbol": {
+     "type": "string"
+    },
+    "start": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "end": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "limit": {
+     "default": 320,
+     "type": "integer"
+    }
+   },
+   "required": [
+    "symbol"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "name": "ingest_hk_financials_tool",
+  "description": "Ingest HK financials from Eastmoney datacenter (main indicators).\n\nticker format: 5-digit code + .HK (e.g. '00700.HK'). Fetches 10 years\nof revenue / net profit / cash-flow / shares / market-cap and w",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "ticker": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "ticker"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "name": "ingest_sec_company_facts",
+  "description": "Fetch SEC companyfacts JSON and archive the raw response.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "cik": {
+     "type": "string"
+    },
+    "ticker": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "cik",
+    "ticker"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "name": "ingest_sec_submissions",
+  "description": "Fetch SEC submission history JSON and archive the raw response.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "cik": {
+     "type": "string"
+    },
+    "ticker": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "cik",
+    "ticker"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "name": "ingest_us_daily_bars",
+  "description": "Fetch and archive US-listed daily OHLCV data from Yahoo Finance.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "ticker": {
+     "type": "string"
+    },
+    "period": {
+     "default": "1y",
+     "type": "string"
+    },
+    "interval": {
+     "default": "1d",
+     "type": "string"
+    }
+   },
+   "required": [
+    "ticker"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "name": "list_screens_tool",
+  "description": "List available stock screens with descriptions and defaults.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {},
+   "type": "object"
+  }
+ },
+ {
+  "name": "metric_dictionary",
+  "description": "Canonical metric dictionary: label/unit/basis/source per metric.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {},
+   "type": "object"
+  }
+ },
+ {
+  "name": "normalize_sec_companyfacts",
+  "description": "Convert one archived SEC Company Facts response into canonical US quarterly\nfinancials. Only accepts immutable Raw archives under the ticker's SEC\ncompanyfacts directory.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "ticker": {
+     "type": "string"
+    },
+    "source_raw_path": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "ticker",
+    "source_raw_path"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "name": "persist_alert_tool",
+  "description": "Persist a finance-data alert report to disk for notification.\n\nBuilds an alert report from the latest research run (or a raw error\nstring) and writes it to /data/alerts/<ticker>/. The Hermes watchdog\n",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "ticker": {
+     "type": "string"
+    },
+    "error": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "run_id": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    }
+   },
+   "required": [
+    "ticker"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "name": "quality_report",
+  "description": "One-shot data-quality snapshot for a ticker.\n\nChecks canonical schema version, flags revenue/CFO anomalies (quarterly\nswings >10x or non-positive after positive), and reports update time.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "ticker": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "ticker"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "name": "refresh_cn_financials_tool",
+  "description": "Refresh A-share financials only when stale (disclosure-window aware).\n\nChecks the canonical data against the A-share disclosure calendar\n(annual Apr 30 / Q1 Apr 30 / H1 Aug 31 / Q3 Oct 31) and re-runs",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "ticker": {
+     "type": "string"
+    },
+    "force": {
+     "default": false,
+     "type": "boolean"
+    },
+    "cn_limit": {
+     "default": 120,
+     "type": "integer"
+    },
+    "run_id": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "fingerprint_mode": {
+     "default": false,
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "ticker"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "name": "resolve_ticker_cik",
+  "description": "Resolve a US ticker to its SEC CIK via the curated map.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "ticker": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "ticker"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "name": "rollback_canonical_tool",
+  "description": "Roll a canonical dataset back to its previous committed version.\n\nThe current (suspected bad) version is quarantined to .bad and the\n.prev version is promoted to live. Use after a BLOCKed refresh that",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "ticker": {
+     "type": "string"
+    },
+    "name": {
+     "default": "quarterly_financials",
+     "type": "string"
+    }
+   },
+   "required": [
+    "ticker"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "name": "run_screen_tool",
+  "description": "Run a stock screen over the warehouse.\n\nAvailable screens: high_growth (营收增速 YoY), high_margin (净利率),\nhigh_cashflow (CFO/营收), low_debt (负债强度), quality (组合).\nOptional threshold overrides the screen def",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "name": {
+     "type": "string"
+    },
+    "threshold": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    }
+   },
+   "required": [
+    "name"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "name": "search_cn_announcements",
+  "description": "Search cninfo (Juchao) A-share filings and archive the raw response.\n\ncategory examples: category_ndbg_szsh; (annual), category_bndbg_szsh;\n(semi-annual), category_yjdbg_szsh; (Q1), category_sjdbg_szs",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "symbol": {
+     "type": "string"
+    },
+    "start_date": {
+     "type": "string"
+    },
+    "end_date": {
+     "type": "string"
+    },
+    "category": {
+     "default": "category_ndbg_szsh;",
+     "type": "string"
+    },
+    "page_num": {
+     "default": 1,
+     "type": "integer"
+    },
+    "page_size": {
+     "default": 30,
+     "type": "integer"
+    }
+   },
+   "required": [
+    "symbol",
+    "start_date",
+    "end_date"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "name": "short_interest_alerts",
+  "description": "Evaluate short interest alert rules and persist events.\n\nRules come from config/short_interest.yaml (alert_rules). Triggered\nevents are written to data/alerts/short_interest/<ticker>/ and mirrored\nint",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "ticker": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "ticker"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "name": "short_interest_fetch",
+  "description": "Fetch and archive short interest for a ticker (canonical pipeline).\n\nFetches bi-monthly short interest history (Nasdaq by default), archives\nthe raw response under data/raw/short_interest/, normalizes",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "ticker": {
+     "type": "string"
+    },
+    "provider": {
+     "default": "nasdaq",
+     "type": "string"
+    }
+   },
+   "required": [
+    "ticker"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "name": "short_interest_ingest",
+  "description": "Ingest canonical short interest snapshots into the DuckDB warehouse.\n\nCreates short_interest_snapshot / short_interest_metrics /\nshort_interest_alert_event tables (idempotent) and upserts rows with\nde",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "ticker": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "ticker"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "name": "short_interest_query",
+  "description": "Query short interest snapshots from the DuckDB warehouse (read-only).\n\nReturns the most recent settlement-date rows for the ticker.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "ticker": {
+     "type": "string"
+    },
+    "limit": {
+     "default": 10,
+     "type": "integer"
+    }
+   },
+   "required": [
+    "ticker"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "name": "validate_research_data",
+  "description": "Run hard research-data gates; BLOCK means no rating may be issued.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "ticker": {
+     "type": "string"
+    },
+    "reported_ttm_fcf": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "forward_pe": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "consensus_eps_source": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "run_id": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    }
+   },
+   "required": [
+    "ticker"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "name": "valuation_tool",
+  "description": "Compute valuation multiples for a ticker.\n\nCombines latest price + shares (Tencent qt for CN, Yahoo 1d for US)\nwith TTM canonical metrics. Returns market_cap, PE, PS, P/FCF and\nEV/EBITDA(approx). mark",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "ticker": {
+     "type": "string"
+    },
+    "market": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    }
+   },
+   "required": [
+    "ticker"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "name": "warehouse_ingest",
+  "description": "Ingest canonical quarterly financials into the DuckDB warehouse.\n\nticker=None ingests all tickers with canonical data. Upsert by\n(ticker, period_end) - idempotent, safe to re-run after a refresh.",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "ticker": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    }
+   },
+   "type": "object"
+  }
+ },
+ {
+  "name": "warehouse_query",
+  "description": "Run a read-only SQL SELECT against the DuckDB warehouse.\n\nOnly SELECT queries are allowed (writes are rejected). The\nquarterly_financials table has one row per (ticker, period_end) with\nmetric columns",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "sql": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "sql"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "name": "warehouse_ratios",
+  "description": "Query financial ratios for one or all tickers.\n\nReturns rows with ratio columns derived from the warehouse:\nnet_margin, cash_conversion (CFO/revenue), capex_intensity,\ninventory_intensity, receivables",
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "ticker": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "period_end": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    }
+   },
+   "type": "object"
+  }
+ }
+]

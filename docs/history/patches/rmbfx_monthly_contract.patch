@@ -1,0 +1,393 @@
+From 9a20d5ebcec9c3d1235f5584f063377ed4e288b7 Mon Sep 17 00:00:00 2001
+From: hermes <hermes@local>
+Date: Fri, 11 Dec 2026 00:06:07 +0800
+Subject: [PATCH] =?UTF-8?q?feat(rmb=5Ffx):=20=E6=9C=88=E6=8A=A5=E6=95=B0?=
+ =?UTF-8?q?=E6=8D=AE=E5=A5=91=E7=BA=A6=EF=BC=88macro.observation=EF=BC=8C?=
+ =?UTF-8?q?=E9=9A=94=E7=A6=BB=E9=AA=8C=E6=94=B6=EF=BC=89?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- monthly.py：month_window() 给出报告月份的自然月边界与月末截止时刻
+  23:59:59.999999（UTC+08:00 固定偏移，无夏令时；边界包含 available_at <= as_of）
+- MonthlyReport.get(series, month)：按 release.available_at 选版，
+  三态分开报 value / withdrawn / missing；撤回 value 恒 None 不复活旧值；
+  目标期间无可见版本 → missing，不借其他期间补值
+- 只读已加载视图，不访问批次目录、不自动发现批次
+
+测试 +8：期间口径、截止前、恰好截止、截止后修订不覆盖、
+仅有截止后版本→缺数、撤回 NULL、截止后才撤回仍见旧值、缺数不借他期
+---
+ src/domains/rmb_fx/monthly.py | 146 ++++++++++++++++++++++++
+ tests/test_rmb_fx_monthly.py  | 206 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 352 insertions(+)
+ create mode 100644 src/domains/rmb_fx/monthly.py
+ create mode 100644 tests/test_rmb_fx_monthly.py
+
+diff --git a/src/domains/rmb_fx/monthly.py b/src/domains/rmb_fx/monthly.py
+new file mode 100644
+index 0000000..941031b
+--- /dev/null
++++ b/src/domains/rmb_fx/monthly.py
+@@ -0,0 +1,146 @@
++"""月报数据契约（隔离验收用）：月份与 as_of 分离，按 release.available_at 取可见值。
++
++口径
++- 报告月份：`month` 的自然月（period_start = 月初，period_end = 月末）。
++- 截止时刻 as_of：月末最后一天 23:59:59.999999，时区固定 UTC+08:00（Asia/Shanghai 无夏令时），
++  **边界包含**（available_at <= as_of 才可见）。
++- 选版依据是 release.available_at；批次 published_at 不参与。
++- 结果三态分开报：value / withdrawn / missing。
++  * withdrawn：截止时刻可见的最新版本已撤回 → value = None，不复活旧值；
++  * missing：目标期间在截止时刻没有任何可见版本 → 不借其他期间补值、不回退到更早期间。
++"""
++
++from __future__ import annotations
++
++from dataclasses import dataclass
++from datetime import date, datetime, timedelta, timezone
++from typing import Any
++
++from src.domains.rmb_fx.view import ViewStore
++
++#: 固定 UTC+8（Asia/Shanghai 无夏令时，避免依赖镜像内 tzdata）
++TZ = timezone(timedelta(hours=8), "UTC+08:00")
++TZ_LABEL = "UTC+08:00 (Asia/Shanghai, no DST)"
++
++STATE_VALUE = "value"
++STATE_WITHDRAWN = "withdrawn"
++STATE_MISSING = "missing"
++
++
++@dataclass(frozen=True)
++class MonthWindow:
++    month: date
++    period_start: date
++    period_end: date
++    cutoff: datetime
++    cutoff_inclusive: bool = True
++
++    def to_json(self) -> dict[str, Any]:
++        return {
++            "month": self.month.isoformat(),
++            "period_start": self.period_start.isoformat(),
++            "period_end": self.period_end.isoformat(),
++            "as_of": self.cutoff.isoformat(),
++            "timezone": TZ_LABEL,
++            "cutoff_inclusive": self.cutoff_inclusive,
++        }
++
++
++def month_window(month: date) -> MonthWindow:
++    """报告月份 → 期间边界与月末截止时刻（含边界）。"""
++    first = month.replace(day=1)
++    next_first = (first + timedelta(days=32)).replace(day=1)
++    last = next_first - timedelta(days=1)
++    cutoff = datetime(last.year, last.month, last.day, 23, 59, 59, 999999, tzinfo=TZ)
++    return MonthWindow(month=first, period_start=first, period_end=last, cutoff=cutoff)
++
++
++@dataclass(frozen=True)
++class MonthlyValue:
++    series_id: str
++    month: date
++    as_of: datetime
++    state: str
++    value: float | None
++    release_id: str | None
++    available_at: datetime | None
++    source: str
++
++    def to_json(self) -> dict[str, Any]:
++        return {
++            "series_id": self.series_id,
++            "month": self.month.isoformat(),
++            "as_of": self.as_of.isoformat(),
++            "state": self.state,
++            "value": self.value,
++            "release_id": self.release_id,
++            "available_at": self.available_at.isoformat() if self.available_at else None,
++            "selection_basis": self.source,
++        }
++
++
++class MonthlyReport:
++    """月报取值：只读已加载视图，不访问批次目录，不自动发现批次。"""
++
++    def __init__(self, store: ViewStore) -> None:
++        self._store = store
++
++    def window(self, month: date) -> MonthWindow:
++        return month_window(month)
++
++    def get(self, series_id: str, month: date) -> MonthlyValue:
++        window = month_window(month)
++        rows = [
++            row
++            for row in self._store.select_as_of(window.cutoff)
++            if row["series_id"] == series_id
++            and row["period_start"] == window.period_start
++            and row["period_end"] == window.period_end
++        ]
++        if not rows:
++            return MonthlyValue(
++                series_id=series_id,
++                month=window.month,
++                as_of=window.cutoff,
++                state=STATE_MISSING,
++                value=None,
++                release_id=None,
++                available_at=None,
++                source="no visible release at cutoff; no backfill",
++            )
++        row = rows[0]
++        available_at = datetime.fromisoformat(row["available_at_iso"])
++        if row["status"] == "withdrawn":
++            return MonthlyValue(
++                series_id=series_id,
++                month=window.month,
++                as_of=window.cutoff,
++                state=STATE_WITHDRAWN,
++                value=None,
++                release_id=row["release_id"],
++                available_at=available_at,
++                source="latest visible release withdrawn; no resurrection",
++            )
++        return MonthlyValue(
++            series_id=series_id,
++            month=window.month,
++            as_of=window.cutoff,
++            state=STATE_VALUE,
++            value=row["value"],
++            release_id=row["release_id"],
++            available_at=available_at,
++            source="release.available_at <= cutoff (inclusive)",
++        )
++
++
++__all__ = [
++    "MonthlyReport",
++    "MonthlyValue",
++    "MonthWindow",
++    "STATE_VALUE",
++    "STATE_WITHDRAWN",
++    "STATE_MISSING",
++    "TZ",
++    "TZ_LABEL",
++    "month_window",
++]
+diff --git a/tests/test_rmb_fx_monthly.py b/tests/test_rmb_fx_monthly.py
+new file mode 100644
+index 0000000..20f5bc7
+--- /dev/null
++++ b/tests/test_rmb_fx_monthly.py
+@@ -0,0 +1,206 @@
++"""月报数据契约：四种结果分开验收（截止前/恰好/截止后/撤回）+ 缺数不借用他期。"""
++
++from datetime import date, datetime, timedelta, timezone
++from pathlib import Path
++
++import pytest
++
++from src.domains.rmb_fx.contracts import (
++    AvailabilityBasis, MacroObservation, ObservationStatus, Release,
++)
++from src.domains.rmb_fx.monthly import (
++    MonthlyReport, STATE_MISSING, STATE_VALUE, STATE_WITHDRAWN, month_window,
++)
++from src.domains.rmb_fx.parquet_batch import publish_parquet_batch
++from src.domains.rmb_fx.publish import BatchSpec
++from src.domains.rmb_fx.view import ViewStore, register_batches
++
++CST = timezone(timedelta(hours=8))
++OCT = date(2026, 10, 1)
++SEP = date(2026, 9, 1)
++CUTOFF = datetime(2026, 10, 31, 23, 59, 59, 999999, tzinfo=CST)
++
++
++def _release(release_id, available_at, published_at=None):
++    return Release(
++        release_id=release_id,
++        source_url=f"https://example/{release_id}",
++        source_vintage=release_id,
++        source_timezone="Asia/Shanghai",
++        availability_basis=AvailabilityBasis.VERIFIED_TIMESTAMP,
++        available_at=available_at,
++        fetched_at=available_at + timedelta(hours=1),
++        raw_uri=f"file://fixture/{release_id}.xlsx",
++        raw_sha256=f"sha-{release_id}",
++        published_date=available_at.date(),
++        published_at=published_at or available_at,
++    )
++
++
++def publish_month_batch(out: Path, *, month: date, release_id: str, available_at: datetime,
++                        value=None, status="reported", batch_id=None, published_at=None):
++    """一批 = 一个版本（release）+ 该版本在目标月份的一条观测。
++
++    `published_at` 只用于**批次**的发布时刻（BatchSpec），release 的 published_at
++    与 available_at 保持一致（verified_timestamp 门禁要求），因此批次发布时间
++    不会冒充源数据可用时点。
++    """
++    rel = _release(release_id, available_at)
++    rel_batch = publish_parquet_batch(
++        BatchSpec(batch_id=f"rel-{release_id}", dataset="core.release",
++                  object_name="core.release", schema_version="v1", rows=[rel],
++                  published_at=datetime(2026, 12, 10, 9, 0, tzinfo=CST)),
++        out,
++    )
++    last = (month.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
++    row = MacroObservation(
++        series_id="cn_cpi_yoy",
++        period_start=month.replace(day=1),
++        period_end=last,
++        release_id=release_id,
++        status=ObservationStatus(status),
++        source_locator=f"sheet!{release_id}",
++        value=value,
++    )
++    return publish_parquet_batch(
++        BatchSpec(batch_id=batch_id or f"obs-{release_id}", dataset="macro.observation",
++                  object_name="macro.observation", schema_version="v1", rows=[row],
++                  published_at=published_at or datetime(2026, 12, 10, 9, 5, tzinfo=CST)),
++        out, release_batches=[rel_batch.path],
++    ).path
++
++
++def load_store(batches):
++    store = ViewStore()
++    refs = register_batches(batches)
++    store.load(refs, batch_dirs=batches)  # 冻结登记输入
++    return MonthlyReport(store)
++
++
++# --------------------------------------------------------------------------- #
++# 0 · 期间口径
++# --------------------------------------------------------------------------- #
++def test_month_window_declares_cutoff_timezone_and_inclusiveness():
++    w = month_window(OCT)
++    assert (w.period_start, w.period_end) == (date(2026, 10, 1), date(2026, 10, 31))
++    assert w.cutoff == CUTOFF
++    assert w.cutoff.utcoffset() == timedelta(hours=8)
++    assert w.cutoff_inclusive is True
++    assert w.to_json()["timezone"].startswith("UTC+08:00")
++
++
++# --------------------------------------------------------------------------- #
++# 1 · 截止前已有值
++# --------------------------------------------------------------------------- #
++def test_value_available_before_cutoff(tmp_path):
++    report = load_store([
++        publish_month_batch(tmp_path / "s", month=OCT, release_id="rel_oct_early",
++                            available_at=datetime(2026, 10, 20, 10, 0, tzinfo=CST), value=2.3,
++                            # 批次发布时刻故意晚于截止时刻，不得影响选版
++                            published_at=datetime(2026, 12, 1, 9, 0, tzinfo=CST)),
++    ])
++    got = report.get("cn_cpi_yoy", OCT)
++    assert got.state == STATE_VALUE
++    assert got.value == 2.3
++    assert got.release_id == "rel_oct_early"
++    assert got.as_of == CUTOFF
++    assert got.available_at == datetime(2026, 10, 20, 10, 0, tzinfo=CST)
++
++
++# --------------------------------------------------------------------------- #
++# 2 · 截止时刻恰好可用（边界包含）
++# --------------------------------------------------------------------------- #
++def test_value_available_exactly_at_cutoff_is_visible(tmp_path):
++    report = load_store([
++        publish_month_batch(tmp_path / "s", month=OCT, release_id="rel_oct_edge",
++                            available_at=CUTOFF, value=2.4),
++    ])
++    got = report.get("cn_cpi_yoy", OCT)
++    assert got.state == STATE_VALUE
++    assert got.value == 2.4
++    assert got.release_id == "rel_oct_edge"
++    assert got.available_at == CUTOFF
++
++
++# --------------------------------------------------------------------------- #
++# 3 · 截止后才可用的修订不覆盖当时可见版本
++# --------------------------------------------------------------------------- #
++def test_revision_available_after_cutoff_does_not_override(tmp_path):
++    report = load_store([
++        publish_month_batch(tmp_path / "s", month=OCT, release_id="rel_oct_v1",
++                            available_at=datetime(2026, 10, 20, 10, 0, tzinfo=CST), value=2.3),
++        publish_month_batch(tmp_path / "s", month=OCT, release_id="rel_oct_v2",
++                            available_at=datetime(2026, 11, 5, 9, 0, tzinfo=CST), value=2.4),
++    ])
++    got = report.get("cn_cpi_yoy", OCT)
++    assert got.state == STATE_VALUE
++    assert got.value == 2.3, "截止后才可用的修订不得覆盖当时可见版本"
++    assert got.release_id == "rel_oct_v1"
++
++    # 两个版本确实都在视图里（证明修订存在，只是截止时不可见），后续 as_of 能看到它
++    store = report._store  # noqa: SLF001 - 仅用于确认两版本都已入库
++    assert store.count()["release"] == 2
++    later = {r["release_id"]: r for r in store.select_as_of(datetime(2026, 11, 10, tzinfo=CST))}
++    assert later["rel_oct_v2"]["value"] == 2.4
++
++
++def test_month_with_only_post_cutoff_release_is_missing(tmp_path):
++    report = load_store([
++        publish_month_batch(tmp_path / "s", month=OCT, release_id="rel_oct_late",
++                            available_at=datetime(2026, 11, 5, 9, 0, tzinfo=CST), value=2.4),
++    ])
++    got = report.get("cn_cpi_yoy", OCT)
++    assert got.state == STATE_MISSING
++    assert got.value is None
++    assert got.release_id is None
++
++
++# --------------------------------------------------------------------------- #
++# 4 · 撤回：withdrawn / NULL，不复活旧值
++# --------------------------------------------------------------------------- #
++def test_withdrawn_returns_null_without_resurrection(tmp_path):
++    report = load_store([
++        publish_month_batch(tmp_path / "s", month=OCT, release_id="rel_oct_base",
++                            available_at=datetime(2026, 10, 20, 10, 0, tzinfo=CST), value=2.3),
++        publish_month_batch(tmp_path / "s", month=OCT, release_id="rel_oct_withdraw",
++                            available_at=datetime(2026, 10, 25, 9, 0, tzinfo=CST),
++                            value=None, status="withdrawn"),
++    ])
++    got = report.get("cn_cpi_yoy", OCT)
++    assert got.state == STATE_WITHDRAWN
++    assert got.value is None
++    assert got.release_id == "rel_oct_withdraw"
++    assert "resurrection" in got.source
++
++
++def test_withdraw_available_after_cutoff_is_not_yet_visible(tmp_path):
++    """撤回在截止后才可用 → 当时仍是最新可见的 reported 值。"""
++    report = load_store([
++        publish_month_batch(tmp_path / "s", month=OCT, release_id="rel_oct_keep",
++                            available_at=datetime(2026, 10, 20, 10, 0, tzinfo=CST), value=2.3),
++        publish_month_batch(tmp_path / "s", month=OCT, release_id="rel_oct_late_wd",
++                            available_at=datetime(2026, 11, 5, 9, 0, tzinfo=CST),
++                            value=None, status="withdrawn"),
++    ])
++    got = report.get("cn_cpi_yoy", OCT)
++    assert got.state == STATE_VALUE
++    assert got.value == 2.3
++    assert got.release_id == "rel_oct_keep"
++
++
++# --------------------------------------------------------------------------- #
++# 5 · 缺数不借用其他期间
++# --------------------------------------------------------------------------- #
++def test_missing_month_does_not_borrow_other_period(tmp_path):
++    report = load_store([
++        publish_month_batch(tmp_path / "s", month=OCT, release_id="rel_oct_only",
++                            available_at=datetime(2026, 10, 20, 10, 0, tzinfo=CST), value=2.3),
++    ])
++    got = report.get("cn_cpi_yoy", SEP)
++    assert got.state == STATE_MISSING
++    assert got.value is None
++    assert got.release_id is None
++
++    # 同一 store 里 10 月有值，但 9 月不会拿 10 月的值顶上
++    october = report.get("cn_cpi_yoy", OCT)
++    assert october.state == STATE_VALUE and october.value == 2.3
+-- 
+2.43.0
+
