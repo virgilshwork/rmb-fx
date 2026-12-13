@@ -126,6 +126,16 @@ run 49103350900   CI   status=completed   conclusion=success
 
 **双对账成立**：本地隔离 `196 / 221 passed`，云端 `CI / test` 绿色通过。
 
+云端日志实测（`actions/runs/<id>/logs` 解包，runner 内真实输出）：
+
+```
+duckdb 1.5.5 pytest 8.4.2
+196 passed   （Run rmb_fx tests）
+221 passed   （Run full test suite）
+```
+
+即云端安装到的 `duckdb` 版本与 `requirements.txt` 声明一致（1.5.5），且通过数与本地隔离结果逐字相同（196 / 221）。
+
 说明：本报告提交后分支头部会变更，PR 会触发新的 run；**评审以 PR 最新 head 的 `CI / test` 结论为准**。
 
 ## 8. 遗留问题与阻塞项
