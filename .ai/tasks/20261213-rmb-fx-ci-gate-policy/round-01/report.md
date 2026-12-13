@@ -94,7 +94,21 @@ add '.ai/tasks/20261213-rmb-fx-ci-gate-policy/round-01/report.md'
 ## 6. 云端 `GitHub Actions` 结果
 
 ```
-待 PR 创建后回填（纯文档 round，云端 CI 由面向 main 的 PR 触发）
+PR #7（head `722ebf65`）创建后云端自动运行：
+
+run 49105882233   event=pull_request   conclusion=success
+  job test —— 10/10 步骤成功（Checkout / Set up Python / Install dependencies /
+  Show resolved versions / Run rmb_fx tests / Run full test suite 均为 success）
+
+runner 原始日志实测：
+
+duckdb 1.5.5 pytest 8.4.2
+196 passed   （Run rmb_fx tests）
+221 passed   （Run full test suite）
+
+结论：纯文档 PR 未破坏仓库基线，云端 `CI / test` 在 PR head 上为绿（AC-7 满足）。
+
+说明：本段补记后分支 head 会变更并触发新的 run；评审以 PR 最新 `head` 的 `CI / test` 结论为准。
 ```
 
 ## 7. 遗留问题与阻塞项
