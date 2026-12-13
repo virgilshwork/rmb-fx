@@ -47,6 +47,14 @@ from src.domains.rmb_fx.gates import (  # noqa: F401
     check_safe_double_column,
     check_status_value_consistency,
 )
+from src.domains.rmb_fx.publish import (  # noqa: F401
+    ROW_GATES,
+    BatchSpec,
+    Manifest,
+    PublishError,
+    publish_batch,
+    read_manifest,
+)
 from src.domains.rmb_fx.versioning import (  # noqa: F401
     Selection,
     SelectionError,
@@ -96,4 +104,10 @@ __all__ = [
     "VersionOrderUnverified",
     "select_as_of",
     "select_one",
+    "BatchSpec",
+    "Manifest",
+    "PublishError",
+    "ROW_GATES",
+    "publish_batch",
+    "read_manifest",
 ]

@@ -19,6 +19,7 @@ from src.domains.rmb_fx.contracts import (
     FxPriceMonthEnd,
     InstrumentKind,
     Layer,
+    MacroObservation,
     OBJECT_LAYERS,
     ObservationStatus,
     QuoteDirection,
@@ -26,6 +27,7 @@ from src.domains.rmb_fx.contracts import (
     SafeCrossborderMonthly,
     SafeFxConversionMonthly,
     Scope,
+    TradingCalendarEntry,
 )
 
 
@@ -176,6 +178,23 @@ def check_safe_double_column(
 
 
 # --------------------------------------------------------------------------- #
+# 日历行：日期必须落在该版本声明的覆盖窗口内
+# --------------------------------------------------------------------------- #
+def check_calendar_row(row: TradingCalendarEntry) -> TradingCalendarEntry:
+    """交易日历行：文本口径齐全，且日历日期必须在覆盖窗口内。"""
+    _require_text(row.calendar_version, "calendar_version")
+    _require_text(row.series_id, "series_id")
+    _require_text(row.basis, "basis")
+    if not (row.coverage_start <= row.calendar_date <= row.coverage_end):
+        raise GateError(
+            "CALENDAR_OUT_OF_COVERAGE",
+            f"{row.calendar_version}/{row.series_id}: 日期 {row.calendar_date} "
+            f"不在覆盖窗口 {row.coverage_start}..{row.coverage_end} 内",
+        )
+    return row
+
+
+# --------------------------------------------------------------------------- #
 # 价格行：指数点位 vs 双边汇率（写 Parquet 前必须锁定）
 # --------------------------------------------------------------------------- #
 def check_fx_price_row(row: FxPriceMonthEnd) -> FxPriceMonthEnd:
@@ -195,6 +214,10 @@ def check_fx_price_row(row: FxPriceMonthEnd) -> FxPriceMonthEnd:
         if row.quote_direction is not None:
             raise GateError(
                 "FX_KIND_CONFLICT", "index_level 不得携带 quote_direction（篮子指数不是双边汇率）"
+            )
+        if row.time_basis is not None:
+            raise GateError(
+                "FX_KIND_CONFLICT", "index_level 不得携带双边收盘 time_basis"
             )
     else:
         if row.quote_direction is None:
@@ -243,6 +266,19 @@ def check_safe_conversion_row(row: SafeFxConversionMonthly) -> SafeFxConversionM
         row.status,
         labels=f"conversion:{row.item}:{scope.value}",
     )
+    return row
+
+
+def check_macro_observation_row(row: MacroObservation) -> MacroObservation:
+    """宏观观测行：统计区间有序 + 状态与数值一致。"""
+    check_period(row.period_start, row.period_end)
+    check_status_value_consistency(row.status, row.value)
+    if row.observation_date is not None:
+        if not (row.period_start <= row.observation_date <= row.period_end):
+            raise GateError(
+                "OBSERVATION_DATE_OUT_OF_PERIOD",
+                f"observation_date={row.observation_date} 不在 {row.period_start}~{row.period_end} 内",
+            )
     return row
 
 
@@ -312,7 +348,9 @@ __all__ = [
     "check_safe_double_column",
     "check_safe_crossborder_row",
     "check_safe_conversion_row",
+    "check_calendar_row",
     "check_fx_price_row",
+    "check_macro_observation_row",
     "check_business_key_unique",
     "check_references",
     "check_object_layer",
