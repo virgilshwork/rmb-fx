@@ -64,13 +64,15 @@ report_snapshot.py __init__.py requirements.txt .github/workflows/ci.yml
 - **附录 A 条数与分布（实测）**：
 
 ```
-总计 167 条
+总计 272 条（复审修订后；初版 167 条）
 模块路径      14   （src/domains/rmb_fx/ 全部 14 个 .py）
-对象与字段    19   （7 Canonical + 7 SCHEMAS + REQUIRES_RELEASE + 报告层 4 对象键集）
-枚举与常量    26   （10 个枚举 + 报告层/政策事件/渲染层常量）
-错码          87   （跨 12 个含错码模块全量提取）
-公式与门禁    21
+对象与字段    22   （7 Canonical + 7 SCHEMAS + REQUIRES_RELEASE + 报告层各对象键集 + PolicyEvent/PolicyEventsManifest）
+枚举与常量    27   （10 个枚举 + 报告层/政策事件/渲染层常量）
+错码         187   （12 个含错码模块全量：6 个模块 CODE_* 常量 87 条 + 6 个模块字符串字面量抛错 100 条，按 (模块, 错码) 去重）
+公式与门禁    22
 ```
+
+> 初版仅提取了 `CODE_*` 常量形式（6 个模块 87 条），漏掉以 `GateError("X")` 等字符串字面量抛错的另外 6 个模块；复审 M-3 后补齐，见第 11 节。
 
 - **生成与校验方式（如实说明）**：附录由一次性脚本按 **AST + 正则** 从源码逐文件提取（dataclass 字段、Enum 成员、`CODE_*` 赋值行、`SCHEMAS` 列定义、关键函数/公式行），行号为提取时点实测值；**该脚本未入库**（本任务路径范围不含脚本目录），算法与类别下限见上表。随后用独立校验脚本逐条比对：
   - 所有 `file:line` 均存在于对应文件且 `1 ≤ start ≤ end ≤ 文件行数`（0 条越界）；
@@ -145,7 +147,7 @@ duckdb 1.5.5 pytest 8.4.2
 | AC-5 | U-3 修复：外传与内嵌双路径统计闭合 | PASS | D5-03（内嵌/外传对象/外传目录/0 条空清单四路径 + 不传时不含键） |
 | AC-6 | U-4 与 D5-2 防篡改联检闭合 | PASS | D5-04（篡改 `snapshot_generated_at` 并重算哈希 → `RENDER_SNAPSHOT_MISMATCH`）、D5-05（`checklist.policy_events_sha256` 单侧篡改 → `RENDER_MANIFEST_INVALID`） |
 | AC-7 | S-4 缺失断言与回归用例全补齐 | PASS | D5-06 ~ D5-12 全部实现并通过（平盘 `-0.0`、利差 6 态、SAFE 负净额与 `bank_self`/非 CNY、双栏溯源、`after_write` 清理、`VERIFIED_DATE_ONLY` 真门禁、政策事件绑定快照上的更正通告） |
-| AC-8 | Part B 规范完整、源码核对一致与脱敏合规 | PASS | 第 4 节：8 章齐全、附录 167 条（各类别超下限）、行号 0 越界、错码 0 不符、`SPEC_CHECK_OK refs=167` |
+| AC-8 | Part B 规范完整、源码核对一致与脱敏合规 | PASS（复审 M-1~M-3 修订后） | 第 4 节与第 11 节：8 章齐全、附录 272 条、行号 0 越界、187 条错码逐条命中、`SPEC_CHECK_OK refs=273` |
 | AC-9 | 六组隔离测试全绿与精确计数 | PASS | 第 6 节 `7 / 20 / 39 / 71 / 299 / 324` |
 | AC-10 | 双绿评审门槛 | 本地 PASS；云端见第 8 节 | 第 5/6 节 + 第 8 节 |
 | AC-11 | 交付规范、脱敏与合并策略 | PASS（合并策略待执行轮） | 本节 AC-1~AC-11 原样沿用；`hermes <hermes@local>`；私网 IP/私有路径/邮箱/凭据扫描为空；合并时保留 merge commit |
@@ -156,3 +158,23 @@ duckdb 1.5.5 pytest 8.4.2
 - 未合并 PR、未开 round-02。
 - 阻塞项：无。
 - 已知非阻断：D4 遗留的 4 条 Suggestion 中，U-1 ~ U-4 已在本轮收口；`S-4` 补测已完成。D4 `review.md` §6 另列的 U-5 类「文案/夹具轻量偏差」（`_policy_lines` 6 列、`_safe_block` 省略 `item` 列、声明位置）本轮未改动，因其不影响数值与合规声明内容，仍按建议项保留。
+
+
+## 11. 复审（agy）REVISE 修订记录
+
+首轮评审 `review.md`（sha256 `85758724831487aa2bc8d6117490ba7969272b95914e58ea5d2863e008292e9e`）裁决 **REVISE**：
+Part A（`renderer.py` + 12 条 `test_d5_*`）独立实跑六组（7/20/39/71/299/324）、负向对照（5 failed, 15 deselected / 5 failed, 7 passed）与四组自建探针**零缺陷**；
+Must-Fix 全部落在 Part B 规范与报告的源码事实偏差。
+
+| 编号 | 评审意见 | 处置 |
+|---|---|---|
+| **M-1** | `versioning.py` 被划入 Canonical 写入层且描述成「批次版本与清单工具」；`__init__.py` 描述为「仅暴露包路径」 | 已改：`versioning.py` 归回 §2.2「只读分析 / 选版层」并如实描述「共享选版内核：纯内存实现，不做任何持久化读写」；`__init__.py` 改为「聚合导出公开符号（纯 re-export，无业务逻辑）」 |
+| **M-2** | 规范未写明 `view.py:286-310` 的 `ViewStore.select_as_of()` 仍含 `ROW_NUMBER()` 字典序择真且属历史方法；§8.1 S-4 引用悬空 | 已改：§5.2 新增「历史遗留陷阱」段（点明 `view.py:286-310`、`ROW_NUMBER() ... ORDER BY available_at_epoch DESC, release_id DESC`、严禁正式链路调用）；§8.1 S-4 依据改为指向附录 A 的具体行（`AVAILABLE_AT_AMBIGUOUS` / `VERSION_ORDER_UNVERIFIED` / `ViewStore.select_as_of`） |
+| **M-3** | 附录 A 错码只覆盖 6/12 模块（漏 `gates`/`parquet_batch`/`view`/`monthly`/`publish`/`versioning` 共 73 个错码），而报告 §4 自称 12 模块全量 | 已改：附录提取扩展为 `CODE_*` 常量 + 字符串字面量抛错（按 (模块, 错码) 去重），错码 87 → 187 条覆盖 12 个模块；本报告 §4 数字同步更正为 272 条实测值 |
+| **S-1** | 补落盘路径模板、表 1.1/1.2 精确表头、`CORRECTION_AFFECTED_SECTIONS` 值、报告层键集与 `PolicyEvent`/`PolicyEventsManifest` 字段 | 已补：§2.2.1 四组路径模板、§3.3 枚举值、§3.2 键集说明、§4.2 精确表头与无墙钟约束；附录新增对应行 |
+| **S-2** | 附录行号/章节号偏差（`mom_reconciliation_diff_pp` 出处、`def` 行章节误标、若干起止行段） | 已改：公式出处改指实际计算行；`def` 类条目按内容归 §5/§6/§7；`checklist.json` 等改起止行段 |
+| **S-3** | `test_rmb_fx_policy_events.py` 存在恒真断言 | 已删除该行（真实断言保留） |
+| **S-4** | 规范无自动校验，存在漂移风险 | 未做：需另开任务新增 `tests/test_spec_traceability.py`（本轮路径范围外） |
+| **S-5** | 修订后留存新 head 云端日志摘要 | 修订推送后回填本文件 §8 |
+
+修订后机器校验：`python3 /tmp/spec_check.py` → `SPEC_CHECK_OK refs=273`；自查行数 272、行号 0 越界、187 条错码 0 未命中。

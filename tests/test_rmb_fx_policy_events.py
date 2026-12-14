@@ -301,7 +301,6 @@ def test_d5_s4_policy_events_after_write_failure_cleans_staging(tmp_path):
 
     def boom(staging):
         seen.append(staging)
-        assert list(staging.glob(".staging-*")) == [] or True
         assert (staging / "policy_events.json").is_file()
         assert staging.name.startswith(".staging-")
         raise RuntimeError("注入写后失败")
