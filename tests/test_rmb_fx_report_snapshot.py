@@ -1629,13 +1629,70 @@ def test_d2_official_yield_withdrawn_suppressed_base_missing_advisory_and_invali
         (b["section"], b["key"], b["code"]) for b in built_nan.blockers}
     assert all(a["code"] != "OBSERVATION_INVALID" for a in built_nan.advisories)
 
-    m_nan_dir = tmp_path / "mnan"
-    m_nan = macro_fixture(m_nan_dir)
-    m_nan.conn.execute(
-        "UPDATE obs SET value = ? WHERE series_id = ?", [float("nan"), "cn_cpi_yoy"])
-    built_m = build(mod, world(m_nan_dir, macro=m_nan),
-                    macro_series=("cn_cpi_yoy",), strict=False)
-    assert built_m.snapshot_status == "blocked" and built_m.summary is None
-    assert ("macro", "cn_cpi_yoy", "MACRO_OBSERVATION_INVALID") in {
-        (b["section"], b["key"], b["code"]) for b in built_m.blockers}
-    assert all(a["code"] != "MACRO_OBSERVATION_INVALID" for a in built_m.advisories)
+    for tag, bad in (("nan", float("nan")), ("inf", float("inf")),
+                     ("ninf", float("-inf"))):
+        m_dir = tmp_path / f"m-{tag}"
+        m_store = macro_fixture(m_dir)
+        m_store.conn.execute(
+            "UPDATE obs SET value = ? WHERE series_id = ?", [bad, "cn_cpi_yoy"])
+        built_m = build(mod, world(m_dir, macro=m_store),
+                        macro_series=("cn_cpi_yoy",), strict=False)
+        assert built_m.snapshot_status == "blocked", tag
+        assert built_m.summary is None, tag
+        assert ("macro", "cn_cpi_yoy", "MACRO_OBSERVATION_INVALID") in {
+            (b["section"], b["key"], b["code"]) for b in built_m.blockers}, tag
+        assert all(a["code"] != "MACRO_OBSERVATION_INVALID"
+                   for a in built_m.advisories), tag
+        assert built_m.payload["sections"]["macro"]["items"]["cn_cpi_yoy"]["value"] is None
+
+
+def test_d2_flash_ignores_macro_series_and_macro_store(tmp_path):
+    """MF-1 回归：flash 传入非空 macro_series 且 macro_store=None 不得阻断。"""
+    mod = _mod()
+    for idx, extra in enumerate(({"macro_series": ("cn_cpi_yoy",)},
+                                {"macro_series": ("",)},
+                                {"macro_series": ("cn_pmi", "cn_cpi_yoy"),
+                                 "macro_store": None})):
+        built = mod.build_report_snapshot(
+            report_month=OCT, report_kind="flash", report_version=1,
+            rules_version="rules-v1", fx_store=fx_fixture(tmp_path / f"f{idx}"),
+            generated_at=datetime(2026, 11, 1, 9, 0, tzinfo=TZ8), **extra)
+        assert built.snapshot_status == "ready", extra
+        assert built.blockers == () and built.advisories == (), extra
+        assert built.payload["sections"]["macro"]["status"] == "skipped"
+        assert _inputs_datasets(built) == {"fx.price_month_end", "ref.trading_calendar"}, extra
+        assert built.summary["macro"] is None
+
+
+def test_d2_official_blocks_when_yield_ok_payload_contains_non_finite(tmp_path, monkeypatch):
+    """纵深防御：ok 状态却含非有限浮点时必须显式阻断，不得静默置 None 变成 ready。"""
+    mod = _mod()
+    d = tmp_path / "y"
+    store = yield_fixture(d)
+
+    def bad_spread(*args, **kwargs):
+        return {"spread_status": "ok", "cn_yield_pct": 2.45, "us_yield_pct": 2.30,
+                "spread_pct": float("nan"), "spread_bp": float("nan"),
+                "unit": "bp", "input_unit": "pct", "spread_formula": "cn_10y - us_10y",
+                "spread_source": "computed:macro.observation",
+                "common_observation_date": "2026-10-30"}
+
+    def bad_change(*args, **kwargs):
+        return {"change_status": "ok", "base_spread_bp": -20.0,
+                "spread_change_bp": float("inf"),
+                "base_common_observation_date": "2026-09-30",
+                "change_source": "computed:macro.observation"}
+
+    monkeypatch.setattr(store, "monthly_spread", bad_spread)
+    monkeypatch.setattr(store, "compute_spread_change", bad_change)
+    built = build(mod, world(d, yld=store), strict=False)
+    assert built.snapshot_status == "blocked"
+    assert built.ready_for_render is False and built.summary is None
+    assert ("yield_spread", "cn_us_10y", "OBSERVATION_INVALID") in {
+        (b["section"], b["key"], b["code"]) for b in built.blockers}
+    assert all(a["code"] != "OBSERVATION_INVALID" for a in built.advisories)
+    section = built.payload["sections"]["yield_spread"]
+    assert section["monthly_spread"]["spread_pct"] is None
+    assert section["monthly_spread"]["spread_bp"] is None
+    assert section["spread_change"]["spread_change_bp"] is None
+    assert built.payload_bytes  # 载荷仍可确定性序列化

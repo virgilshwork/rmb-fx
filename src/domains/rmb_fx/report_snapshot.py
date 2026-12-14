@@ -562,10 +562,12 @@ def _collect_yield(report_kind: str, yield_store: YieldSpreadStore,
     change_res = yield_store.compute_spread_change(
         curr_start, base_month=base_start, as_of=cutoff, strict=False, **kwargs
     )
+    non_finite_fields: list[str] = []
     for res in (spread_res, change_res):
         for field, value in list(res.items()):
             if isinstance(value, float) and not math.isfinite(value):
                 res[field] = None
+                non_finite_fields.append(field)
     section = {
         "status": "ok",
         "spec": dict(kwargs),
@@ -583,6 +585,15 @@ def _collect_yield(report_kind: str, yield_store: YieldSpreadStore,
         if spread_res.get("spread_status") == "ok" or not same_code:
             candidates.append((change_res.get("blocker_code"),
                                change_res.get("blocker_detail")))
+    if (non_finite_fields
+            and spread_res.get("spread_status") == "ok"
+            and change_res.get("change_status") == "ok"):
+        blockers.append(_blocker(
+            "yield_spread", key, "OBSERVATION_INVALID",
+            "yield_spread 结果含非有限浮点（"
+            + ", ".join(sorted(set(non_finite_fields)))
+            + "），按数据损坏阻断，不静默置空",
+        ))
     for code, detail in candidates:
         if classify_domain_issue(report_kind, "yield_spread", code) == "advisory":
             advisories.append(_blocker(
@@ -766,6 +777,7 @@ def _validate_month(value: Any, code: str, label: str) -> date:
 def _validate_specs(fx_series: Sequence[str], safe_specs: Sequence[SafeMetricSpec],
                     macro_series: Sequence[str], macro_store: object,
                     *, validate_safe: bool = True,
+                    validate_macro: bool = True,
                     require_customer_conversion: bool = False) -> tuple[
                         tuple[str, ...], tuple[SafeMetricSpec, ...], tuple[str, ...]]:
     from src.domains.rmb_fx.fx_monthly import RULES
@@ -811,12 +823,14 @@ def _validate_specs(fx_series: Sequence[str], safe_specs: Sequence[SafeMetricSpe
         )
 
     macro_list: list[str] = []
+    if not validate_macro:
+        macro_series = ()
     for sid in macro_series or ():
         if not isinstance(sid, str) or not sid.strip():
             raise ViewError(CODE_SPEC_INVALID, f"macro_series 含非法序列 {sid!r}")
         if sid not in macro_list:
             macro_list.append(sid)
-    if macro_list and macro_store is None:
+    if validate_macro and macro_list and macro_store is None:
         raise ViewError(CODE_SPEC_INVALID, "macro_series 非空时必须提供 macro_store")
 
     return tuple(fx_list), tuple(specs), tuple(macro_list)
@@ -900,6 +914,7 @@ def build_report_snapshot(
     fx_list, specs, macro_list = _validate_specs(
         fx_series, safe_specs, macro_series, macro_store,
         validate_safe=need_safe,
+        validate_macro=need_macro,
         require_customer_conversion=policy.require_customer_conversion,
     )
     if not need_macro:
