@@ -472,6 +472,9 @@ def _build_summary(fx: dict, safe: dict, yield_section: dict,
             "instrument_kind": item.get("instrument_kind"),
             "quote_direction": item.get("quote_direction"),
             "time_basis": item.get("time_basis"),
+            "rmb_appreciation_pct": conv.get("rmb_appreciation_pct"),
+            "rmb_appreciation_formula": conv.get("rmb_appreciation_formula"),
+            "mom_reconciliation_diff_pp": conv.get("mom_reconciliation_diff_pp"),
         }
 
     safe_summary: dict[str, Any] = {}
