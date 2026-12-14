@@ -138,7 +138,7 @@
 - **FX 表格精确表头（D5 U-2 收口后）**：
   - 表 1.1 双边汇率（9 列）：`序列 | 报价方向 | 取价口径 | 基期点位 | 期末点位 | 原始报价变动率 | 人民币升贬值 | 方向 | 升贬值公式`
   - 表 1.2 汇率指数（6 列）：`序列 | 基期点位 | 期末点位 | 官方公告环比 | 点位重算环比 | 勾稽差值`
-  - `取价口径` 读 `sections["fx"]["summary"][series]["time_basis"]`；指数 `time_basis` 恒为 `None`，故不再设该列。
+  - `取价口径` 读快照顶层 `summary["fx"][series]["time_basis"]`（由 `sections["fx"]["items"][series]["time_basis"]` 汇总而来，`report_snapshot.py:707-719`）；指数 `time_basis` 恒为 `None`，故不再设该列。
 - **无墙钟约束**：`report.md` 与 `checklist.json` 不输出 `generated_at` / 渲染时刻；墙钟时刻仅 `pointer.json` 携带（`snapshot_generated_at` 由快照 `pointer.json` 传入 `checklist.json`，不写入 Markdown）。
 
 ---
@@ -304,8 +304,8 @@
 | 对象与字段 | §3 | `checklist.json`（16 键） | `schema_version`、`object_name`、`report_month`、`report_kind`、`report_version`、`as_of`、`snapshot_generated_at`、`rules_version`、`snapshot_manifest_sha256`、`policy_events_sha256`、`markdown_sha256`、`snapshot_status`、`advisories`、`inputs`、`metrics`、`disclaimer` | `src/domains/rmb_fx/renderer.py:749` |
 | 对象与字段 | §3 | `render_manifest.json`（13 键） | `schema_version`、`object_name`、`report_month`、`report_kind`、`report_version`、`as_of`、`snapshot_generated_at`、`rules_version`、`snapshot_manifest_sha256`、`policy_events_sha256`、`markdown_sha256`、`checklist_sha256`、`render_sha256` | `src/domains/rmb_fx/renderer.py:74-78` |
 | 枚举与常量 | §3 | `ALLOWED_REPORT_KINDS` | `flash`、`official`、`correction_notice` | `src/domains/rmb_fx/report_snapshot.py:111` |
-| 枚举与常量 | §3 | `CORRECTION_REASON_CODES` | `DATA_WITHDRAWN`、`DATA_REVISED`、`CALENDAR_CORRECTED`、`METHODOLOGY_CORRECTED`、`ERRATA` | `src/domains/rmb_fx/report_snapshot.py:129` |
-| 枚举与常量 | §3 | `CORRECTION_AFFECTED_SECTIONS` | 更正通告允许声明的受影响章节元组 | `src/domains/rmb_fx/report_snapshot.py:137` |
+| 枚举与常量 | §3 | `CORRECTION_REASON_CODES` | `DATA_WITHDRAWN`、`DATA_REVISED`、`CALENDAR_CORRECTED`、`METHODOLOGY_CORRECTED`、`ERRATA` | `src/domains/rmb_fx/report_snapshot.py:129-135` |
+| 枚举与常量 | §3 | `CORRECTION_AFFECTED_SECTIONS` | 更正通告允许声明的受影响章节元组 | `src/domains/rmb_fx/report_snapshot.py:137-143` |
 | 枚举与常量 | §3 | `ALLOWED_ECONOMIES` | `CN`、`US`、`GLOBAL` | `src/domains/rmb_fx/policy_events.py:27` |
 | 枚举与常量 | §3 | `ALLOWED_EVENT_TYPES` | `policy_rate`、`rrr`、`fx_policy`、`fiscal`、`trade`、`forward_guidance`、`other` | `src/domains/rmb_fx/policy_events.py:28` |
 | 枚举与常量 | §3 | `RELEASE_GATE_TABLE_V1` | 固定 v1 分级发布门禁表（`flash` / `official` / `correction_notice`） | `src/domains/rmb_fx/report_snapshot.py:174` |
@@ -527,9 +527,10 @@
 | 错码 | §7 | `RELEASE_CONFLICT` | `RELEASE_CONFLICT`（字面量抛错） | `src/domains/rmb_fx/yield_spread.py:233` |
 | 错码 | §7 | `CALENDAR_CONFLICT` | `CALENDAR_CONFLICT`（字面量抛错） | `src/domains/rmb_fx/yield_spread.py:254` |
 | 错码 | §7 | `OBSERVATION_CONFLICT` | `OBSERVATION_CONFLICT`（字面量抛错） | `src/domains/rmb_fx/yield_spread.py:275` |
-| 对象与字段 | §3 | `snapshot.json`（flash / official）16 顶层键（含 `base_month`） | `schema_version`、`object_name`、`report_month`、`base_month`、`report_kind`、`report_version`、`as_of`、`cutoff_source`、`rules_version`、`snapshot_status`、`ready_for_render`、`input_batches`、`blockers`、`advisories`、`sections`、`summary` | `src/domains/rmb_fx/report_snapshot.py:1041-1057` |
-| 对象与字段 | §3 | `pointer.json` 14 键 | 见该元组字面量 | `src/domains/rmb_fx/report_snapshot.py:99-106` |
-| 枚举与常量 | §3 | `CORRECTION_AFFECTED_SECTIONS` | `fx`、`safe`、`yield_spread`、`macro`、`summary` | `src/domains/rmb_fx/report_snapshot.py:137-142` |
-| 对象与字段 | §3 | `PolicyEvent`（7 字段） | `event_id`、`economy`、`event_type`、`announced_date`、`effective_date`、`summary`、`raw_source` | `src/domains/rmb_fx/policy_events.py:71-73` |
-| 对象与字段 | §3 | `PolicyEventsManifest`（5 字段） | `report_month`、`events`、`schema_version`、`object_name`、`manifest_sha256` | `src/domains/rmb_fx/policy_events.py:99-103` |
+| 错码 | §7 | `RELEASE_REF_NOT_SAME_ROOT` | `RELEASE_REF_NOT_SAME_ROOT`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:519` |
+| 错码 | §7 | `VERSION_ORDER_UNVERIFIED` | `VERSION_ORDER_UNVERIFIED`（字面量抛错） | `src/domains/rmb_fx/versioning.py:26` |
+| 对象与字段 | §3 | `snapshot.json`（flash / official）16 顶层键（含 `base_month`） | `schema_version`、`object_name`、`report_month`、`base_month`、`report_kind`、`report_version`、`as_of`、`cutoff_source`、`rules_version`、`snapshot_status`、`ready_for_render`、`input_batches`、`blockers`、`advisories`、`sections`、`summary` | `src/domains/rmb_fx/report_snapshot.py:1041-1059` |
+| 对象与字段 | §3 | `pointer.json` 14 键 | 见该元组字面量 | `src/domains/rmb_fx/report_snapshot.py:99-103` |
+| 对象与字段 | §3 | `PolicyEvent`（7 字段） | `event_id`、`economy`、`event_type`、`announced_date`、`effective_date`、`summary`、`raw_source` | `src/domains/rmb_fx/policy_events.py:71-83` |
+| 对象与字段 | §3 | `PolicyEventsManifest`（5 字段） | `report_month`、`events`、`schema_version`、`object_name`、`manifest_sha256` | `src/domains/rmb_fx/policy_events.py:99-109` |
 | 公式与门禁 | §5 | `ViewStore.select_as_of`（历史底层辅助方法） | **现网仍含 `ROW_NUMBER() ... ORDER BY available_at_epoch DESC, release_id DESC`，属已废弃的字典序择真写法；严禁正式月报 / 快照链路调用** | `src/domains/rmb_fx/view.py:286-310` |

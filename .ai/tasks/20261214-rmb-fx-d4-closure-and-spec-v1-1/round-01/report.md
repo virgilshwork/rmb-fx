@@ -64,11 +64,11 @@ report_snapshot.py __init__.py requirements.txt .github/workflows/ci.yml
 - **附录 A 条数与分布（实测）**：
 
 ```
-总计 272 条（复审修订后；初版 167 条）
+总计 273 条（第二轮复审修订后；初版 167 条）
 模块路径      14   （src/domains/rmb_fx/ 全部 14 个 .py）
 对象与字段    22   （7 Canonical + 7 SCHEMAS + REQUIRES_RELEASE + 报告层各对象键集 + PolicyEvent/PolicyEventsManifest）
-枚举与常量    27   （10 个枚举 + 报告层/政策事件/渲染层常量）
-错码         187   （12 个含错码模块全量：6 个模块 CODE_* 常量 87 条 + 6 个模块字符串字面量抛错 100 条，按 (模块, 错码) 去重）
+枚举与常量    26   （10 个枚举 + 报告层/政策事件/渲染层常量）
+错码         189   （12 个含错码模块全量：CODE_* 常量 87 条 + 字面量抛错（Error("X") / _fail("X") / 类属性 code = "X"）102 条，按 (模块, 错码) 去重）
 公式与门禁    22
 ```
 
@@ -147,7 +147,7 @@ duckdb 1.5.5 pytest 8.4.2
 | AC-5 | U-3 修复：外传与内嵌双路径统计闭合 | PASS | D5-03（内嵌/外传对象/外传目录/0 条空清单四路径 + 不传时不含键） |
 | AC-6 | U-4 与 D5-2 防篡改联检闭合 | PASS | D5-04（篡改 `snapshot_generated_at` 并重算哈希 → `RENDER_SNAPSHOT_MISMATCH`）、D5-05（`checklist.policy_events_sha256` 单侧篡改 → `RENDER_MANIFEST_INVALID`） |
 | AC-7 | S-4 缺失断言与回归用例全补齐 | PASS | D5-06 ~ D5-12 全部实现并通过（平盘 `-0.0`、利差 6 态、SAFE 负净额与 `bank_self`/非 CNY、双栏溯源、`after_write` 清理、`VERIFIED_DATE_ONLY` 真门禁、政策事件绑定快照上的更正通告） |
-| AC-8 | Part B 规范完整、源码核对一致与脱敏合规 | PASS（复审 M-1~M-3 修订后） | 第 4 节与第 11 节：8 章齐全、附录 272 条、行号 0 越界、187 条错码逐条命中、`SPEC_CHECK_OK refs=273` |
+| AC-8 | Part B 规范完整、源码核对一致与脱敏合规 | PASS（两轮修订后） | 第 4 节与第 11 节：8 章齐全、附录 273 条、行号 0 越界、189 条错码逐条命中、`SPEC_CHECK_OK refs=274` |
 | AC-9 | 六组隔离测试全绿与精确计数 | PASS | 第 6 节 `7 / 20 / 39 / 71 / 299 / 324` |
 | AC-10 | 双绿评审门槛 | 本地 PASS；云端见第 8 节 | 第 5/6 节 + 第 8 节 |
 | AC-11 | 交付规范、脱敏与合并策略 | PASS（合并策略待执行轮） | 本节 AC-1~AC-11 原样沿用；`hermes <hermes@local>`；私网 IP/私有路径/邮箱/凭据扫描为空；合并时保留 merge commit |
@@ -186,3 +186,17 @@ run 49401291935   head 443e673263cfd5c4908f61eb7e2959172f390674   event=pull_req
 ```
 
 工作流只跑 `tests/test_rmb_fx_*.py` 与 `tests/` 两组；SPEC_CHECK 与附录行号自查在本地执行（`SPEC_CHECK_OK refs=273`、272 行 0 越界、187 条错码 0 未命中）。
+
+
+### 11.3 第二轮复审（REVISE）修订记录
+
+第二轮评审覆盖 `review.md`（18,890 字符）裁决仍为 REVISE：Part A 继续零缺陷零回归；遗留 M-2 未闭环，并指出本轮新增的 2 处规范事实错误（N-1、N-2）。
+
+| 编号 | 评审意见 | 处置 |
+|---|---|---|
+| **M-2 补** | 附录 A 仍缺 `VERSION_ORDER_UNVERIFIED`（`versioning.py:26` 类属性 `code = "VERSION_ORDER_UNVERIFIED"`，正则未覆盖该形式），另漏 `RELEASE_REF_NOT_SAME_ROOT`（`parquet_batch.py:519` 的 `_fail(...)`） | 已改：错码提取新增「类属性 `code = "X"`」与「`_fail("X")`」两种形式，`VERSION_ORDER_UNVERIFIED`、`RELEASE_REF_NOT_SAME_ROOT` 均入表（错码 187 → 189），§8.1 S-4 引用闭合 |
+| **N-1** | §4.2 写「`取价口径` 读 `sections["fx"]["summary"][series]["time_basis"]`」，但 `sections["fx"]` 无 `summary` 键；实际读快照顶层 `summary["fx"][series]["time_basis"]` | 已改：§4.2 改为 `summary["fx"][series]["time_basis"]`（源于 `sections["fx"]["items"][series]["time_basis"]`，`report_snapshot.py:707-719`） |
+| **N-2** | 附录 A 新增 5 行中 4 行行段错位（`PolicyEvent` 71-73、`PolicyEventsManifest` 99-103、`snapshot.json` 1041-1057、`pointer.json` 99-106）与 1 行重复（`CORRECTION_AFFECTED_SECTIONS`） | 已改：起止行改为由 AST/括号配对扫描生成——`PolicyEvent` 71-80、`PolicyEventsManifest` 99-106、`snapshot.json` 1041-1059、`pointer.json` 99-103、`CORRECTION_AFFECTED_SECTIONS` 合并为单行 137-143 |
+| 统计 | 附录 272 条 / 错码 187 条 / 枚举 27 条的数字需同步 | 已改：附录 273 条（模块 14 / 对象 22 / 枚举 26 / 错码 189 / 公式门禁 22），本报告 §4 同步更正 |
+
+修订后机器校验：`SPEC_CHECK_OK refs=274`；行数 273、行号 0 越界、189 条错码 0 未命中；复核对审 N-2 的 5 处行段与 2 条新错码逐项命中。
