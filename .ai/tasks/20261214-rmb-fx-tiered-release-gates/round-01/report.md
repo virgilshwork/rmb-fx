@@ -145,3 +145,42 @@ duckdb 1.5.5 pytest 8.4.2
 - 未合并 PR、未开 round-02。
 - 阻塞项：无。
 - 说明：`_finite_or_none` 清洗属实现期纵深防御，未改任何门禁口径；若评审认为应把非有限值作为显式阻断码（而非降 None），请在下轮明确。
+
+---
+
+## 11. round-01 评审 REVISE 处置（复审轮前置修复）
+
+首轮评审 `Decision: REVISE`，提出 1 项必须修复 + 1 项建议改进。两项均已修复，修复提交 `180d39c575b150588619ece807265bc2c2683b0f`。
+
+### 11.1 MF-1（必须修复）：`flash` 因 `macro_series` 非空被误阻断
+
+- **现象**：`build_report_snapshot(report_kind="flash", ..., macro_series=("cn_cpi_yoy",))` 抛 `ViewError("SPEC_INVALID")`；`macro_series=("",)` 同样抛错。
+- **根因**：`_validate_specs()` 只接收了 `validate_safe`，未接收 `validate_macro`，而 `if not need_macro: macro_list = ()` 写在 `_validate_specs` 之后——校验先于裁剪执行。
+- **修复**：`_validate_specs` 增加 `validate_macro: bool = True`（为 `False` 时清空 `macro_series` 并跳过「非空必须提供 store」校验，与 `validate_safe` 对称）；`build_report_snapshot` 传 `validate_macro=need_macro`。
+- **回归用例**：`test_d2_flash_ignores_macro_series_and_macro_store`，三种组合（`("cn_cpi_yoy",)` / `("",)` / `("cn_pmi","cn_cpi_yoy")+macro_store=None`）均断言 `ready`、`blockers==()`、`macro.status=="skipped"`、`input_batches` 仅含 FX 两数据集。
+
+### 11.2 建议项：`_collect_yield` 在 `ok` 路径静默清洗非有限浮点
+
+- **现象（评审探针 5h(3) 实证）**：若上游异常返回 `spread_status="ok"` 且 `spread_bp=nan`，旧实现只把 `nan` 置 `None`，快照仍 `ready`、`blockers==()`、`advisories==()`——静默抹空绕过 `SNAPSHOT_NON_FINITE` 最后防线。
+- **修复**：保留清洗（保证载荷可确定性序列化），但检测到非有限浮点时若 `spread_status`/`change_status` 均为 `ok`，显式追加 `("yield_spread", "cn_us_10y", "OBSERVATION_INVALID")` 到 `blockers`，使快照 Fail-Closed 且原因可见。
+- **回归用例**：`test_d2_official_blocks_when_yield_ok_payload_contains_non_finite`（monkeypatch 注入 `ok + NaN/Inf`），断言 `blocked`、`summary is None`、码只在 `blockers`、载荷中三数值均为 `None` 且仍可序列化。
+- **宏观侧**：`_collect_macro` 的 `_finite_or_none` 保留不动（评审独立裁定为「必要且正确的纵深防御」）；非有限用例由单值 `NaN` 扩展为 `nan / inf / -inf` 三值。
+
+### 11.3 修复后计数（`local_sha = 180d39c575b150588619ece807265bc2c2683b0f`）
+
+| 范围 | 首轮 | 修复后 | 期望来源 |
+|---|---|---|---|
+| `test_rmb_fx_fx_monthly.py` | 34 | **34 passed** | plan 表 33+1 |
+| `test_rmb_fx_report_snapshot.py` | 28 | **30 passed** | plan 表 15+13，本轮 +2 条评审回归 |
+| `tests/test_rmb_fx_*.py` | 246 | **248 passed** | 232+16 |
+| `tests/` | 271 | **273 passed** | 257+16 |
+
+全部 `exit=0`、`0 failed / 0 skipped / 0 errors`。与 plan AC-10 的 `34 / 28 / 246 / 271` 差 2 条，差额即 11.1、11.2 两处评审回归用例。
+
+**负向对照（修复后重跑）**：副本内把 `report_snapshot.py` 与 `fx_monthly.py` 回退到 `11505ea`（D2 之前），`-k test_d2_` 得 **`16 failed`、`NEGCTL_EXIT=1`**（原 14 条 + 本轮新增 2 条）。
+
+### 11.4 AC 复核增量
+
+- AC-3（`flash` 隔离性）：原 PASS 判定依据不足（未覆盖传入 `macro_series` 的场景），现由 11.1 用例补齐，判定维持 PASS 且证据加强。
+- AC-6 / AC-5（Fail-Closed 边界）：由 11.2 用例补上「ok 状态却含非有限值」这一旁路，判定维持 PASS 且证据加强。
+- 其余 AC 无变化。
