@@ -10,7 +10,7 @@
 - **实现 commit SHA（`impl_sha`）**：`6a0ad436b424c7a3397922ccf7181dca309a42cf`
 - **本地回归 `local_sha`**：`6a0ad436b424c7a3397922ccf7181dca309a42cf`（工作区 0 项未提交）
 - **报告 commit SHA（`report_sha`）**：本文件所在提交
-- **CI 状态**：见第 7 节
+- **CI 状态**：本地隔离绿 + 云端 `CI / test` 绿（`run 49218870501`，见第 7 节）
 
 ---
 
@@ -88,7 +88,21 @@ EXIT=1
 
 ## 7. 云端 GitHub Actions（双绿门槛云端侧）
 
-PR 创建后回填（本轮由 PR 触发云端 CI / test，不合并）
+PR #12（head `a1e018d6`）创建后云端自动运行：
+
+```
+run 49218870501   event=pull_request   conclusion=success   test job 10/10 步骤成功
+```
+
+runner 原始日志实测：
+
+```
+duckdb 1.5.5 pytest 8.4.2
+246 passed   （Run rmb_fx tests，173.06s）
+271 passed   （Run full test suite，168.86s）
+```
+
+说明：工作流只跑 rmb_fx 与仓库全量两组；定向 34 / 28 只在本地执行（第 6 节）。本段补记后 head 变更会触发新的 run，评审以 PR 最新 `head` 为准。
 
 ## 8. 用例覆盖（D2-01 ~ D2-14）
 
