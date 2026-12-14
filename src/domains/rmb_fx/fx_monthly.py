@@ -39,6 +39,11 @@ CODE_BASE_OBSERVATION_MISSING = "BASE_OBSERVATION_MISSING"
 CODE_OBSERVATION_WITHDRAWN = "OBSERVATION_WITHDRAWN"
 CODE_OBSERVATION_SUPPRESSED = "OBSERVATION_SUPPRESSED"
 CODE_BASE_VALUE_ZERO = "BASE_VALUE_ZERO"
+CODE_CURRENT_VALUE_ZERO = "CURRENT_VALUE_ZERO"
+
+#: 双边汇率的人民币升幅公式字面量（下游以精确字符串匹配，勿改）
+FORMULA_CNY_PER_USD = "base / current - 1"
+FORMULA_USD_PER_CNY = "current / base - 1"
 CODE_FLASH_BLOCKED = "FLASH_BLOCKED"
 CODE_BASE_MONTH_INVALID = "BASE_MONTH_INVALID"
 
@@ -522,6 +527,9 @@ class FxStore:
             "self_mom_source": None,
             "official_mom_pct": None,
             "official_mom_source": None,
+            "rmb_appreciation_pct": None,
+            "rmb_appreciation_formula": None,
+            "mom_reconciliation_diff_pp": None,
             "mom_status": "blocked",
             "blocker_code": None,
             "blocker_detail": None,
@@ -579,6 +587,12 @@ class FxStore:
                 elif base["value"] == 0.0:
                     blocker, detail = CODE_BASE_VALUE_ZERO, (
                         f"{series_id} 基期 {base_start} 值为 0，不补零、不做除零")
+                elif (current["instrument_kind"] == "bilateral_rate"
+                      and current.get("quote_direction") == "cny_per_usd"
+                      and current.get("value") == 0.0):
+                    blocker, detail = CODE_CURRENT_VALUE_ZERO, (
+                        f"{series_id} 当期 {curr_start} 值为 0，人民币升幅分母为零，"
+                        f"不补零、不做除零")
 
         if blocker:
             result["blocker_code"], result["blocker_detail"] = blocker, detail
@@ -586,11 +600,29 @@ class FxStore:
                 raise ViewError(blocker, detail)
             return result
 
+        self_mom_pct = (current["value"] - base["value"]) / base["value"] * 100.0
         result.update({
             "mom_status": "ok",
-            "self_mom_pct": (current["value"] - base["value"]) / base["value"] * 100.0,
+            "self_mom_pct": self_mom_pct,
             "self_mom_source": "computed:fx.price_month_end",
         })
+
+        # 规范 §4：双边汇率的人民币升幅 = 直接标价法下 base / current - 1
+        if current["instrument_kind"] == "bilateral_rate":
+            direction = current.get("quote_direction")
+            if direction == "cny_per_usd":
+                result["rmb_appreciation_pct"] = (
+                    (base["value"] / current["value"] - 1.0) * 100.0)
+                result["rmb_appreciation_formula"] = FORMULA_CNY_PER_USD
+            elif direction == "usd_per_cny":
+                result["rmb_appreciation_pct"] = (
+                    (current["value"] / base["value"] - 1.0) * 100.0)
+                result["rmb_appreciation_formula"] = FORMULA_USD_PER_CNY
+        elif current["instrument_kind"] == "index_level":
+            # CFETS 不标双边人民币升幅；仅在同为 ok 时留痕勾稽差值，不做硬阻断
+            if result["official_mom_pct"] is not None:
+                result["mom_reconciliation_diff_pp"] = (
+                    self_mom_pct - result["official_mom_pct"])
         return result
 
     def flash_report(self, series_ids: Sequence[str], month: date, *,
@@ -647,6 +679,9 @@ class FxStore:
                 "self_mom_source": res["self_mom_source"],
                 "official_mom_pct": res["official_mom_pct"],
                 "official_mom_source": res["official_mom_source"],
+                "rmb_appreciation_pct": res["rmb_appreciation_pct"],
+                "rmb_appreciation_formula": res["rmb_appreciation_formula"],
+                "mom_reconciliation_diff_pp": res["mom_reconciliation_diff_pp"],
             }
             for sid, res in items.items()
         }
@@ -718,7 +753,9 @@ def check_fx_comparable(base: Mapping[str, Any], target: Mapping[str, Any]) -> N
         raise ViewError(CODE_FX_BASIS_MISMATCH, "指数口径自算不得携带报价方向")
 
 
-__all__ = ["CFETS", "CODE_BASE_MONTH_INVALID", "CODE_BASE_OBSERVATION_MISSING", "CODE_BASE_VALUE_ZERO",
+__all__ = ["CFETS", "CODE_BASE_MONTH_INVALID", "CODE_BASE_OBSERVATION_MISSING",
+           "CODE_BASE_VALUE_ZERO", "CODE_CURRENT_VALUE_ZERO",
+           "FORMULA_CNY_PER_USD", "FORMULA_USD_PER_CNY",
            "CODE_CALENDAR_UNCOVERED", "CODE_FLASH_BLOCKED", "CODE_FX_BASIS_MISMATCH",
            "CODE_OBSERVATION_MISSING", "CODE_OBSERVATION_SUPPRESSED",
            "CODE_OBSERVATION_WITHDRAWN", "FxStore", "RULES", "SeriesRule", "USDCNH", "USDCNY",

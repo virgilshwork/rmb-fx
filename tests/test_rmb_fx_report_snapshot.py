@@ -796,3 +796,122 @@ def test_load_rejects_invalid_pointer_as_of_order_and_layer_mismatch(tmp_path):
     with pytest.raises(ViewError) as exc9:
         mod.load_report_snapshot(version_drift)
     assert exc9.value.code == "SNAPSHOT_INVALID"
+
+
+# --------------------------------------------------------------------------- #
+# Task D1 · report.snapshot 摘要透出与阻断/确定性
+# --------------------------------------------------------------------------- #
+def _d1_fx_store(tmp_path, *, cny=(6.70, 6.65), cnh=(7.00, 7.07), cfets=(96.20, 97.35),
+                 cfets_official=0.55, tag="d1"):
+    out = tmp_path / f"fx-{tag}"
+    cal = publish_calendar(out / "cal", [
+        (CNY_CAL, USDCNY, date(2026, 9, 30), True, COV_START, COV_END),
+        (CNY_CAL, USDCNY, date(2026, 10, 30), True, COV_START, COV_END),
+        (CNH_CAL, USDCNH, date(2026, 9, 29), True, COV_START, COV_END),
+        (CNH_CAL, USDCNH, date(2026, 10, 29), True, COV_START, COV_END),
+        (CNH_CAL, USDCNH, date(2026, 10, 30), False, COV_START, COV_END),
+        (CFETS_CAL, CFETS, date(2026, 9, 30), True, COV_START, COV_END),
+        (CFETS_CAL, CFETS, date(2026, 10, 30), True, COV_START, COV_END),
+    ], batch_id=f"d1-cal-{tag}")
+    batches = [
+        publish_fx(out / "cny", rid=f"d1-cny-{tag}", at=datetime(2026, 10, 30, 18, 0, tzinfo=TZ8),
+                   rows=[
+                       (USDCNY, SEP, InstrumentKind.BILATERAL_RATE, date(2026, 9, 30), cny[0],
+                        "reported", QuoteDirection.CNY_PER_USD, CNY_BASIS, None),
+                       (USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30), cny[1],
+                        "reported", QuoteDirection.CNY_PER_USD, CNY_BASIS, None)]),
+        publish_fx(out / "cnh", rid=f"d1-cnh-{tag}", at=datetime(2026, 10, 30, 18, 0, tzinfo=TZ8),
+                   rows=[
+                       (USDCNH, SEP, InstrumentKind.BILATERAL_RATE, date(2026, 9, 29), cnh[0],
+                        "reported", QuoteDirection.CNY_PER_USD, CNH_BASIS, None),
+                       (USDCNH, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 29), cnh[1],
+                        "reported", QuoteDirection.CNY_PER_USD, CNH_BASIS, None)]),
+        publish_fx(out / "cfets", rid=f"d1-cf-{tag}", at=datetime(2026, 10, 30, 18, 0, tzinfo=TZ8),
+                   rows=[
+                       (CFETS, SEP, InstrumentKind.INDEX_LEVEL, date(2026, 9, 30), cfets[0],
+                        "reported", None, None, None),
+                       (CFETS, OCT, InstrumentKind.INDEX_LEVEL, date(2026, 10, 30), cfets[1],
+                        "reported", None, None, cfets_official)]),
+    ]
+    store = FxStore()
+    store.load([cal, *batches])
+    return store
+
+
+def test_d1_snapshot_summary_fx_exposes_appreciation_and_cfets_reconciliation(tmp_path):
+    mod = _mod()
+    stores = world(tmp_path, fx=_d1_fx_store(tmp_path))
+    built = build(mod, stores)
+    assert built.snapshot_status == "ready", built.blockers
+    summary = built.summary["fx"]
+
+    assert summary[USDCNY]["rmb_appreciation_pct"] == pytest.approx((6.70 / 6.65 - 1.0) * 100.0)
+    assert summary[USDCNY]["rmb_appreciation_formula"] == "base / current - 1"
+    assert summary[USDCNY]["mom_reconciliation_diff_pp"] is None
+    assert summary[USDCNY]["self_mom_pct"] == pytest.approx((6.65 - 6.70) / 6.70 * 100.0)
+
+    assert summary[USDCNH]["rmb_appreciation_pct"] == pytest.approx((7.00 / 7.07 - 1.0) * 100.0)
+    assert summary[USDCNH]["rmb_appreciation_formula"] == "base / current - 1"
+
+    assert summary[CFETS]["official_mom_pct"] == pytest.approx(0.55)
+    assert summary[CFETS]["rmb_appreciation_pct"] is None
+    assert summary[CFETS]["rmb_appreciation_formula"] is None
+    assert summary[CFETS]["mom_reconciliation_diff_pp"] == pytest.approx(
+        (97.35 - 96.20) / 96.20 * 100.0 - 0.55)
+
+    payload_conv = built.payload["sections"]["fx"]["conclusion"]
+    for sid in (USDCNY, USDCNH, CFETS):
+        for key in ("rmb_appreciation_pct", "rmb_appreciation_formula",
+                    "mom_reconciliation_diff_pp"):
+            assert summary[sid][key] == payload_conv[sid][key], (sid, key)
+
+
+def test_d1_snapshot_current_value_zero_blocks_snapshot_fail_closed(tmp_path):
+    mod = _mod()
+    stores = world(tmp_path, fx=_d1_fx_store(tmp_path, cny=(7.05, 0.0), tag="zero"))
+    built = build(mod, stores, strict=False)
+    assert built.snapshot_status == "blocked"
+    assert built.ready_for_render is False
+    assert built.summary is None
+    assert built.payload["sections"]["fx"]["conclusion"] is None
+    assert ("fx", USDCNY, "CURRENT_VALUE_ZERO") in {
+        (b["section"], b["key"], b["code"]) for b in built.blockers
+    }
+    item = built.payload["sections"]["fx"]["items"][USDCNY]
+    assert item["rmb_appreciation_pct"] is None
+    assert item["rmb_appreciation_formula"] is None
+    assert item["mom_reconciliation_diff_pp"] is None
+
+    with pytest.raises(ViewError) as exc:
+        build(mod, stores, strict=True)
+    assert exc.value.code == "SNAPSHOT_BLOCKED"
+
+
+def test_d1_snapshot_deterministic_hash_and_offline_replay_with_new_fx_fields(tmp_path):
+    mod = _mod()
+    first = world(tmp_path, fx=_d1_fx_store(tmp_path, tag="det"))
+    built_a = build(mod, first, generated_at=datetime(2026, 11, 1, 9, 0, tzinfo=TZ8))
+    built_b = build(mod, first, generated_at=datetime(2026, 11, 1, 23, 0, tzinfo=TZ8))
+    rebuilt = world(tmp_path / "again", fx=_d1_fx_store(tmp_path / "again", tag="det"))
+    built_c = build(mod, rebuilt, generated_at=None)
+
+    assert built_a.snapshot.manifest_sha256 == built_b.snapshot.manifest_sha256
+    assert built_a.payload_bytes == built_c.payload_bytes
+    assert built_a.snapshot.manifest_sha256 == built_c.snapshot.manifest_sha256
+    for token in (b"rmb_appreciation_pct", b"rmb_appreciation_formula",
+                  b"mom_reconciliation_diff_pp"):
+        assert token in built_a.payload_bytes, token
+    assert b"generated_at" not in built_a.payload_bytes
+    assert b"-0.0" not in built_a.payload_bytes
+
+    written = mod.write_report_snapshot(built_a, tmp_path / "reports")
+    shutil.rmtree(tmp_path / "fx-det")
+    shutil.rmtree(tmp_path / "safe")
+    shutil.rmtree(tmp_path / "yld")
+    loaded = mod.load_report_snapshot(written.snapshot_dir)
+    assert loaded.summary == built_a.summary
+    assert loaded.payload == built_a.payload
+    assert loaded.summary["fx"][USDCNY]["rmb_appreciation_pct"] == pytest.approx(
+        (6.70 / 6.65 - 1.0) * 100.0)
+    assert loaded.summary["fx"][CFETS]["mom_reconciliation_diff_pp"] == pytest.approx(
+        (97.35 - 96.20) / 96.20 * 100.0 - 0.55)

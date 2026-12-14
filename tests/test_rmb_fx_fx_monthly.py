@@ -928,3 +928,334 @@ def test_compute_mom_and_flash_reject_naive_as_of(tmp_path):
     with pytest.raises(ViewError) as exc2:
         store.flash_report([USDCNY], OCT, as_of=naive)
     assert exc2.value.code == "AS_OF_NAIVE"
+
+
+# --------------------------------------------------------------------------- #
+# Task D1 · 双边汇率人民币升幅方向口径 + CFETS 勾稽差值留痕
+# --------------------------------------------------------------------------- #
+def _d1_store(tmp_path, fx_batches, *, with_calendar=True):
+    out = tmp_path / "d1"
+    batches = []
+    if with_calendar:
+        batches.append(calendar_two_months(out))
+    batches.extend(fx_batches(out))
+    store = FxStore()
+    store.load(batches)
+    return store
+
+
+def test_d1_cny_per_usd_appreciation_and_depreciation_anchors(tmp_path):
+    def batches(out, rows, tag):
+        return lambda o: [
+            publish_fx(o, rid=f"d1-{tag}-sep",
+                       available_at=datetime(2026, 9, 30, 18, 0, tzinfo=CST),
+                       rows=[rows[0]], batch_id=f"d1-{tag}-sep"),
+            publish_fx(o, rid=f"d1-{tag}-oct",
+                       available_at=datetime(2026, 10, 30, 18, 0, tzinfo=CST),
+                       rows=[rows[1]], batch_id=f"d1-{tag}-oct"),
+        ]
+
+    up = _d1_store(
+        tmp_path / "up",
+        batches(tmp_path / "up", [
+            (USDCNY, SEP, InstrumentKind.BILATERAL_RATE, date(2026, 9, 30), 6.70,
+             "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None),
+            (USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30), 6.65,
+             "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None),
+        ], "cny-up"),
+    )
+    res = up.compute_mom(USDCNY, OCT)
+    assert res["mom_status"] == "ok"
+    assert res["rmb_appreciation_pct"] == pytest.approx((6.70 / 6.65 - 1.0) * 100.0)
+    assert res["rmb_appreciation_pct"] > 0, "人民币升值必须为正"
+    assert res["rmb_appreciation_formula"] == "base / current - 1"
+    assert res["mom_reconciliation_diff_pp"] is None
+    assert res["self_mom_pct"] == pytest.approx((6.65 - 6.70) / 6.70 * 100.0)
+    assert res["self_mom_pct"] < 0, "既有 self_mom_pct 保持原始报价变动率（美元贬）"
+
+    cnh = _d1_store(
+        tmp_path / "cnh",
+        batches(tmp_path / "cnh", [
+            (USDCNH, SEP, InstrumentKind.BILATERAL_RATE, date(2026, 9, 29), 6.70,
+             "reported", QuoteDirection.CNY_PER_USD, "17:00 HKT closing", None),
+            (USDCNH, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 29), 6.65,
+             "reported", QuoteDirection.CNY_PER_USD, "17:00 HKT closing", None),
+        ], "cnh-up"),
+    )
+    res_cnh = cnh.compute_mom(USDCNH, OCT)
+    assert res_cnh["mom_status"] == "ok"
+    assert res_cnh["rmb_appreciation_pct"] == pytest.approx((6.70 / 6.65 - 1.0) * 100.0)
+
+    down = _d1_store(
+        tmp_path / "down",
+        batches(tmp_path / "down", [
+            (USDCNY, SEP, InstrumentKind.BILATERAL_RATE, date(2026, 9, 30), 7.00,
+             "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None),
+            (USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30), 7.07,
+             "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None),
+        ], "cny-down"),
+    )
+    res_down = down.compute_mom(USDCNY, OCT)
+    assert res_down["rmb_appreciation_pct"] == pytest.approx((7.00 / 7.07 - 1.0) * 100.0)
+    assert res_down["rmb_appreciation_pct"] < 0, "人民币贬值必须为负"
+    assert res_down["self_mom_pct"] == pytest.approx(1.0)
+
+
+def test_d1_usd_per_cny_same_direction_formula_and_economic_equivalence(tmp_path):
+    def batches(rows, tag):
+        return lambda o: [
+            publish_fx(o, rid=f"d1-{tag}-sep",
+                       available_at=datetime(2026, 9, 30, 18, 0, tzinfo=CST),
+                       rows=[rows[0]], batch_id=f"d1-{tag}-sep"),
+            publish_fx(o, rid=f"d1-{tag}-oct",
+                       available_at=datetime(2026, 10, 30, 18, 0, tzinfo=CST),
+                       rows=[rows[1]], batch_id=f"d1-{tag}-oct"),
+        ]
+
+    up = _d1_store(tmp_path / "usd-up", batches([
+        (USDCNY, SEP, InstrumentKind.BILATERAL_RATE, date(2026, 9, 30), 1.0 / 6.70,
+         "reported", QuoteDirection.USD_PER_CNY, "16:30 CST closing", None),
+        (USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30), 1.0 / 6.65,
+         "reported", QuoteDirection.USD_PER_CNY, "16:30 CST closing", None),
+    ], "usd-up"))
+    res = up.compute_mom(USDCNY, OCT)
+    assert res["mom_status"] == "ok"
+    assert res["rmb_appreciation_formula"] == "current / base - 1"
+    assert res["rmb_appreciation_pct"] == pytest.approx((6.70 / 6.65 - 1.0) * 100.0)
+    assert res["rmb_appreciation_pct"] == pytest.approx(res["self_mom_pct"])
+    assert res["mom_reconciliation_diff_pp"] is None
+
+    down = _d1_store(tmp_path / "usd-down", batches([
+        (USDCNH, SEP, InstrumentKind.BILATERAL_RATE, date(2026, 9, 29), 1.0 / 7.00,
+         "reported", QuoteDirection.USD_PER_CNY, "17:00 HKT closing", None),
+        (USDCNH, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 29), 1.0 / 7.07,
+         "reported", QuoteDirection.USD_PER_CNY, "17:00 HKT closing", None),
+    ], "usd-down"))
+    res_down = down.compute_mom(USDCNH, OCT)
+    assert res_down["rmb_appreciation_formula"] == "current / base - 1"
+    assert res_down["rmb_appreciation_pct"] == pytest.approx((7.00 / 7.07 - 1.0) * 100.0)
+
+
+def test_d1_current_value_zero_blocks_cny_per_usd_and_exports_constants(tmp_path):
+    from src.domains.rmb_fx import fx_monthly as fx_mod
+
+    def batches(rows, tag):
+        return lambda o: [
+            publish_fx(o, rid=f"d1z-{tag}-sep",
+                       available_at=datetime(2026, 9, 30, 18, 0, tzinfo=CST),
+                       rows=[rows[0]], batch_id=f"d1z-{tag}-sep"),
+            publish_fx(o, rid=f"d1z-{tag}-oct",
+                       available_at=datetime(2026, 10, 30, 18, 0, tzinfo=CST),
+                       rows=[rows[1]], batch_id=f"d1z-{tag}-oct"),
+        ]
+
+    zero_now = _d1_store(tmp_path / "z-cur", batches([
+        (USDCNY, SEP, InstrumentKind.BILATERAL_RATE, date(2026, 9, 30), 7.00,
+         "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None),
+        (USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30), 0.0,
+         "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None),
+    ], "cur"))
+    res = zero_now.compute_mom(USDCNY, OCT, strict=False)
+    assert res["mom_status"] == "blocked"
+    assert res["blocker_code"] == "CURRENT_VALUE_ZERO"
+    for key in ("self_mom_pct", "self_mom_source", "rmb_appreciation_pct",
+                "rmb_appreciation_formula", "mom_reconciliation_diff_pp"):
+        assert res[key] is None, key
+    with pytest.raises(ViewError) as exc:
+        zero_now.compute_mom(USDCNY, OCT, strict=True)
+    assert exc.value.code == "CURRENT_VALUE_ZERO"
+    flash = zero_now.flash_report([USDCNY], OCT)
+    assert flash["flash_status"] == "blocked" and flash["conclusion"] is None
+    assert flash["blockers"][0]["code"] == "CURRENT_VALUE_ZERO"
+
+    both_zero = _d1_store(tmp_path / "z-base", batches([
+        (USDCNY, SEP, InstrumentKind.BILATERAL_RATE, date(2026, 9, 30), 0.0,
+         "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None),
+        (USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30), 0.0,
+         "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None),
+    ], "base"))
+    res_b = both_zero.compute_mom(USDCNY, OCT, strict=False)
+    assert res_b["blocker_code"] == "BASE_VALUE_ZERO", "base 与 current 同为零时报基期零"
+    assert res_b["rmb_appreciation_pct"] is None
+
+    # usd_per_cny 的分母是 base，current 为零不构成除零
+    usd_zero = _d1_store(tmp_path / "z-usd", batches([
+        (USDCNH, SEP, InstrumentKind.BILATERAL_RATE, date(2026, 9, 29), 0.14,
+         "reported", QuoteDirection.USD_PER_CNY, "17:00 HKT closing", None),
+        (USDCNH, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 29), 0.0,
+         "reported", QuoteDirection.USD_PER_CNY, "17:00 HKT closing", None),
+    ], "usd"))
+    res_u = usd_zero.compute_mom(USDCNH, OCT, strict=False)
+    assert res_u["mom_status"] == "ok"
+    assert res_u["blocker_code"] is None
+    assert res_u["rmb_appreciation_pct"] == pytest.approx(-100.0)
+    assert res_u["rmb_appreciation_formula"] == "current / base - 1"
+
+    assert fx_mod.CODE_CURRENT_VALUE_ZERO == "CURRENT_VALUE_ZERO"
+    assert fx_mod.FORMULA_CNY_PER_USD == "base / current - 1"
+    assert fx_mod.FORMULA_USD_PER_CNY == "current / base - 1"
+    for name in ("CODE_CURRENT_VALUE_ZERO", "FORMULA_CNY_PER_USD", "FORMULA_USD_PER_CNY"):
+        assert name in fx_mod.__all__, name
+
+
+def test_d1_cfets_index_no_bilateral_appreciation_and_reconciliation_diff_no_block(tmp_path):
+    def batches(sep_value, oct_value, official, tag):
+        return lambda o: [
+            publish_fx(o, rid=f"d1c-{tag}-sep",
+                       available_at=datetime(2026, 9, 30, 18, 0, tzinfo=CST),
+                       rows=[(CFETS, SEP, InstrumentKind.INDEX_LEVEL, date(2026, 9, 30),
+                              sep_value, "reported", None, None, None)],
+                       batch_id=f"d1c-{tag}-sep"),
+            publish_fx(o, rid=f"d1c-{tag}-oct",
+                       available_at=datetime(2026, 10, 30, 18, 0, tzinfo=CST),
+                       rows=[(CFETS, OCT, InstrumentKind.INDEX_LEVEL, date(2026, 10, 30),
+                              oct_value, "reported", None, None, official)],
+                       batch_id=f"d1c-{tag}-oct"),
+        ]
+
+    cases = [(103.20, 103.77, 0.55, "a"), (100.00, 105.00, 0.10, "b"),
+             (100.00, 99.00, 0.50, "c")]
+    for sep_v, oct_v, official, tag in cases:
+        store = _d1_store(tmp_path / f"cf-{tag}", batches(sep_v, oct_v, official, tag))
+        res = store.compute_mom(CFETS, OCT)
+        assert res["mom_status"] == "ok", tag
+        assert res["blocker_code"] is None, "勾稽差值不做硬阻断"
+        assert res["rmb_appreciation_pct"] is None, "篮子指数不得标双边人民币升幅"
+        assert res["rmb_appreciation_formula"] is None
+        assert res["mom_reconciliation_diff_pp"] == pytest.approx(
+            res["self_mom_pct"] - res["official_mom_pct"])
+
+    no_official = _d1_store(tmp_path / "cf-d", batches(103.20, 103.77, None, "d"))
+    res_d = no_official.compute_mom(CFETS, OCT)
+    assert res_d["mom_status"] == "ok"
+    assert res_d["rmb_appreciation_pct"] is None
+    assert res_d["rmb_appreciation_formula"] is None
+    assert res_d["mom_reconciliation_diff_pp"] is None
+
+
+def test_d1_blocked_states_keep_new_fields_none(tmp_path):
+    def one(rows, tag, *, calendar=True, after=None):
+        store = _d1_store(tmp_path / tag, lambda o: [
+            publish_fx(o, rid=f"d1b-{tag}", available_at=datetime(2026, 10, 30, 18, 0, tzinfo=CST),
+                       rows=rows, batch_id=f"d1b-{tag}")
+        ], with_calendar=calendar)
+        if after:
+            after(store)
+        return store.compute_mom(USDCNY if tag != "cf" else CFETS, OCT, strict=False)
+
+    # (a) 日历未覆盖 → self.get 抛异常提前返回
+    a = one([(USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30), 7.0,
+              "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)],
+            "nocal", calendar=False)
+    # (b) CFETS 基期缺失（当期带 official_mom_pct）
+    b_store = _d1_store(tmp_path / "cf", lambda o: [
+        publish_fx(o, rid="d1b-cf", available_at=datetime(2026, 10, 30, 18, 0, tzinfo=CST),
+                   rows=[(CFETS, OCT, InstrumentKind.INDEX_LEVEL, date(2026, 10, 30), 103.77,
+                          "reported", None, None, 0.55)], batch_id="d1b-cf")
+    ])
+    b = b_store.compute_mom(CFETS, OCT, strict=False)
+    # (c) 当期缺失
+    c = one([(USDCNY, SEP, InstrumentKind.BILATERAL_RATE, date(2026, 9, 30), 7.0,
+              "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)], "cur-missing")
+    # (d) 撤回
+    d = one([(USDCNY, SEP, InstrumentKind.BILATERAL_RATE, date(2026, 9, 30), 7.0,
+              "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None),
+             (USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30), None,
+              "withdrawn", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)], "wd")
+    # (e) 屏蔽
+    e = one([(USDCNY, SEP, InstrumentKind.BILATERAL_RATE, date(2026, 9, 30), 7.0,
+              "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None),
+             (USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30), None,
+              "suppressed", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)], "sp")
+    # (g) 跨报价方向 → FX_BASIS_MISMATCH
+    g = one([(USDCNY, SEP, InstrumentKind.BILATERAL_RATE, date(2026, 9, 30), 7.0,
+              "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None),
+             (USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30), 0.14,
+              "reported", QuoteDirection.USD_PER_CNY, "16:30 CST closing", None)], "basis")
+
+    for res, code in ((a, "CALENDAR_UNCOVERED"), (b, "BASE_OBSERVATION_MISSING"),
+                      (c, "OBSERVATION_MISSING"), (d, "OBSERVATION_WITHDRAWN"),
+                      (e, "OBSERVATION_SUPPRESSED"), (g, "FX_BASIS_MISMATCH")):
+        assert res["mom_status"] == "blocked", code
+        assert res["blocker_code"] == code, (code, res["blocker_code"])
+        assert res["rmb_appreciation_pct"] is None, code
+        assert res["rmb_appreciation_formula"] is None, code
+        assert res["mom_reconciliation_diff_pp"] is None, code
+    assert b["official_mom_pct"] == pytest.approx(0.55), "官方环比可保留，但勾稽差值不生成"
+    assert b["mom_reconciliation_diff_pp"] is None
+
+
+def test_d1_flash_report_conclusion_exposes_appreciation_and_reconciliation_fields(tmp_path):
+    out = tmp_path / "flash"
+    store = FxStore()
+    store.load([
+        calendar_two_months(out),
+        publish_fx(out, rid="d1f-cny", available_at=datetime(2026, 10, 30, 18, 0, tzinfo=CST),
+                   rows=[(USDCNY, SEP, InstrumentKind.BILATERAL_RATE, date(2026, 9, 30), 6.70,
+                          "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None),
+                         (USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30), 6.65,
+                          "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)],
+                   batch_id="d1f-cny"),
+        publish_fx(out, rid="d1f-cnh", available_at=datetime(2026, 10, 30, 18, 0, tzinfo=CST),
+                   rows=[(USDCNH, SEP, InstrumentKind.BILATERAL_RATE, date(2026, 9, 29), 7.00,
+                          "reported", QuoteDirection.CNY_PER_USD, "17:00 HKT closing", None),
+                         (USDCNH, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 29), 7.07,
+                          "reported", QuoteDirection.CNY_PER_USD, "17:00 HKT closing", None)],
+                   batch_id="d1f-cnh"),
+        publish_fx(out, rid="d1f-cfets", available_at=datetime(2026, 10, 30, 18, 0, tzinfo=CST),
+                   rows=[(CFETS, SEP, InstrumentKind.INDEX_LEVEL, date(2026, 9, 30), 103.20,
+                          "reported", None, None, None),
+                         (CFETS, OCT, InstrumentKind.INDEX_LEVEL, date(2026, 10, 30), 103.77,
+                          "reported", None, None, 0.55)],
+                   batch_id="d1f-cfets"),
+    ])
+    flash = store.flash_report([USDCNY, USDCNH, CFETS], OCT)
+    assert flash["flash_status"] == "ready"
+    conv = flash["conclusion"]
+    items = flash["items"]
+
+    assert conv[USDCNY]["rmb_appreciation_pct"] == pytest.approx((6.70 / 6.65 - 1.0) * 100.0)
+    assert conv[USDCNY]["rmb_appreciation_formula"] == "base / current - 1"
+    assert conv[USDCNY]["mom_reconciliation_diff_pp"] is None
+    assert conv[USDCNY]["self_mom_pct"] == pytest.approx((6.65 - 6.70) / 6.70 * 100.0)
+
+    assert conv[USDCNH]["rmb_appreciation_pct"] == pytest.approx((7.00 / 7.07 - 1.0) * 100.0)
+    assert conv[USDCNH]["rmb_appreciation_formula"] == "base / current - 1"
+
+    assert conv[CFETS]["official_mom_pct"] == pytest.approx(0.55)
+    assert conv[CFETS]["rmb_appreciation_pct"] is None
+    assert conv[CFETS]["rmb_appreciation_formula"] is None
+    assert conv[CFETS]["mom_reconciliation_diff_pp"] == pytest.approx(
+        (103.77 - 103.20) / 103.20 * 100.0 - 0.55)
+
+    for sid in (USDCNY, USDCNH, CFETS):
+        for key in ("rmb_appreciation_pct", "rmb_appreciation_formula",
+                    "mom_reconciliation_diff_pp"):
+            assert conv[sid][key] == items[sid][key], (sid, key)
+
+
+def test_d1_non_finite_value_blocked_before_zero_check(tmp_path):
+    def build(tag):
+        return _d1_store(tmp_path / tag, lambda o: [
+            publish_fx(o, rid=f"d1n-{tag}", available_at=datetime(2026, 10, 30, 18, 0, tzinfo=CST),
+                       rows=[(USDCNY, SEP, InstrumentKind.BILATERAL_RATE, date(2026, 9, 30), 7.0,
+                              "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None),
+                             (USDCNY, OCT, InstrumentKind.BILATERAL_RATE, date(2026, 10, 30), 6.9,
+                              "reported", QuoteDirection.CNY_PER_USD, "16:30 CST closing", None)],
+                       batch_id=f"d1n-{tag}")
+        ])
+
+    for tag, sep_v, oct_v in (("inf", 0.0, float("inf")), ("nan", float("nan"), 0.0)):
+        store = build(tag)
+        store.conn.execute(
+            "UPDATE fx_obs SET value = ? WHERE series_id = ? AND report_month = ?",
+            [sep_v, USDCNY, SEP])
+        store.conn.execute(
+            "UPDATE fx_obs SET value = ? WHERE series_id = ? AND report_month = ?",
+            [oct_v, USDCNY, OCT])
+        res = store.compute_mom(USDCNY, OCT, strict=False)
+        assert res["mom_status"] == "blocked", tag
+        assert res["blocker_code"] == "FX_BASIS_MISMATCH", (tag, res["blocker_code"])
+        assert res["self_mom_pct"] is None and res["rmb_appreciation_pct"] is None
+        assert res["rmb_appreciation_formula"] is None
+        assert res["mom_reconciliation_diff_pp"] is None
