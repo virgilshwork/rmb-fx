@@ -177,8 +177,18 @@ def safe_fixture(tmp_path, *, conversion_sep=True, conversion_status="reported")
         object_name=CROSSBORDER,
         rows=[(OCT, "total", Scope.CUSTOMER, "CNY", 5133000.0, 4616000.0,
                ObservationStatus.REPORTED)])
+    cust_sep = publish_safe(
+        out / "conv-cust-sep", rid="conv-cust-sep",
+        at=datetime(2026, 9, 30, 18, 0, tzinfo=TZ8), object_name=CONVERSION,
+        rows=[(SEP, "total", Scope.CUSTOMER, "CNY", 1200000.0, 1250000.0,
+               ObservationStatus.REPORTED)])
+    cust_oct = publish_safe(
+        out / "conv-cust-oct", rid="conv-cust-oct",
+        at=datetime(2026, 10, 30, 18, 0, tzinfo=TZ8), object_name=CONVERSION,
+        rows=[(OCT, "total", Scope.CUSTOMER, "CNY", 1450000.0, 1150000.0,
+               ObservationStatus.REPORTED)])
     store = SafeStore()
-    store.load([*sep, oct_conv, cb_sep, cb_oct])
+    store.load([*sep, oct_conv, cb_sep, cb_oct, cust_sep, cust_oct])
     return store
 
 
@@ -269,7 +279,7 @@ def world(tmp_path, *, fx=None, safe=None, yld=None, macro=None):
 
 def build(mod, stores, *, macro_series=(), **kwargs):
     params = dict(
-        report_month=OCT, report_kind="rmb_fx_monthly", report_version=1,
+        report_month=OCT, report_kind="official", report_version=1,
         rules_version="rules-v1", fx_store=stores["fx_store"],
         safe_store=stores["safe_store"], yield_store=stores["yield_store"],
         macro_store=stores["macro_store"], generated_at=datetime(2026, 11, 1, 9, 0, tzinfo=TZ8),
@@ -434,7 +444,15 @@ def test_safe_domain_blocker_blocks_snapshot_and_clears_summary(tmp_path):
                           at=datetime(2026, 10, 30, 18, 0, tzinfo=TZ8), object_name=CROSSBORDER,
                           rows=[(OCT, "total", Scope.CUSTOMER, "CNY", 5133000.0, 4616000.0,
                                  ObservationStatus.REPORTED)])
-    safe.load([conv_sep, conv_a, conv_b, cb_sep, cb_oct])
+    cust_sep = publish_safe(amb / "csep-cust", rid="amb-cust-sep",
+                            at=datetime(2026, 9, 30, 18, 0, tzinfo=TZ8), object_name=CONVERSION,
+                            rows=[(SEP, "total", Scope.CUSTOMER, "CNY", 1200000.0, 1250000.0,
+                                   ObservationStatus.REPORTED)])
+    cust_oct = publish_safe(amb / "coct-cust", rid="amb-cust-oct",
+                            at=datetime(2026, 10, 30, 18, 0, tzinfo=TZ8), object_name=CONVERSION,
+                            rows=[(OCT, "total", Scope.CUSTOMER, "CNY", 1450000.0, 1150000.0,
+                                   ObservationStatus.REPORTED)])
+    safe.load([conv_sep, conv_a, conv_b, cb_sep, cb_oct, cust_sep, cust_oct])
     res_a = build(mod, world(amb, safe=safe), strict=False)
     assert res_a.snapshot_status == "blocked" and res_a.summary is None
     codes_a = {(b["key"], b["code"]) for b in res_a.blockers}
@@ -449,16 +467,19 @@ def test_safe_domain_blocker_blocks_snapshot_and_clears_summary(tmp_path):
 # RS-05
 # --------------------------------------------------------------------------- #
 def test_yield_spread_and_macro_blockers_block_snapshot_and_clear_summary(tmp_path):
+    """D2：optional 域缺数/断档/未公布/撤回/屏蔽 → ready + advisories；版本冲突与损坏仍 blocked。"""
     mod = _mod()
 
     no_us = world(tmp_path / "y", yld=yield_fixture(tmp_path / "y", us_oct=False),
                   macro=macro_fixture(tmp_path / "y"))
     res_y = build(mod, no_us, macro_series=("cn_cpi_yoy",), strict=False)
-    assert res_y.snapshot_status == "blocked" and res_y.summary is None
-    codes_y = {(b["section"], b["key"], b["code"]) for b in res_y.blockers}
-    assert ("yield_spread", "cn_us_10y", "OBSERVATION_MISSING") in codes_y
+    assert res_y.snapshot_status == "ready" and res_y.blockers == ()
+    assert any(a["section"] == "yield_spread" and a["code"] == "OBSERVATION_MISSING"
+               for a in res_y.advisories)
+    assert res_y.summary["yield_spread"]["spread_bp"] is None
+    assert res_y.payload["sections"]["yield_spread"]["status"] == "advisory"
 
-    # 日历断档
+    # 日历断档 → advisory，不阻断 official
     gap_dir = tmp_path / "g"
     gap_yield = YieldSpreadStore()
     gap_yield.load([publish_calendar(gap_dir / "gcal", [
@@ -474,10 +495,12 @@ def test_yield_spread_and_macro_blockers_block_snapshot_and_clear_summary(tmp_pa
          date(2026, 10, 1), date(2026, 10, 31)),
     ], batch_id="gap-cal")])
     res_g = build(mod, world(gap_dir, yld=gap_yield), strict=False)
-    codes_g = {(b["section"], b["code"]) for b in res_g.blockers}
-    assert ("yield_spread", "CALENDAR_UNCOVERED") in codes_g
+    assert res_g.snapshot_status == "ready" and res_g.blockers == ()
+    assert any(a["section"] == "yield_spread" and a["code"] == "CALENDAR_UNCOVERED"
+               for a in res_g.advisories)
+    assert res_g.summary["yield_spread"]["spread_pct"] is None
 
-    # 宏观四类阻断
+    # 宏观 withdrawn / suppressed / missing → advisory，不阻断
     cases = {
         "withdrawn": ([("cn_cpi_yoy", OCT, date(2026, 10, 31), None, None,
                         ObservationStatus.WITHDRAWN)], "MACRO_OBSERVATION_WITHDRAWN"),
@@ -490,11 +513,15 @@ def test_yield_spread_and_macro_blockers_block_snapshot_and_clear_summary(tmp_pa
         d = tmp_path / f"m-{tag}"
         stores = world(d, macro=macro_fixture(d, rows=rows))
         res_m = build(mod, stores, macro_series=("cn_cpi_yoy",), strict=False)
-        assert res_m.snapshot_status == "blocked" and res_m.summary is None
+        assert res_m.snapshot_status == "ready", tag
+        assert res_m.blockers == (), tag
         assert ("macro", "cn_cpi_yoy", code) in {
-            (b["section"], b["key"], b["code"]) for b in res_m.blockers
-        }
+            (a["section"], a["key"], a["code"]) for a in res_m.advisories
+        }, tag
+        assert res_m.summary["macro"]["cn_cpi_yoy"]["value"] is None, tag
+        assert res_m.payload["sections"]["macro"]["status"] == "advisory", tag
 
+    # 未解决版本冲突 → 仍 Fail-Closed 阻断
     amb_dir = tmp_path / "m-amb"
     amb_extra = [
         publish_macro(amb_dir / "big", rid="big-a",
@@ -508,14 +535,15 @@ def test_yield_spread_and_macro_blockers_block_snapshot_and_clear_summary(tmp_pa
     ]
     amb_macro = ViewStore()
     amb_macro.load(amb_extra)
-    res_amb = build(mod, world(amb_dir, macro=amb_macro),
-                    macro_series=("cn_cpi_yoy",), strict=False)
+    amb_world = world(amb_dir, macro=amb_macro)
+    res_amb = build(mod, amb_world, macro_series=("cn_cpi_yoy",), strict=False)
     assert res_amb.snapshot_status == "blocked" and res_amb.summary is None
     assert any(b["key"] == "cn_cpi_yoy" and b["code"] == "AVAILABLE_AT_AMBIGUOUS"
                for b in res_amb.blockers)
+    assert all(a["code"] != "AVAILABLE_AT_AMBIGUOUS" for a in res_amb.advisories)
 
     with pytest.raises(ViewError) as exc:
-        build(mod, no_us, macro_series=("cn_cpi_yoy",), strict=True)
+        build(mod, amb_world, macro_series=("cn_cpi_yoy",), strict=True)
     assert exc.value.code == "SNAPSHOT_BLOCKED"
 
 
@@ -560,7 +588,7 @@ def test_atomic_write_layout_immutability_and_staging_cleanup_on_failure(tmp_pat
     built = build(mod, stores)
 
     written = mod.write_report_snapshot(built, out)
-    assert written.snapshot_dir == out / "report.snapshot" / "rmb_fx_monthly" / "2026-10" / "v1"
+    assert written.snapshot_dir == out / "report.snapshot" / "official" / "2026-10" / "v1"
     assert written.pointer_path.is_file() and written.snapshot_path.is_file()
     assert not list(written.snapshot_dir.parent.glob(".staging-*"))
 
@@ -581,7 +609,7 @@ def test_atomic_write_layout_immutability_and_staging_cleanup_on_failure(tmp_pat
 
     with pytest.raises(RuntimeError):
         mod.write_report_snapshot(built_v3, out, after_write=boom)
-    v3_dir = out / "report.snapshot" / "rmb_fx_monthly" / "2026-10" / "v3"
+    v3_dir = out / "report.snapshot" / "official" / "2026-10" / "v3"
     assert not v3_dir.exists()
     assert not list(v3_dir.parent.glob(".staging-*"))
     assert written.snapshot_path.is_file() and written_v2.snapshot_path.is_file()
@@ -915,3 +943,699 @@ def test_d1_snapshot_deterministic_hash_and_offline_replay_with_new_fx_fields(tm
         (6.70 / 6.65 - 1.0) * 100.0)
     assert loaded.summary["fx"][CFETS]["mom_reconciliation_diff_pp"] == pytest.approx(
         (97.35 - 96.20) / 96.20 * 100.0 - 0.55)
+
+    flat_world = world(
+        tmp_path / "flat",
+        fx=_d1_fx_store(tmp_path / "flat", cny=(7.00, 7.00), cnh=(7.00, 7.00),
+                        tag="flat"),
+    )
+    flat_built = build(mod, flat_world, generated_at=datetime(2026, 11, 1, 9, 0, tzinfo=TZ8))
+    assert flat_built.snapshot_status == "ready"
+    assert b"-0.0" not in flat_built.payload_bytes
+    assert flat_built.summary["fx"][USDCNY]["rmb_appreciation_pct"] == 0.0
+    assert math.copysign(1.0, flat_built.summary["fx"][USDCNY]["rmb_appreciation_pct"]) == 1.0
+    assert flat_built.summary["fx"][USDCNY]["self_mom_pct"] == 0.0
+    flat_written = mod.write_report_snapshot(flat_built, tmp_path / "flat-reports")
+    assert b"-0.0" not in flat_written.snapshot_path.read_bytes()
+    flat_loaded = mod.load_report_snapshot(flat_written.snapshot_dir)
+    assert flat_loaded.summary["fx"][USDCNY]["rmb_appreciation_pct"] == 0.0
+
+
+# --------------------------------------------------------------------------- #
+# Task D2 · 分级发布门禁（flash / official / correction_notice）
+# --------------------------------------------------------------------------- #
+def _manifest_dirs(root):
+    return sorted(p for p in Path(root).rglob("*") if (p / "manifest.json").is_file())
+
+
+def _inputs_datasets(built):
+    return {entry["dataset"] for entry in built.payload["input_batches"]}
+
+
+def test_d2_report_kind_whitelist_and_fixed_v1_gate_table(tmp_path):
+    mod = _mod()
+    assert mod.ALLOWED_REPORT_KINDS == ("flash", "official", "correction_notice")
+    assert tuple(mod.RELEASE_GATE_TABLE_V1) == ("flash", "official", "correction_notice")
+    assert mod.RELEASE_GATE_TABLE_V1["flash"].required_domains == ("fx",)
+    assert mod.RELEASE_GATE_TABLE_V1["official"].required_domains == ("fx", "safe")
+    assert mod.RELEASE_GATE_TABLE_V1["official"].optional_domains == ("yield_spread", "macro")
+    assert mod.RELEASE_GATE_TABLE_V1["official"].require_customer_conversion is True
+    with pytest.raises(TypeError):
+        mod.RELEASE_GATE_TABLE_V1["draft"] = mod.RELEASE_GATE_TABLE_V1["flash"]
+
+    fx = fx_fixture(tmp_path / "f")
+    for bad in ("rmb_fx_monthly", "draft", "", "   ", "../x", ".staging-a"):
+        with pytest.raises(ViewError) as exc:
+            mod.build_report_snapshot(
+                report_month=OCT, report_kind=bad, report_version=1,
+                rules_version="rules-v1", fx_store=fx,
+                generated_at=datetime(2026, 11, 1, 9, 0, tzinfo=TZ8))
+        assert exc.value.code == "REPORT_KIND_INVALID", bad
+
+    with pytest.raises(ViewError) as exc:
+        mod.build_report_snapshot(
+            report_month=OCT, report_kind="correction_notice", report_version=1,
+            rules_version="rules-v1", fx_store=fx,
+            generated_at=datetime(2026, 11, 1, 9, 0, tzinfo=TZ8))
+    assert exc.value.code == "REPORT_KIND_INVALID"
+
+    official = build(mod, world(tmp_path / "o"))
+    written = mod.write_report_snapshot(official, tmp_path / "out")
+    tampered = json.loads(written.pointer_path.read_text(encoding="utf-8"))
+    tampered["report_kind"] = "rmb_fx_monthly"
+    written.pointer_path.write_text(json.dumps(tampered), encoding="utf-8")
+    with pytest.raises(ViewError) as exc:
+        mod.load_report_snapshot(written.snapshot_dir)
+    assert exc.value.code == "POINTER_INVALID"
+
+    with pytest.raises(ViewError) as exc:
+        mod.get_release_gate("draft")
+    assert exc.value.code == "REPORT_KIND_INVALID"
+
+
+def test_d2_flash_ready_without_safe_yield_macro_and_offline_replay(tmp_path):
+    mod = _mod()
+    fx = fx_fixture(tmp_path / "f")
+    built = mod.build_report_snapshot(
+        report_month=OCT, report_kind="flash", report_version=1,
+        rules_version="rules-v1", fx_store=fx,
+        generated_at=datetime(2026, 11, 1, 9, 0, tzinfo=TZ8))
+    assert built.snapshot_status == "ready"
+    assert built.ready_for_render is True
+    assert built.blockers == () and built.advisories == ()
+    assert built.summary["safe"] is None
+    assert built.summary["yield_spread"] is None
+    assert built.summary["macro"] is None
+    assert built.payload["sections"]["safe"]["status"] == "skipped"
+    assert built.payload["sections"]["yield_spread"]["status"] == "skipped"
+    assert built.payload["sections"]["macro"]["status"] == "skipped"
+    assert "safe" not in _inputs_datasets(built)
+
+    written = mod.write_report_snapshot(built, tmp_path / "out")
+    assert written.snapshot_dir == (
+        tmp_path / "out" / "report.snapshot" / "flash" / "2026-10" / "v1")
+    official = build(mod, world(tmp_path / "o"))
+    official_written = mod.write_report_snapshot(official, tmp_path / "out")
+    assert official_written.snapshot_dir == (
+        tmp_path / "out" / "report.snapshot" / "official" / "2026-10" / "v1")
+
+    shutil.rmtree(tmp_path / "f" / "fx")
+    loaded = mod.load_report_snapshot(written.snapshot_dir)
+    assert loaded.payload == built.payload
+    assert loaded.summary == built.summary
+    assert loaded.snapshot_status == "ready"
+    assert loaded.advisories == ()
+
+
+def test_d2_flash_blocks_on_fx_failure_and_ignores_broken_optional_stores(tmp_path):
+    mod = _mod()
+    bad_fx = fx_fixture(tmp_path / "a", sep_cfets=False)
+    built = mod.build_report_snapshot(
+        report_month=OCT, report_kind="flash", report_version=1,
+        rules_version="rules-v1", fx_store=bad_fx,
+        generated_at=datetime(2026, 11, 1, 9, 0, tzinfo=TZ8))
+    assert built.snapshot_status == "blocked"
+    assert built.ready_for_render is False and built.summary is None
+    assert ("fx", CFETS, "BASE_OBSERVATION_MISSING") in {
+        (b["section"], b["key"], b["code"]) for b in built.blockers}
+    with pytest.raises(ViewError) as exc:
+        mod.build_report_snapshot(
+            report_month=OCT, report_kind="flash", report_version=1,
+            rules_version="rules-v1", fx_store=bad_fx, strict=True,
+            generated_at=datetime(2026, 11, 1, 9, 0, tzinfo=TZ8))
+    assert exc.value.code == "SNAPSHOT_BLOCKED"
+
+    ok = mod.build_report_snapshot(
+        report_month=OCT, report_kind="flash", report_version=1,
+        rules_version="rules-v1", fx_store=fx_fixture(tmp_path / "b"),
+        safe_store=safe_fixture(tmp_path / "b", conversion_status="withdrawn"),
+        yield_store=yield_fixture(tmp_path / "b", us_oct=False),
+        generated_at=datetime(2026, 11, 1, 9, 0, tzinfo=TZ8))
+    assert ok.snapshot_status == "ready"
+    assert ok.blockers == () and ok.advisories == ()
+    datasets = _inputs_datasets(ok)
+    assert datasets == {"fx.price_month_end", "ref.trading_calendar"}, datasets
+
+
+def test_d2_default_safe_specs_three_tuple_and_official_rejects_missing_customer_conversion(
+        tmp_path):
+    mod = _mod()
+    specs = mod.DEFAULT_SAFE_SPECS
+    assert len(specs) == 3
+    assert [s.key for s in specs] == [
+        "fx_conversion_customer_cny", "fx_conversion_all_cny", "crossborder_customer_cny"]
+    cust = specs[0]
+    assert (cust.object_name, cust.item, cust.scope, cust.currency) == (
+        CONVERSION, "total", "customer", "CNY")
+
+    stores = world(tmp_path)
+    with pytest.raises(ViewError) as exc:
+        build(mod, stores, safe_store=None)
+    assert exc.value.code == "SPEC_INVALID"
+
+    two_specs = tuple(s for s in specs if s.key != "fx_conversion_customer_cny")
+    for flag in (False, True):
+        with pytest.raises(ViewError) as exc:
+            build(mod, stores, safe_specs=two_specs, strict=flag)
+        assert exc.value.code == "SAFE_CUSTOMER_CONVERSION_REQUIRED", flag
+
+
+def test_d2_official_blocks_when_safe_store_lacks_customer_conversion_data(tmp_path):
+    mod = _mod()
+    out = tmp_path / "s6"
+    store = SafeStore()
+    store.load([
+        publish_safe(out / "conv-sep", rid="s6-conv-sep",
+                     at=datetime(2026, 9, 30, 18, 0, tzinfo=TZ8), object_name=CONVERSION,
+                     rows=[(SEP, "total", Scope.ALL, "CNY", 1500000.0, 1600000.0,
+                            ObservationStatus.REPORTED)]),
+        publish_safe(out / "conv-oct", rid="s6-conv-oct",
+                     at=datetime(2026, 10, 30, 18, 0, tzinfo=TZ8), object_name=CONVERSION,
+                     rows=[(OCT, "total", Scope.ALL, "CNY", 1816200.0, 1446500.0,
+                            ObservationStatus.REPORTED)]),
+        publish_safe(out / "cb-sep", rid="s6-cb-sep",
+                     at=datetime(2026, 9, 30, 18, 0, tzinfo=TZ8), object_name=CROSSBORDER,
+                     rows=[(SEP, "total", Scope.CUSTOMER, "CNY", 4616000.0, 4300000.0,
+                            ObservationStatus.REPORTED)]),
+        publish_safe(out / "cb-oct", rid="s6-cb-oct",
+                     at=datetime(2026, 10, 30, 18, 0, tzinfo=TZ8), object_name=CROSSBORDER,
+                     rows=[(OCT, "total", Scope.CUSTOMER, "CNY", 5133000.0, 4616000.0,
+                            ObservationStatus.REPORTED)]),
+    ])
+    stores = world(out, safe=store)
+    built = build(mod, stores, strict=False)
+    assert built.snapshot_status == "blocked"
+    assert built.ready_for_render is False and built.summary is None
+    assert ("safe", "fx_conversion_customer_cny", "SAFE_OBSERVATION_MISSING") in {
+        (b["section"], b["key"], b["code"]) for b in built.blockers}
+    with pytest.raises(ViewError) as exc:
+        build(mod, stores, strict=True)
+    assert exc.value.code == "SNAPSHOT_BLOCKED"
+    with pytest.raises(ViewError) as exc:
+        mod.write_report_snapshot(built, tmp_path / "out")
+    assert exc.value.code == "SNAPSHOT_BLOCKED"
+
+
+def test_d2_official_ready_when_yield_observation_missing_or_calendar_uncovered_or_omitted(
+        tmp_path):
+    mod = _mod()
+
+    no_us = world(tmp_path / "a", yld=yield_fixture(tmp_path / "a", us_oct=False))
+    built_a = build(mod, no_us, strict=True)
+    assert built_a.snapshot_status == "ready" and built_a.blockers == ()
+    assert built_a.summary["yield_spread"]["spread_bp"] is None
+    assert built_a.summary["yield_spread"]["spread_pct"] is None
+    assert ("yield_spread", "cn_us_10y", "OBSERVATION_MISSING") in {
+        (a["section"], a["key"], a["code"]) for a in built_a.advisories}
+    assert built_a.payload["sections"]["yield_spread"]["status"] == "advisory"
+    written = mod.write_report_snapshot(built_a, tmp_path / "out")
+    assert mod.load_report_snapshot(written.snapshot_dir).payload == built_a.payload
+
+    gap_dir = tmp_path / "b"
+    gap_yield = YieldSpreadStore()
+    gap_yield.load([publish_calendar(gap_dir / "gcal", [
+        (CN10Y_CALENDAR_VERSION, CN10Y, date(2026, 9, 30), True,
+         date(2026, 9, 1), date(2026, 9, 30)),
+        (US10Y_CALENDAR_VERSION, US10Y, date(2026, 9, 30), True,
+         date(2026, 9, 1), date(2026, 9, 30)),
+        (CN10Y_CALENDAR_VERSION, CN10Y, date(2026, 10, 15), True,
+         date(2026, 10, 1), date(2026, 10, 15)),
+        (CN10Y_CALENDAR_VERSION, CN10Y, date(2026, 10, 31), True,
+         date(2026, 10, 17), date(2026, 10, 31)),
+        (US10Y_CALENDAR_VERSION, US10Y, date(2026, 10, 30), True,
+         date(2026, 10, 1), date(2026, 10, 31)),
+    ], batch_id="gap-cal")])
+    built_b = build(mod, world(gap_dir, yld=gap_yield), strict=True)
+    assert built_b.snapshot_status == "ready" and built_b.blockers == ()
+    assert built_b.summary["yield_spread"]["spread_bp"] is None
+    assert ("yield_spread", "cn_us_10y", "CALENDAR_UNCOVERED") in {
+        (a["section"], a["key"], a["code"]) for a in built_b.advisories}
+    assert built_b.payload["sections"]["yield_spread"]["status"] == "advisory"
+
+    omitted = world(tmp_path / "c", yld=None)
+    omitted["yield_store"] = None
+    built_c = build(mod, omitted, yield_store=None, strict=True)
+    assert built_c.snapshot_status == "ready" and built_c.blockers == ()
+    assert built_c.summary["yield_spread"]["spread_bp"] is None
+    assert built_c.payload["sections"]["yield_spread"]["status"] == "omitted"
+    codes_c = {a["code"] for a in built_c.advisories}
+    assert codes_c == {"YIELD_STORE_OMITTED"}
+    assert "macro.observation" not in _inputs_datasets(built_c)
+    for built in (built_a, built_b, built_c):
+        for adv in built.advisories:
+            assert not any(marker in adv["detail"]
+                           for marker in ("/tmp", "/workspace", "/home/", "/srv/")), \
+                adv["detail"]
+
+
+def test_d2_official_ready_when_macro_pending_withdrawn_or_suppressed_with_d3_slots_none(
+        tmp_path):
+    mod = _mod()
+    rows = [
+        ("cn_cpi_yoy", OCT, date(2026, 10, 31), 0.40, None, ObservationStatus.REPORTED),
+        ("cn_pmi", SEP, date(2026, 9, 30), 49.5, None, ObservationStatus.REPORTED),
+        ("cn_m2_yoy", OCT, date(2026, 10, 31), None, None, ObservationStatus.WITHDRAWN),
+        ("cn_ppi_yoy", OCT, date(2026, 10, 31), None, None, ObservationStatus.SUPPRESSED),
+    ]
+    out = tmp_path / "m"
+    stores = world(out, macro=macro_fixture(out, rows=rows))
+    series = ("cn_cpi_yoy", "cn_pmi", "cn_m2_yoy", "cn_ppi_yoy")
+    built = build(mod, stores, macro_series=series, strict=True)
+    assert built.snapshot_status == "ready"
+    assert built.blockers == ()
+    assert built.payload["sections"]["macro"]["status"] == "advisory"
+    macro = built.summary["macro"]
+    assert macro["cn_cpi_yoy"]["value"] == pytest.approx(0.40)
+    for sid in ("cn_pmi", "cn_m2_yoy", "cn_ppi_yoy"):
+        assert macro[sid]["value"] is None, sid
+    for sid in series:
+        assert macro[sid]["display_status"] is None, sid
+        assert macro[sid]["prior_reference"] is None, sid
+    assert macro["cn_pmi"]["state"] != STATE_VALUE
+    codes = [(a["section"], a["key"], a["code"]) for a in built.advisories]
+    assert ("macro", "cn_pmi", "MACRO_OBSERVATION_MISSING") in codes
+    assert ("macro", "cn_m2_yoy", "MACRO_OBSERVATION_WITHDRAWN") in codes
+    assert ("macro", "cn_ppi_yoy", "MACRO_OBSERVATION_SUPPRESSED") in codes
+    assert codes == sorted(codes)
+    pending = [a["detail"] for a in built.advisories if a["key"] == "cn_pmi"][0]
+    assert "pending_release" in pending and "/" not in pending
+    assert 49.5 not in [macro[sid]["value"] for sid in series]
+
+
+def test_d2_official_blocks_on_yield_and_macro_ambiguous_and_advisories_deterministic(
+        tmp_path):
+    mod = _mod()
+
+    amb = tmp_path / "y"
+    amb_store = YieldSpreadStore()
+    amb_store.load([
+        publish_calendar(amb / "cal", [
+            (CN10Y_CALENDAR_VERSION, CN10Y, date(2026, 9, 30), True,
+             date(2026, 9, 1), date(2026, 9, 30)),
+            (US10Y_CALENDAR_VERSION, US10Y, date(2026, 9, 30), True,
+             date(2026, 9, 1), date(2026, 9, 30)),
+            (CN10Y_CALENDAR_VERSION, CN10Y, date(2026, 10, 30), True,
+             date(2026, 10, 1), date(2026, 10, 31)),
+            (US10Y_CALENDAR_VERSION, US10Y, date(2026, 10, 30), True,
+             date(2026, 10, 1), date(2026, 10, 31)),
+        ], batch_id="amb-cal"),
+        publish_yield_obs(amb / "cn-sep", rid="amb-cn-sep",
+                          at=datetime(2026, 9, 30, 18, 0, tzinfo=TZ8), series=CN10Y,
+                          rows=[(date(2026, 9, 30), date(2026, 9, 30), 2.10,
+                                 date(2026, 9, 30), ObservationStatus.REPORTED)]),
+        publish_yield_obs(amb / "us-sep", rid="amb-us-sep",
+                          at=datetime(2026, 9, 30, 18, 0, tzinfo=TZ8), series=US10Y,
+                          rows=[(date(2026, 9, 30), date(2026, 9, 30), 2.30,
+                                 date(2026, 9, 30), ObservationStatus.REPORTED)]),
+        publish_yield_obs(amb / "cn-oct-a", rid="amb-cn-oct-a",
+                          at=datetime(2026, 10, 30, 18, 0, tzinfo=TZ8), series=CN10Y,
+                          rows=[(date(2026, 10, 30), date(2026, 10, 30), 2.45,
+                                 date(2026, 10, 30), ObservationStatus.REPORTED)]),
+        publish_yield_obs(amb / "cn-oct-b", rid="amb-cn-oct-b",
+                          at=datetime(2026, 10, 30, 10, 0, tzinfo=timezone.utc), series=CN10Y,
+                          rows=[(date(2026, 10, 30), date(2026, 10, 30), 2.60,
+                                 date(2026, 10, 30), ObservationStatus.REPORTED)]),
+        publish_yield_obs(amb / "us-oct", rid="amb-us-oct",
+                          at=datetime(2026, 10, 30, 18, 0, tzinfo=TZ8), series=US10Y,
+                          rows=[(date(2026, 10, 30), date(2026, 10, 30), 2.30,
+                                 date(2026, 10, 30), ObservationStatus.REPORTED)]),
+    ])
+    amb_world = world(amb, yld=amb_store)
+    built = build(mod, amb_world, strict=False)
+    assert built.snapshot_status == "blocked" and built.summary is None
+    assert ("yield_spread", "cn_us_10y", "YIELD_SPREAD_AMBIGUOUS") in {
+        (b["section"], b["key"], b["code"]) for b in built.blockers}
+    assert all(a["code"] != "YIELD_SPREAD_AMBIGUOUS" for a in built.advisories)
+    with pytest.raises(ViewError) as exc:
+        build(mod, amb_world, strict=True)
+    assert exc.value.code == "SNAPSHOT_BLOCKED"
+
+    amb_m = tmp_path / "m"
+    extra = [
+        publish_macro(amb_m / "a", rid="amb-macro-a",
+                      at=datetime(2026, 10, 31, 18, 0, tzinfo=TZ8),
+                      rows=[("cn_cpi_yoy", OCT, date(2026, 10, 31), 0.40, None,
+                             ObservationStatus.REPORTED)]),
+        publish_macro(amb_m / "b", rid="amb-macro-b",
+                      at=datetime(2026, 10, 31, 10, 0, tzinfo=timezone.utc),
+                      rows=[("cn_cpi_yoy", OCT, date(2026, 10, 31), 0.55, None,
+                             ObservationStatus.REPORTED)]),
+    ]
+    amb_macro = ViewStore()
+    amb_macro.load(extra)
+    amb_m_world = world(amb_m, macro=amb_macro)
+    built_m = build(mod, amb_m_world, macro_series=("cn_cpi_yoy",), strict=False)
+    assert built_m.snapshot_status == "blocked" and built_m.summary is None
+    assert ("macro", "cn_cpi_yoy", "AVAILABLE_AT_AMBIGUOUS") in {
+        (b["section"], b["key"], b["code"]) for b in built_m.blockers}
+    assert all(a["code"] != "AVAILABLE_AT_AMBIGUOUS" for a in built_m.advisories)
+
+    det = tmp_path / "d"
+    stores = world(det, yld=yield_fixture(det, us_oct=False),
+                   macro=macro_fixture(det, rows=[
+                       ("cn_pmi", SEP, date(2026, 9, 30), 49.5, None,
+                        ObservationStatus.REPORTED)]))
+    first = build(mod, stores, macro_series=("cn_pmi",),
+                  generated_at=datetime(2026, 11, 1, 9, 0, tzinfo=TZ8))
+    second = build(mod, stores, macro_series=("cn_pmi",),
+                   generated_at=datetime(2026, 11, 1, 23, 0, tzinfo=TZ8))
+    assert first.snapshot_status == "ready" and first.blockers == ()
+    assert len(first.advisories) >= 2
+    assert first.payload_bytes == second.payload_bytes
+    assert first.snapshot.manifest_sha256 == second.snapshot.manifest_sha256
+    tuples = [(a["section"], a["key"], a["code"], a["detail"]) for a in first.advisories]
+    assert tuples == sorted(tuples)
+    written = mod.write_report_snapshot(first, tmp_path / "out")
+    pointer = json.loads(written.pointer_path.read_text(encoding="utf-8"))
+    assert len(pointer) == 14 and "advisories" not in pointer
+
+
+def test_d2_correction_notice_build_write_replay_and_original_immutability(tmp_path):
+    mod = _mod()
+    official = build(mod, world(tmp_path))
+    assert official.snapshot_status == "ready"
+    target = mod.write_report_snapshot(official, tmp_path / "out")
+    original_snapshot = target.snapshot_path.read_bytes()
+    original_pointer = target.pointer_path.read_bytes()
+
+    notice = mod.build_correction_notice(
+        target_snapshot_dir=target.snapshot_dir,
+        target_manifest_sha256=target.manifest_sha256,
+        report_version=1, rules_version="rules-v1",
+        reason_code="DATA_REVISED",
+        reason_detail="  10 月代客结售汇来源口径更正  ",
+        affected_sections=["summary", "safe", "safe"],
+        as_of=datetime(2026, 11, 2, 9, 0, tzinfo=TZ8),
+        generated_at=datetime(2026, 11, 2, 9, 30, tzinfo=TZ8),
+    )
+    assert notice.snapshot.report_kind == "correction_notice"
+    assert notice.snapshot.report_month == OCT
+    assert notice.snapshot.inputs == ()
+    assert notice.snapshot_status == "ready" and notice.ready_for_render is True
+    assert notice.blockers == () and notice.advisories == ()
+    assert notice.payload["correction"]["affected_sections"] == ["safe", "summary"]
+    assert notice.payload["correction"]["reason_detail"] == "10 月代客结售汇来源口径更正"
+    assert notice.payload["summary"] == notice.payload["correction"]
+    assert "base_month" not in notice.payload and "sections" not in notice.payload
+
+    written1 = mod.write_report_snapshot(notice, tmp_path / "out")
+    assert written1.snapshot_dir == (
+        tmp_path / "out" / "report.snapshot" / "correction_notice" / "2026-10" / "v1")
+    notice2 = mod.build_correction_notice(
+        target_snapshot_dir=target.snapshot_dir,
+        target_manifest_sha256=target.manifest_sha256,
+        report_version=2, rules_version="rules-v1",
+        reason_code="ERRATA", reason_detail="追加说明",
+        affected_sections=["macro"],
+        as_of=datetime(2026, 11, 3, 9, 0, tzinfo=TZ8),
+        generated_at=datetime(2026, 11, 3, 9, 30, tzinfo=TZ8),
+    )
+    written2 = mod.write_report_snapshot(notice2, tmp_path / "out")
+    assert written2.snapshot_dir.name == "v2"
+
+    assert target.snapshot_path.read_bytes() == original_snapshot
+    assert target.pointer_path.read_bytes() == original_pointer
+    assert mod._sha256(target.snapshot_path.read_bytes()) == target.manifest_sha256
+
+    loaded = mod.load_report_snapshot(written1.snapshot_dir)
+    assert loaded.payload == notice.payload
+    assert loaded.summary == notice.payload["correction"]
+    assert loaded.advisories == ()
+    explicit = mod.load_report_snapshot(
+        written1.snapshot_dir, target_snapshot_dir=target.snapshot_dir)
+    assert explicit.snapshot.manifest_sha256 == loaded.snapshot.manifest_sha256
+    with pytest.raises(ViewError) as exc:
+        mod.write_report_snapshot(notice, tmp_path / "out")
+    assert exc.value.code == "SNAPSHOT_ALREADY_EXISTS"
+
+
+def test_d2_correction_notice_rejects_invalid_args_and_detects_tampered_original(tmp_path):
+    mod = _mod()
+    official = build(mod, world(tmp_path))
+    target = mod.write_report_snapshot(official, tmp_path / "out")
+    good_sha = target.manifest_sha256
+    good = dict(
+        target_snapshot_dir=target.snapshot_dir,
+        target_manifest_sha256=good_sha,
+        report_version=1, rules_version="rules-v1",
+        reason_code="DATA_REVISED", reason_detail="更正",
+        affected_sections=["fx"],
+        as_of=datetime(2026, 11, 2, 9, 0, tzinfo=TZ8),
+        generated_at=datetime(2026, 11, 2, 9, 30, tzinfo=TZ8),
+    )
+
+    bad = dict(good, target_snapshot_dir=tmp_path / "nowhere")
+    with pytest.raises(ViewError) as exc:
+        mod.build_correction_notice(**bad)
+    assert exc.value.code == "POINTER_MISSING"
+
+    bad = dict(good, target_manifest_sha256="f" * 64)
+    with pytest.raises(ViewError) as exc:
+        mod.build_correction_notice(**bad)
+    assert exc.value.code == "CORRECTION_TARGET_MISMATCH"
+
+    blocked = build(mod, world(tmp_path / "blk", fx=fx_fixture(
+        tmp_path / "blk", sep_cfets=False)))
+    blocked_written = mod.write_report_snapshot(
+        blocked, tmp_path / "out-blk", allow_blocked=True)
+    bad = dict(good, target_snapshot_dir=blocked_written.snapshot_dir,
+               target_manifest_sha256=blocked_written.manifest_sha256)
+    with pytest.raises(ViewError) as exc:
+        mod.build_correction_notice(**bad)
+    assert exc.value.code == "CORRECTION_TARGET_INVALID"
+
+    first_notice = mod.build_correction_notice(**good)
+    first_written = mod.write_report_snapshot(first_notice, tmp_path / "out")
+    bad = dict(good, target_snapshot_dir=first_written.snapshot_dir,
+               target_manifest_sha256=first_written.manifest_sha256)
+    with pytest.raises(ViewError) as exc:
+        mod.build_correction_notice(**bad)
+    assert exc.value.code == "CORRECTION_TARGET_INVALID"
+
+    for field, value in (("reason_code", "WHATEVER"), ("reason_detail", "   "),
+                         ("affected_sections", []), ("affected_sections", ["nope"]),
+                         ("affected_sections", "fx"),
+                         ("report_version", 0), ("rules_version", "")):
+        bad = dict(good)
+        bad[field] = value
+        with pytest.raises(ViewError) as exc:
+            mod.build_correction_notice(**bad)
+        expected = {"report_version": "REPORT_VERSION_INVALID",
+                    "rules_version": "RULES_VERSION_INVALID"}.get(field, "CORRECTION_INVALID")
+        assert exc.value.code == expected, (field, value, exc.value.code)
+
+    bad = dict(good, as_of=datetime(2026, 10, 15, 9, 0, tzinfo=TZ8),
+               generated_at=datetime(2026, 10, 15, 9, 30, tzinfo=TZ8))
+    with pytest.raises(ViewError) as exc:
+        mod.build_correction_notice(**bad)
+    assert exc.value.code == "CORRECTION_INVALID"
+
+    tampered_snapshot = target.snapshot_path.read_bytes()
+    target.snapshot_path.write_bytes(tampered_snapshot[:-1] + b" ")
+    with pytest.raises(ViewError) as exc:
+        mod.load_report_snapshot(first_written.snapshot_dir)
+    assert exc.value.code in ("SNAPSHOT_HASH_MISMATCH", "CORRECTION_TARGET_MISMATCH")
+
+
+def test_d2_verify_snapshot_inputs_passes_and_rejects_missing_or_tampered_batches(tmp_path):
+    mod = _mod()
+    root = tmp_path / "w"
+    built = build(mod, world(root))
+    written = mod.write_report_snapshot(built, tmp_path / "out")
+    loaded = mod.load_report_snapshot(written.snapshot_dir)
+
+    dirs = []
+    for sub in ("fx", "safe", "yld"):
+        dirs.extend(_manifest_dirs(root / sub))
+    mapping = {}
+    for path in dirs:
+        header = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
+        mapping[(header["dataset"], header["batch_id"])] = path
+
+    assert dirs, "夹具未产出任何批次目录"
+    expected = tuple(built.snapshot.inputs)
+    for obj in (loaded, built, built.snapshot):
+        refs = mod.verify_snapshot_inputs(obj, dirs)
+        assert tuple(f"{r.dataset}/{r.batch_id}@{r.manifest_sha256}" for r in refs) == expected
+        refs_map = mod.verify_snapshot_inputs(obj, mapping)
+        assert refs_map == refs
+
+    fewer = list(dirs)
+    fewer.remove(next(p for p in dirs if "oct" in p.name and "fx.price_month_end" in str(p)))
+    with pytest.raises(ViewError) as exc:
+        mod.verify_snapshot_inputs(loaded, fewer)
+    assert exc.value.code == "INPUT_BATCH_MISSING"
+
+    tamper = next(p for p in dirs if "oct" in p.name and "fx.price_month_end" in str(p))
+    raw = (tamper / "manifest.json").read_bytes()
+    (tamper / "manifest.json").write_bytes(raw + b" ")
+    with pytest.raises(ViewError) as exc:
+        mod.verify_snapshot_inputs(loaded, dirs)
+    assert exc.value.code == "INPUT_BATCH_HASH_MISMATCH"
+    (tamper / "manifest.json").write_bytes(raw)
+
+    data_file = json.loads((tamper / "manifest.json").read_text(encoding="utf-8"))["data_file"]
+    (tamper / data_file).write_bytes(b"corrupted")
+    with pytest.raises(ViewError) as exc:
+        mod.verify_snapshot_inputs(loaded, dirs)
+    assert exc.value.code == "INPUT_BATCH_INVALID"
+
+    staging = tmp_path / ".staging-fake"
+    staging.mkdir()
+    with pytest.raises(ViewError) as exc:
+        mod.verify_snapshot_inputs(loaded, [*dirs, staging])
+    assert exc.value.code == "INPUT_BATCH_INVALID"
+
+    with pytest.raises(ViewError) as exc:
+        mod.verify_snapshot_inputs({"inputs": []}, dirs)
+    assert exc.value.code == "SNAPSHOT_INVALID"
+
+    with pytest.raises(ViewError) as exc:
+        mod.verify_snapshot_inputs(loaded, dirs[0])
+    assert exc.value.code == "INPUT_BATCH_INVALID"
+
+
+def test_d2_snapshot_top_level_keys_and_all_new_exports(tmp_path):
+    mod = _mod()
+    flash = mod.build_report_snapshot(
+        report_month=OCT, report_kind="flash", report_version=1,
+        rules_version="rules-v1", fx_store=fx_fixture(tmp_path / "f"),
+        generated_at=datetime(2026, 11, 1, 9, 0, tzinfo=TZ8))
+    official = build(mod, world(tmp_path / "o"))
+    target = mod.write_report_snapshot(official, tmp_path / "out")
+    notice = mod.build_correction_notice(
+        target_snapshot_dir=target.snapshot_dir,
+        target_manifest_sha256=target.manifest_sha256,
+        report_version=1, rules_version="rules-v1", reason_code="ERRATA",
+        reason_detail="勘误", affected_sections=["fx"],
+        as_of=datetime(2026, 11, 2, 9, 0, tzinfo=TZ8),
+        generated_at=datetime(2026, 11, 2, 9, 30, tzinfo=TZ8))
+
+    common = {
+        "schema_version", "object_name", "report_month", "base_month", "report_kind",
+        "report_version", "as_of", "cutoff_source", "rules_version", "snapshot_status",
+        "ready_for_render", "input_batches", "blockers", "advisories", "sections", "summary",
+    }
+    assert set(flash.payload) == common
+    assert set(official.payload) == common
+    assert len(common) == 16
+    correction_keys = (common - {"base_month", "sections"}) | {"correction"}
+    assert set(notice.payload) == correction_keys
+    assert len(correction_keys) == 15
+
+    exports = (
+        "KIND_FLASH", "KIND_OFFICIAL", "KIND_CORRECTION_NOTICE", "ALLOWED_REPORT_KINDS",
+        "STATUS_ADVISORY", "STATUS_SKIPPED", "STATUS_OMITTED", "ReleaseGatePolicy",
+        "RELEASE_GATE_TABLE_V1", "get_release_gate", "classify_domain_issue",
+        "CODE_SAFE_CUSTOMER_CONVERSION_REQUIRED", "CODE_YIELD_STORE_OMITTED",
+        "CODE_CORRECTION_INVALID", "CODE_CORRECTION_TARGET_INVALID",
+        "CODE_CORRECTION_TARGET_MISMATCH", "CODE_INPUT_BATCH_MISSING",
+        "CODE_INPUT_BATCH_HASH_MISMATCH", "CODE_INPUT_BATCH_IDENTITY_MISMATCH",
+        "CODE_INPUT_BATCH_INVALID", "CORRECTION_REASON_CODES",
+        "CORRECTION_AFFECTED_SECTIONS", "build_correction_notice", "verify_snapshot_inputs",
+    )
+    assert len(exports) == 24
+    for name in exports:
+        assert name in mod.__all__, name
+        assert hasattr(mod, name), name
+
+
+def test_d2_official_yield_withdrawn_suppressed_base_missing_advisory_and_invalid_blocks(
+        tmp_path):
+    mod = _mod()
+
+    base_missing_dir = tmp_path / "bm"
+    bm = YieldSpreadStore()
+    bm.load([
+        publish_calendar(base_missing_dir / "cal", [
+            (CN10Y_CALENDAR_VERSION, CN10Y, date(2026, 9, 30), True,
+             date(2026, 9, 1), date(2026, 9, 30)),
+            (US10Y_CALENDAR_VERSION, US10Y, date(2026, 9, 30), True,
+             date(2026, 9, 1), date(2026, 9, 30)),
+            (CN10Y_CALENDAR_VERSION, CN10Y, date(2026, 10, 30), True,
+             date(2026, 10, 1), date(2026, 10, 31)),
+            (US10Y_CALENDAR_VERSION, US10Y, date(2026, 10, 30), True,
+             date(2026, 10, 1), date(2026, 10, 31)),
+        ], batch_id="bm-cal"),
+        publish_yield_obs(base_missing_dir / "cn-sep", rid="bm-cn-sep",
+                          at=datetime(2026, 9, 30, 18, 0, tzinfo=TZ8), series=CN10Y,
+                          rows=[(date(2026, 9, 30), date(2026, 9, 30), 2.10,
+                                 date(2026, 9, 30), ObservationStatus.REPORTED)]),
+        publish_yield_obs(base_missing_dir / "cn-oct", rid="bm-cn-oct",
+                          at=datetime(2026, 10, 30, 18, 0, tzinfo=TZ8), series=CN10Y,
+                          rows=[(date(2026, 10, 30), date(2026, 10, 30), 2.45,
+                                 date(2026, 10, 30), ObservationStatus.REPORTED)]),
+        publish_yield_obs(base_missing_dir / "us-oct", rid="bm-us-oct",
+                          at=datetime(2026, 10, 30, 18, 0, tzinfo=TZ8), series=US10Y,
+                          rows=[(date(2026, 10, 30), date(2026, 10, 30), 2.30,
+                                 date(2026, 10, 30), ObservationStatus.REPORTED)]),
+    ])
+    bm_world = world(tmp_path / "a", yld=bm)
+    built_a = build(mod, bm_world, strict=True)
+    assert built_a.snapshot_status == "ready" and built_a.blockers == ()
+    assert built_a.summary["yield_spread"]["spread_bp"] == pytest.approx(15.0)
+    assert built_a.summary["yield_spread"]["spread_change_bp"] is None
+    assert ("yield_spread", "cn_us_10y", "BASE_OBSERVATION_MISSING") in {
+        (a["section"], a["key"], a["code"]) for a in built_a.advisories}
+
+    for status, code in ((ObservationStatus.WITHDRAWN, "OBSERVATION_WITHDRAWN"),
+                         (ObservationStatus.SUPPRESSED, "OBSERVATION_SUPPRESSED")):
+        tag = status.value
+        d = tmp_path / f"y-{tag}"
+        store = YieldSpreadStore()
+        store.load([
+            publish_calendar(d / "cal", [
+                (CN10Y_CALENDAR_VERSION, CN10Y, date(2026, 9, 30), True,
+                 date(2026, 9, 1), date(2026, 9, 30)),
+                (US10Y_CALENDAR_VERSION, US10Y, date(2026, 9, 30), True,
+                 date(2026, 9, 1), date(2026, 9, 30)),
+                (CN10Y_CALENDAR_VERSION, CN10Y, date(2026, 10, 30), True,
+                 date(2026, 10, 1), date(2026, 10, 31)),
+                (US10Y_CALENDAR_VERSION, US10Y, date(2026, 10, 30), True,
+                 date(2026, 10, 1), date(2026, 10, 31)),
+            ], batch_id=f"cal-{tag}"),
+            publish_yield_obs(d / "cn-sep", rid=f"cn-sep-{tag}",
+                              at=datetime(2026, 9, 30, 18, 0, tzinfo=TZ8), series=CN10Y,
+                              rows=[(date(2026, 9, 30), date(2026, 9, 30), 2.10,
+                                     date(2026, 9, 30), ObservationStatus.REPORTED)]),
+            publish_yield_obs(d / "us-sep", rid=f"us-sep-{tag}",
+                              at=datetime(2026, 9, 30, 18, 0, tzinfo=TZ8), series=US10Y,
+                              rows=[(date(2026, 9, 30), date(2026, 9, 30), 2.30,
+                                     date(2026, 9, 30), ObservationStatus.REPORTED)]),
+            publish_yield_obs(d / "cn-oct", rid=f"cn-oct-{tag}",
+                              at=datetime(2026, 10, 30, 18, 0, tzinfo=TZ8), series=CN10Y,
+                              rows=[(date(2026, 10, 30), date(2026, 10, 30), 2.45,
+                                     date(2026, 10, 30), ObservationStatus.REPORTED)]),
+            publish_yield_obs(d / "us-oct", rid=f"us-oct-{tag}",
+                              at=datetime(2026, 10, 30, 18, 0, tzinfo=TZ8), series=US10Y,
+                              rows=[(date(2026, 10, 30), date(2026, 10, 30), None,
+                                     date(2026, 10, 30), status)]),
+        ])
+        built = build(mod, world(d, yld=store), strict=True)
+        assert built.snapshot_status == "ready", tag
+        assert built.blockers == (), tag
+        assert built.summary["yield_spread"]["spread_bp"] is None, tag
+        assert ("yield_spread", "cn_us_10y", code) in {
+            (a["section"], a["key"], a["code"]) for a in built.advisories}, tag
+
+    nan_dir = tmp_path / "nan"
+    nan_store = yield_fixture(nan_dir)
+    nan_store.conn.execute(
+        "UPDATE obs SET value = ? WHERE series_id = ? AND observation_date = ?",
+        [float("nan"), CN10Y, date(2026, 10, 30)])
+    built_nan = build(mod, world(nan_dir, yld=nan_store), strict=False)
+    assert built_nan.snapshot_status == "blocked" and built_nan.summary is None
+    assert ("yield_spread", "cn_us_10y", "OBSERVATION_INVALID") in {
+        (b["section"], b["key"], b["code"]) for b in built_nan.blockers}
+    assert all(a["code"] != "OBSERVATION_INVALID" for a in built_nan.advisories)
+
+    m_nan_dir = tmp_path / "mnan"
+    m_nan = macro_fixture(m_nan_dir)
+    m_nan.conn.execute(
+        "UPDATE obs SET value = ? WHERE series_id = ?", [float("nan"), "cn_cpi_yoy"])
+    built_m = build(mod, world(m_nan_dir, macro=m_nan),
+                    macro_series=("cn_cpi_yoy",), strict=False)
+    assert built_m.snapshot_status == "blocked" and built_m.summary is None
+    assert ("macro", "cn_cpi_yoy", "MACRO_OBSERVATION_INVALID") in {
+        (b["section"], b["key"], b["code"]) for b in built_m.blockers}
+    assert all(a["code"] != "MACRO_OBSERVATION_INVALID" for a in built_m.advisories)
