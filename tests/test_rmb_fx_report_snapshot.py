@@ -1,5 +1,6 @@
 """report.snapshot：四域总装、确定性冻结、原子落盘与离线回放。"""
 
+import hashlib
 import importlib
 import json
 import math
@@ -1861,3 +1862,147 @@ def test_d3_s2_redundant_need_macro_dead_code_removed(tmp_path):
     assert built.snapshot_status == "ready"
     assert built.payload["sections"]["macro"]["status"] == "skipped"
     assert built.summary["macro"] is None
+
+
+# --------------------------------------------------------------------------- #
+# Task D4 · 人工政策事件清单绑定（默认 None 时与 D3 逐字节一致）
+# --------------------------------------------------------------------------- #
+def _policy_manifest(report_month=OCT):
+    pe = importlib.import_module("src.domains.rmb_fx.policy_events")
+    return pe.build_policy_events_manifest(report_month, [
+        pe.PolicyEvent(
+            event_id="cn-rate-1", economy="CN", event_type="policy_rate",
+            announced_date=date(2026, 10, 15), effective_date=date(2026, 10, 20),
+            summary="公开市场操作利率下调 10bp", raw_source="PBOC 公告 fixture-001"),
+        pe.PolicyEvent(
+            event_id="us-fed-1", economy="US", event_type="forward_guidance",
+            announced_date=date(2026, 10, 25), effective_date=None,
+            summary="美联储官员释放鸽派信号", raw_source="FED fixture-002"),
+    ])
+
+
+def test_d4_snapshot_binding_default_none_is_byte_identical_to_d3(tmp_path):
+    mod = _mod()
+    stores = world(tmp_path, macro=macro_fixture(tmp_path))
+    explicit_none = build(mod, stores, macro_series=("cn_cpi_yoy",), policy_events=None)
+    baseline = build(mod, stores, macro_series=("cn_cpi_yoy",))
+
+    assert explicit_none.payload_bytes == baseline.payload_bytes
+    assert explicit_none.snapshot.manifest_sha256 == baseline.snapshot.manifest_sha256
+    assert set(explicit_none.payload) == set(baseline.payload)
+    assert len(explicit_none.payload) == 16
+    assert set(explicit_none.payload["sections"]) == {
+        "fx", "safe", "yield_spread", "macro"}
+    assert set(explicit_none.summary) == {"fx", "safe", "yield_spread", "macro"}
+    written = mod.write_report_snapshot(baseline, tmp_path / "snap")
+    pointer = json.loads((written.snapshot_dir / "pointer.json").read_text(encoding="utf-8"))
+    assert len(pointer) == 14
+    loaded = mod.load_report_snapshot(written.snapshot_dir)
+    assert "policy_events" not in loaded.payload["sections"]
+
+
+def test_d4_official_embeds_policy_events_without_changing_top_level_keys(tmp_path):
+    mod = _mod()
+    pe = importlib.import_module("src.domains.rmb_fx.policy_events")
+    manifest = _policy_manifest()
+    stores = world(tmp_path, macro=macro_fixture(tmp_path))
+    baseline = build(mod, stores, macro_series=("cn_cpi_yoy",))
+    bound = build(mod, stores, macro_series=("cn_cpi_yoy",), policy_events=manifest)
+
+    assert bound.snapshot_status == "ready"
+    assert len(bound.payload) == 16
+    assert set(bound.payload["sections"]) == {
+        "fx", "safe", "yield_spread", "macro", "policy_events"}
+    assert set(bound.summary) == {"fx", "safe", "yield_spread", "macro"}
+    embedded = bound.payload["sections"]["policy_events"]
+    assert embedded["manifest_sha256"] == manifest.manifest_sha256
+    assert embedded["report_month"] == "2026-10-01"
+    assert [e["event_id"] for e in embedded["events"]] == ["cn-rate-1", "us-fed-1"]
+    assert bound.snapshot.manifest_sha256 != baseline.snapshot.manifest_sha256
+    assert bound.summary["fx"] == baseline.summary["fx"]
+
+    written = mod.write_report_snapshot(bound, tmp_path / "snap")
+    loaded = mod.load_report_snapshot(written.snapshot_dir)
+    assert loaded.payload["sections"]["policy_events"] == embedded
+    assert loaded.snapshot.manifest_sha256 == bound.snapshot.manifest_sha256
+
+    written_pe = pe.write_policy_events_manifest(manifest, tmp_path / "pe")
+    assert pe.load_policy_events_manifest(written_pe.manifest_dir) == manifest
+
+    tampered_dir = tmp_path / "tampered"
+    import shutil
+    shutil.copytree(written.snapshot_dir, tampered_dir)
+    snapshot_path = tampered_dir / "snapshot.json"
+    payload = json.loads(snapshot_path.read_bytes().decode("utf-8"))
+    payload["sections"]["policy_events"]["events"][0]["summary"] = "被篡改的摘要"
+    new_bytes = mod.canonical_json_bytes(payload)
+    snapshot_path.write_bytes(new_bytes)
+    pointer_path = tampered_dir / "pointer.json"
+    pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
+    pointer["manifest_sha256"] = hashlib.sha256(new_bytes).hexdigest()
+    pointer_path.write_text(json.dumps(pointer, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(ViewError) as exc:
+        mod.load_report_snapshot(tampered_dir)
+    assert exc.value.code == "POLICY_EVENTS_HASH_MISMATCH"
+
+
+def test_d4_policy_events_type_month_and_hash_guards(tmp_path):
+    mod = _mod()
+    pe = importlib.import_module("src.domains.rmb_fx.policy_events")
+    stores = world(tmp_path, macro=macro_fixture(tmp_path))
+
+    with pytest.raises(ViewError) as exc:
+        build(mod, stores, macro_series=("cn_cpi_yoy",), policy_events={"events": []})
+    assert exc.value.code == "POLICY_EVENTS_INVALID"
+
+    sep_manifest = _policy_manifest(SEP)
+    with pytest.raises(ViewError) as exc:
+        build(mod, stores, macro_series=("cn_cpi_yoy",), policy_events=sep_manifest)
+    assert exc.value.code == "POLICY_EVENTS_MONTH_MISMATCH"
+
+    good = _policy_manifest()
+    import dataclasses
+    forged = dataclasses.replace(good, manifest_sha256="0" * 64)
+    with pytest.raises(ViewError) as exc:
+        build(mod, stores, macro_series=("cn_cpi_yoy",), policy_events=forged)
+    assert exc.value.code == "POLICY_EVENTS_HASH_MISMATCH"
+
+    assert pe.POLICY_EVENTS_OBJECT == "report.policy_events"
+    assert mod.CODE_POLICY_EVENTS_INVALID == "POLICY_EVENTS_INVALID"
+    assert mod.CODE_POLICY_EVENTS_MONTH_MISMATCH == "POLICY_EVENTS_MONTH_MISMATCH"
+    assert mod.CODE_POLICY_EVENTS_HASH_MISMATCH == "POLICY_EVENTS_HASH_MISMATCH"
+    assert "CODE_POLICY_EVENTS_INVALID" in mod.__all__
+
+
+def test_d4_flash_skips_policy_events_and_rejects_injected_section(tmp_path):
+    mod = _mod()
+    manifest = _policy_manifest()
+    stores = world(tmp_path, macro=macro_fixture(tmp_path))
+    flash = mod.build_report_snapshot(
+        report_month=OCT, report_kind="flash", report_version=1, rules_version="rules-v1",
+        fx_store=stores["fx_store"], policy_events=manifest,
+        generated_at=datetime(2026, 11, 1, 9, 0, tzinfo=TZ8))
+    assert flash.snapshot_status == "ready"
+    assert len(flash.payload) == 16
+    assert set(flash.payload["sections"]) == {"fx", "safe", "yield_spread", "macro"}
+    assert flash.payload["sections"]["macro"]["status"] == "skipped"
+
+    flash_none = mod.build_report_snapshot(
+        report_month=OCT, report_kind="flash", report_version=1, rules_version="rules-v1",
+        fx_store=stores["fx_store"], generated_at=datetime(2026, 11, 1, 9, 0, tzinfo=TZ8))
+    assert flash.payload_bytes == flash_none.payload_bytes
+
+    written = mod.write_report_snapshot(flash, tmp_path / "snap")
+    snapshot_path = written.snapshot_dir / "snapshot.json"
+    payload = json.loads(snapshot_path.read_bytes().decode("utf-8"))
+    payload["sections"]["policy_events"] = manifest.to_dict()
+    new_bytes = mod.canonical_json_bytes(payload)
+    snapshot_path.write_bytes(new_bytes)
+    pointer_path = written.snapshot_dir / "pointer.json"
+    pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
+    pointer["manifest_sha256"] = hashlib.sha256(new_bytes).hexdigest()
+    pointer_path.write_text(json.dumps(pointer, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(ViewError) as exc:
+        mod.load_report_snapshot(written.snapshot_dir)
+    assert exc.value.code == "SNAPSHOT_INVALID"
+    assert "policy_events" in exc.value.message

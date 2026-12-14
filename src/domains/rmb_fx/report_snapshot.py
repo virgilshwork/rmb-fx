@@ -30,6 +30,12 @@ from src.domains.rmb_fx.fx_monthly import (
     CFETS, USDCNH, USDCNY, CODE_FLASH_BLOCKED, FxStore,
 )
 from src.domains.rmb_fx.gates import GateError, check_as_of_order, check_object_layer
+from src.domains.rmb_fx.policy_events import (
+    CODE_POLICY_EVENTS_HASH_MISMATCH as _PE_CODE_HASH_MISMATCH,
+    PolicyEventsError,
+    PolicyEventsManifest,
+    parse_policy_events_dict,
+)
 from src.domains.rmb_fx.monthly import (
     STATE_MISSING, STATE_SUPPRESSED, STATE_VALUE, STATE_WITHDRAWN, MonthlyError,
     MonthlyReport, TZ, month_window,
@@ -71,6 +77,9 @@ CODE_POINTER_MISSING = "POINTER_MISSING"
 CODE_POINTER_INVALID = "POINTER_INVALID"
 CODE_SNAPSHOT_FILE_MISSING = "SNAPSHOT_FILE_MISSING"
 CODE_SNAPSHOT_INVALID = "SNAPSHOT_INVALID"
+CODE_POLICY_EVENTS_INVALID = "POLICY_EVENTS_INVALID"
+CODE_POLICY_EVENTS_MONTH_MISMATCH = "POLICY_EVENTS_MONTH_MISMATCH"
+CODE_POLICY_EVENTS_HASH_MISMATCH = "POLICY_EVENTS_HASH_MISMATCH"
 CODE_SNAPSHOT_HASH_MISMATCH = "SNAPSHOT_HASH_MISMATCH"
 
 CODE_MACRO_OBSERVATION_MISSING = "MACRO_OBSERVATION_MISSING"
@@ -289,6 +298,8 @@ __all__ = [
     "CODE_LAYER_MISMATCH", "CODE_SNAPSHOT_ALREADY_EXISTS", "CODE_SNAPSHOT_NOT_COMMITTED",
     "CODE_SYMLINK_ESCAPE", "CODE_POINTER_MISSING", "CODE_POINTER_INVALID",
     "CODE_SNAPSHOT_FILE_MISSING", "CODE_SNAPSHOT_INVALID", "CODE_SNAPSHOT_HASH_MISMATCH",
+    "CODE_POLICY_EVENTS_INVALID", "CODE_POLICY_EVENTS_MONTH_MISMATCH",
+    "CODE_POLICY_EVENTS_HASH_MISMATCH",
     "CODE_MACRO_OBSERVATION_MISSING", "CODE_MACRO_OBSERVATION_WITHDRAWN",
     "CODE_MACRO_OBSERVATION_SUPPRESSED", "CODE_MACRO_OBSERVATION_INVALID",
     "SafeMetricSpec", "DEFAULT_SAFE_SPECS", "YieldSpreadSpec", "DEFAULT_YIELD_SPEC",
@@ -849,6 +860,18 @@ def _validate_specs(fx_series: Sequence[str], safe_specs: Sequence[SafeMetricSpe
     return tuple(fx_list), tuple(specs), tuple(macro_list)
 
 
+def _sections_payload(fx_section: dict[str, Any], safe_section: dict[str, Any],
+                      yield_section: dict[str, Any], macro_section: dict[str, Any],
+                      policy_events: PolicyEventsManifest | None) -> dict[str, Any]:
+    sections: dict[str, Any] = {
+        "fx": fx_section, "safe": safe_section,
+        "yield_spread": yield_section, "macro": macro_section,
+    }
+    if policy_events is not None:
+        sections["policy_events"] = policy_events.to_dict()
+    return sections
+
+
 def build_report_snapshot(
     *,
     report_month: date,
@@ -866,6 +889,7 @@ def build_report_snapshot(
     safe_specs: Sequence[SafeMetricSpec] = DEFAULT_SAFE_SPECS,
     yield_spec: YieldSpreadSpec = DEFAULT_YIELD_SPEC,
     macro_series: Sequence[str] = (),
+    policy_events: PolicyEventsManifest | None = None,
     strict: bool = False,
 ) -> BuiltSnapshot:
     """同截面总装：按固定 v1 分级门禁判定必选域（阻断）与可选域（披露）。"""
@@ -930,6 +954,29 @@ def build_report_snapshot(
         validate_macro=need_macro,
         require_customer_conversion=policy.require_customer_conversion,
     )
+
+    validated_policy: PolicyEventsManifest | None = None
+    if report_kind == KIND_OFFICIAL and policy_events is not None:
+        if not isinstance(policy_events, PolicyEventsManifest):
+            raise ViewError(
+                CODE_POLICY_EVENTS_INVALID,
+                "policy_events 必须为 PolicyEventsManifest 实例"
+                f"（收到 {type(policy_events).__name__}）",
+            )
+        try:
+            validated_policy = parse_policy_events_dict(policy_events.to_dict())
+        except PolicyEventsError as exc:
+            code = (CODE_POLICY_EVENTS_HASH_MISMATCH
+                    if exc.code == _PE_CODE_HASH_MISMATCH
+                    else CODE_POLICY_EVENTS_INVALID)
+            raise ViewError(code, exc.message) from exc
+        if validated_policy.report_month != curr_start:
+            raise ViewError(
+                CODE_POLICY_EVENTS_MONTH_MISMATCH,
+                f"policy_events.report_month="
+                f"{validated_policy.report_month.isoformat()} 与报告月份 "
+                f"{curr_start.isoformat()} 不一致",
+            )
 
     fx_section, fx_blockers = _collect_fx(fx_store, fx_list, curr_start, base_start, cutoff)
     blockers: list[dict[str, str]] = list(fx_blockers)
@@ -1006,10 +1053,8 @@ def build_report_snapshot(
         "input_batches": input_batches,
         "blockers": blockers,
         "advisories": advisories,
-        "sections": {
-            "fx": fx_section, "safe": safe_section,
-            "yield_spread": yield_section, "macro": macro_section,
-        },
+        "sections": _sections_payload(
+            fx_section, safe_section, yield_section, macro_section, validated_policy),
         "summary": summary,
     }
     payload_bytes = canonical_json_bytes(payload)
@@ -1228,6 +1273,40 @@ def _assert_inside(path: Path, resolved_dir: Path, label: str) -> Path:
     return path
 
 
+def _verify_embedded_policy_events(payload: dict[str, Any],
+                                   pointer: dict[str, Any]) -> None:
+    sections = payload.get("sections")
+    if sections is None:
+        return
+    if not isinstance(sections, dict):
+        raise ViewError(CODE_SNAPSHOT_INVALID, "载荷 sections 必须为对象")
+    if "policy_events" not in sections:
+        return
+    if pointer.get("report_kind") == KIND_FLASH:
+        raise ViewError(
+            CODE_SNAPSHOT_INVALID,
+            "flash 快照不得包含 sections.policy_events（分级门禁跳过政策事件）",
+        )
+    if pointer.get("report_kind") != KIND_OFFICIAL:
+        raise ViewError(
+            CODE_SNAPSHOT_INVALID,
+            f"{pointer.get('report_kind')!r} 快照不得包含 sections.policy_events",
+        )
+    try:
+        parsed = parse_policy_events_dict(sections["policy_events"])
+    except PolicyEventsError as exc:
+        code = (CODE_POLICY_EVENTS_HASH_MISMATCH
+                if exc.code == _PE_CODE_HASH_MISMATCH
+                else CODE_POLICY_EVENTS_INVALID)
+        raise ViewError(code, exc.message) from exc
+    if parsed.report_month.isoformat() != pointer.get("report_month"):
+        raise ViewError(
+            CODE_POLICY_EVENTS_MONTH_MISMATCH,
+            f"内嵌 policy_events.report_month={parsed.report_month.isoformat()} "
+            f"与快照 report_month={pointer.get('report_month')} 不一致",
+        )
+
+
 def load_report_snapshot(
     snapshot_dir: str | Path,
     *,
@@ -1336,6 +1415,7 @@ def load_report_snapshot(
     advisories = payload.get("advisories", [])
     if not isinstance(advisories, list):
         raise ViewError(CODE_SNAPSHOT_INVALID, "载荷 advisories 必须为列表")
+    _verify_embedded_policy_events(payload, pointer)
     summary = payload.get("summary")
     if pointer["snapshot_status"] == STATUS_BLOCKED:
         if summary is not None or not blockers:
