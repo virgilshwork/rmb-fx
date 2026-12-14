@@ -1077,6 +1077,8 @@ def test_d1_current_value_zero_blocks_cny_per_usd_and_exports_constants(tmp_path
     res_b = both_zero.compute_mom(USDCNY, OCT, strict=False)
     assert res_b["blocker_code"] == "BASE_VALUE_ZERO", "base 与 current 同为零时报基期零"
     assert res_b["rmb_appreciation_pct"] is None
+    assert res_b["rmb_appreciation_formula"] is None
+    assert res_b["mom_reconciliation_diff_pp"] is None
 
     # usd_per_cny 的分母是 base，current 为零不构成除零
     usd_zero = _d1_store(tmp_path / "z-usd", batches([
@@ -1259,3 +1261,36 @@ def test_d1_non_finite_value_blocked_before_zero_check(tmp_path):
         assert res["self_mom_pct"] is None and res["rmb_appreciation_pct"] is None
         assert res["rmb_appreciation_formula"] is None
         assert res["mom_reconciliation_diff_pp"] is None
+
+
+# --------------------------------------------------------------------------- #
+# Task D2 · D1 遗留加固：CFETS 非有限官方环比不污染勾稽差值
+# --------------------------------------------------------------------------- #
+def test_d2_cfets_non_finite_official_mom_pct_keeps_reconciliation_diff_none(tmp_path):
+    def build(tag):
+        return _d1_store(tmp_path / tag, lambda o: [
+            publish_fx(o, rid=f"d2cf-{tag}-sep",
+                       available_at=datetime(2026, 9, 30, 18, 0, tzinfo=CST),
+                       rows=[(CFETS, SEP, InstrumentKind.INDEX_LEVEL, date(2026, 9, 30),
+                              103.20, "reported", None, None, None)],
+                       batch_id=f"d2cf-{tag}-sep"),
+            publish_fx(o, rid=f"d2cf-{tag}-oct",
+                       available_at=datetime(2026, 10, 30, 18, 0, tzinfo=CST),
+                       rows=[(CFETS, OCT, InstrumentKind.INDEX_LEVEL, date(2026, 10, 30),
+                              103.77, "reported", None, None, 0.55)],
+                       batch_id=f"d2cf-{tag}-oct"),
+        ])
+
+    for tag, bad in (("nan", float("nan")), ("inf", float("inf")),
+                     ("ninf", float("-inf"))):
+        store = build(tag)
+        store.conn.execute(
+            "UPDATE fx_obs SET official_mom_pct = ? WHERE series_id = ? AND report_month = ?",
+            [bad, CFETS, OCT])
+        res = store.compute_mom(CFETS, OCT, strict=False)
+        assert res["mom_status"] == "ok", tag
+        assert res["self_mom_pct"] == pytest.approx((103.77 - 103.20) / 103.20 * 100.0)
+        assert res["official_mom_pct"] is not None
+        assert res["rmb_appreciation_pct"] is None, tag
+        assert res["rmb_appreciation_formula"] is None, tag
+        assert res["mom_reconciliation_diff_pp"] is None, tag

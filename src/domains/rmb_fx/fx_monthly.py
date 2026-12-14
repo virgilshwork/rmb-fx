@@ -620,7 +620,7 @@ class FxStore:
                 result["rmb_appreciation_formula"] = FORMULA_USD_PER_CNY
         elif current["instrument_kind"] == "index_level":
             # CFETS 不标双边人民币升幅；仅在同为 ok 时留痕勾稽差值，不做硬阻断
-            if result["official_mom_pct"] is not None:
+            if result["official_mom_pct"] is not None and math.isfinite(result["official_mom_pct"]):
                 result["mom_reconciliation_diff_pp"] = (
                     self_mom_pct - result["official_mom_pct"])
         return result
