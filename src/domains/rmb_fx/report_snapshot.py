@@ -562,12 +562,16 @@ def _collect_yield(report_kind: str, yield_store: YieldSpreadStore,
     change_res = yield_store.compute_spread_change(
         curr_start, base_month=base_start, as_of=cutoff, strict=False, **kwargs
     )
-    non_finite_fields: list[str] = []
-    for res in (spread_res, change_res):
-        for field, value in list(res.items()):
-            if isinstance(value, float) and not math.isfinite(value):
-                res[field] = None
-                non_finite_fields.append(field)
+    spread_non_finite: list[str] = []
+    for field, value in list(spread_res.items()):
+        if isinstance(value, float) and not math.isfinite(value):
+            spread_res[field] = None
+            spread_non_finite.append(field)
+    change_non_finite: list[str] = []
+    for field, value in list(change_res.items()):
+        if isinstance(value, float) and not math.isfinite(value):
+            change_res[field] = None
+            change_non_finite.append(field)
     section = {
         "status": "ok",
         "spec": dict(kwargs),
@@ -585,15 +589,6 @@ def _collect_yield(report_kind: str, yield_store: YieldSpreadStore,
         if spread_res.get("spread_status") == "ok" or not same_code:
             candidates.append((change_res.get("blocker_code"),
                                change_res.get("blocker_detail")))
-    if (non_finite_fields
-            and spread_res.get("spread_status") == "ok"
-            and change_res.get("change_status") == "ok"):
-        blockers.append(_blocker(
-            "yield_spread", key, "OBSERVATION_INVALID",
-            "yield_spread 结果含非有限浮点（"
-            + ", ".join(sorted(set(non_finite_fields)))
-            + "），按数据损坏阻断，不静默置空",
-        ))
     for code, detail in candidates:
         if classify_domain_issue(report_kind, "yield_spread", code) == "advisory":
             advisories.append(_blocker(
@@ -602,6 +597,18 @@ def _collect_yield(report_kind: str, yield_store: YieldSpreadStore,
             ))
         else:
             blockers.append(_blocker("yield_spread", key, code, detail))
+    ok_non_finite: list[str] = []
+    if spread_res.get("spread_status") == "ok":
+        ok_non_finite.extend(spread_non_finite)
+    if change_res.get("change_status") == "ok":
+        ok_non_finite.extend(change_non_finite)
+    if ok_non_finite and not any(b["code"] == "OBSERVATION_INVALID" for b in blockers):
+        blockers.append(_blocker(
+            "yield_spread", key, "OBSERVATION_INVALID",
+            "yield_spread 结果含非有限浮点（"
+            + ", ".join(sorted(set(ok_non_finite)))
+            + "），按数据损坏阻断，不静默置空",
+        ))
     if blockers:
         section["status"] = STATUS_BLOCKED
     elif advisories:
@@ -621,12 +628,16 @@ def _collect_macro(report_kind: str, macro_store: ViewStore | None,
     advisories: list[dict[str, str]] = []
     for sid in macro_series:
         try:
-            mv = report.get(sid, curr_start, as_of=cutoff)
+            mv = report.get_with_prior_reference(
+                sid, curr_start, as_of=cutoff, max_lookback_months=1)
         except MonthlyError as exc:
+            err_state = ("ambiguous" if exc.code == "AVAILABLE_AT_AMBIGUOUS"
+                         else "invalid")
             items[sid] = {
                 "series_id": sid, "month": curr_start.isoformat(),
-                "as_of": cutoff.isoformat(), "state": "ambiguous", "value": None,
+                "as_of": cutoff.isoformat(), "state": err_state, "value": None,
                 "release_id": None, "available_at": None, "selection_basis": exc.message,
+                "display_status": err_state, "prior_reference": None,
             }
             if classify_domain_issue(report_kind, "macro", exc.code) == "advisory":
                 advisories.append(_blocker(
@@ -639,6 +650,9 @@ def _collect_macro(report_kind: str, macro_store: ViewStore | None,
         entry = mv.to_json()
         entry.setdefault("state", mv.state)
         entry["value"] = _finite_or_none(entry.get("value"))
+        prior = entry.get("prior_reference")
+        if isinstance(prior, dict):
+            prior["value"] = _finite_or_none(prior.get("value"))
         items[sid] = entry
         if mv.state != STATE_VALUE or not (
             isinstance(mv.value, (int, float)) and not isinstance(mv.value, bool)
@@ -754,9 +768,8 @@ def _build_summary(fx: dict, safe: dict, yield_section: dict,
                 "release_id": item.get("release_id"),
                 "available_at": item.get("available_at"),
                 "selection_basis": item.get("selection_basis"),
-                # D3 预留槽位：本轮恒为 None，严禁提前填充。
-                "display_status": None,
-                "prior_reference": None,
+                "display_status": item.get("display_status"),
+                "prior_reference": item.get("prior_reference"),
             }
 
     return {
@@ -917,8 +930,6 @@ def build_report_snapshot(
         validate_macro=need_macro,
         require_customer_conversion=policy.require_customer_conversion,
     )
-    if not need_macro:
-        macro_list = ()
 
     fx_section, fx_blockers = _collect_fx(fx_store, fx_list, curr_start, base_start, cutoff)
     blockers: list[dict[str, str]] = list(fx_blockers)

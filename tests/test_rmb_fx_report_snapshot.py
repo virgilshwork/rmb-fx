@@ -1208,9 +1208,19 @@ def test_d2_official_ready_when_macro_pending_withdrawn_or_suppressed_with_d3_sl
     assert macro["cn_cpi_yoy"]["value"] == pytest.approx(0.40)
     for sid in ("cn_pmi", "cn_m2_yoy", "cn_ppi_yoy"):
         assert macro[sid]["value"] is None, sid
-    for sid in series:
-        assert macro[sid]["display_status"] is None, sid
-        assert macro[sid]["prior_reference"] is None, sid
+    assert macro["cn_cpi_yoy"]["display_status"] == "reported"
+    assert macro["cn_cpi_yoy"]["prior_reference"] is None
+    assert macro["cn_pmi"]["display_status"] == "pending_release"
+    pmi_ref = macro["cn_pmi"]["prior_reference"]
+    assert pmi_ref["period_month"] == "2026-09-01"
+    assert pmi_ref["value"] == pytest.approx(49.5)
+    assert pmi_ref["is_current_month"] is False
+    assert pmi_ref["excluded_from_attribution"] is True
+    assert pmi_ref["label"] == "非本月值"
+    assert macro["cn_m2_yoy"]["display_status"] == "withdrawn"
+    assert macro["cn_m2_yoy"]["prior_reference"] is None
+    assert macro["cn_ppi_yoy"]["display_status"] == "suppressed"
+    assert macro["cn_ppi_yoy"]["prior_reference"] is None
     assert macro["cn_pmi"]["state"] != STATE_VALUE
     codes = [(a["section"], a["key"], a["code"]) for a in built.advisories]
     assert ("macro", "cn_pmi", "MACRO_OBSERVATION_MISSING") in codes
@@ -1696,3 +1706,158 @@ def test_d2_official_blocks_when_yield_ok_payload_contains_non_finite(tmp_path, 
     assert section["monthly_spread"]["spread_bp"] is None
     assert section["spread_change"]["spread_change_bp"] is None
     assert built.payload_bytes  # 载荷仍可确定性序列化
+
+
+# --------------------------------------------------------------------------- #
+# Task D3 · 宏观展示槽位激活 + D2 S-1/S-2 收口
+# --------------------------------------------------------------------------- #
+def test_d3_official_activates_macro_display_status_and_prior_reference_without_blocking(
+        tmp_path):
+    mod = _mod()
+    rows = [
+        ("cn_cpi_yoy", OCT, date(2026, 10, 31), 0.40, None, ObservationStatus.REPORTED),
+        ("cn_pmi", SEP, date(2026, 9, 30), 49.5, None, ObservationStatus.REPORTED),
+        ("cn_ppi_yoy", SEP, date(2026, 9, 30), 1.1, None, ObservationStatus.REPORTED),
+        ("cn_ppi_yoy", OCT, date(2026, 10, 31), None, None, ObservationStatus.WITHDRAWN),
+        ("cn_gdp_yoy", SEP, date(2026, 9, 30), 5.0, None, ObservationStatus.REPORTED),
+        ("cn_gdp_yoy", OCT, date(2026, 10, 31), None, None, ObservationStatus.SUPPRESSED),
+    ]
+    out = tmp_path / "m"
+    stores = world(out, macro=macro_fixture(out, rows=rows))
+    series = ("cn_cpi_yoy", "cn_pmi", "cn_m2_yoy", "cn_ppi_yoy", "cn_gdp_yoy")
+    built = build(mod, stores, macro_series=series, strict=True)
+    assert built.snapshot_status == "ready"
+    assert built.blockers == ()
+    assert len(built.advisories) == 4
+    macro = built.summary["macro"]
+
+    assert macro["cn_cpi_yoy"]["display_status"] == "reported"
+    assert macro["cn_cpi_yoy"]["prior_reference"] is None
+
+    assert macro["cn_pmi"]["display_status"] == "pending_release"
+    ref = macro["cn_pmi"]["prior_reference"]
+    assert ref["period_month"] == "2026-09-01"
+    assert ref["value"] == pytest.approx(49.5)
+    assert ref["is_current_month"] is False
+    assert ref["excluded_from_attribution"] is True
+    assert ref["label"] == "非本月值"
+    assert macro["cn_pmi"]["value"] is None
+
+    assert macro["cn_m2_yoy"]["display_status"] == "pending_release"
+    assert macro["cn_m2_yoy"]["prior_reference"] is None
+
+    assert macro["cn_ppi_yoy"]["display_status"] == "withdrawn"
+    assert macro["cn_ppi_yoy"]["prior_reference"] is None
+    assert macro["cn_gdp_yoy"]["display_status"] == "suppressed"
+    assert macro["cn_gdp_yoy"]["prior_reference"] is None
+
+    second = build(mod, stores, macro_series=series,
+                   generated_at=datetime(2026, 11, 1, 23, 0, tzinfo=TZ8))
+    assert built.payload_bytes == second.payload_bytes
+
+    written = mod.write_report_snapshot(built, tmp_path / "out")
+    loaded = mod.load_report_snapshot(written.snapshot_dir)
+    assert loaded.summary == built.summary
+
+    flash = mod.build_report_snapshot(
+        report_month=OCT, report_kind="flash", report_version=1, rules_version="rules-v1",
+        fx_store=stores["fx_store"], macro_series=series,
+        generated_at=datetime(2026, 11, 1, 9, 0, tzinfo=TZ8))
+    assert flash.snapshot_status == "ready"
+    assert flash.payload["sections"]["macro"]["status"] == "skipped"
+    assert flash.summary["macro"] is None
+
+
+def test_d3_official_blocks_when_macro_prior_reference_is_ambiguous(tmp_path):
+    mod = _mod()
+    out = tmp_path / "amb"
+    extra = [
+        publish_macro(out / "a", rid="d3-amb-a", at=datetime(2026, 9, 30, 18, 0, tzinfo=TZ8),
+                      rows=[("cn_pmi", SEP, date(2026, 9, 30), 49.5, None,
+                             ObservationStatus.REPORTED)]),
+        publish_macro(out / "b", rid="d3-amb-b", at=datetime(2026, 9, 30, 10, 0,
+                                                             tzinfo=timezone.utc),
+                      rows=[("cn_pmi", SEP, date(2026, 9, 30), 49.9, None,
+                             ObservationStatus.REPORTED)]),
+    ]
+    macro = ViewStore()
+    macro.load(extra)
+    stores = world(out, macro=macro)
+    built = build(mod, stores, macro_series=("cn_pmi",), strict=False)
+    assert built.snapshot_status == "blocked"
+    assert built.ready_for_render is False and built.summary is None
+    assert ("macro", "cn_pmi", "AVAILABLE_AT_AMBIGUOUS") in {
+        (b["section"], b["key"], b["code"]) for b in built.blockers}
+    assert all(a["code"] != "AVAILABLE_AT_AMBIGUOUS" for a in built.advisories)
+    with pytest.raises(ViewError) as exc:
+        build(mod, stores, macro_series=("cn_pmi",), strict=True)
+    assert exc.value.code == "SNAPSHOT_BLOCKED"
+
+
+def test_d3_s1_yield_spread_ok_non_finite_with_base_missing_advisory_must_block(tmp_path):
+    mod = _mod()
+
+    spread_ok_nan = {
+        "spread_status": "ok", "cn_yield_pct": 2.45, "us_yield_pct": 2.30,
+        "spread_pct": float("nan"), "spread_bp": float("nan"), "unit": "bp",
+        "input_unit": "pct", "spread_formula": "cn_10y - us_10y",
+        "spread_source": "computed:macro.observation",
+        "common_observation_date": "2026-10-30",
+    }
+    change_blocked = {
+        "change_status": "blocked", "blocker_code": "BASE_OBSERVATION_MISSING",
+        "blocker_detail": "yield_spread 基期缺报价", "base_spread_bp": None,
+        "spread_change_bp": None, "change_source": None,
+    }
+    d1 = tmp_path / "s1a"
+    store_a = yield_fixture(d1)
+    monkey_a = {"spread": spread_ok_nan, "change": change_blocked}
+    mod_a = monkey_a
+
+    def _apply(store, payload):
+        store.monthly_spread = lambda *a, **k: dict(payload["spread"])
+        store.compute_spread_change = lambda *a, **k: dict(payload["change"])
+
+    _apply(store_a, mod_a)
+    built_a = build(mod, world(d1, yld=store_a), strict=False)
+    assert built_a.snapshot_status == "blocked"
+    assert built_a.ready_for_render is False and built_a.summary is None
+    codes_a = [b["code"] for b in built_a.blockers if b["section"] == "yield_spread"]
+    assert codes_a.count("OBSERVATION_INVALID") == 1
+    assert all(a["code"] != "OBSERVATION_INVALID" for a in built_a.advisories)
+    assert built_a.payload["sections"]["yield_spread"]["monthly_spread"]["spread_bp"] is None
+    json.loads(built_a.payload_bytes.decode("utf-8"))
+
+    d2 = tmp_path / "s1b"
+    store_b = yield_fixture(d2)
+    _apply(store_b, {
+        "spread": {"spread_status": "blocked", "blocker_code": "OBSERVATION_MISSING",
+                   "blocker_detail": "当期缺报价", "spread_pct": None, "spread_bp": None},
+        "change": {"change_status": "ok", "base_spread_bp": -20.0,
+                   "spread_change_bp": float("inf"),
+                   "base_common_observation_date": "2026-09-30",
+                   "change_source": "computed:macro.observation"},
+    })
+    built_b = build(mod, world(d2, yld=store_b), strict=False)
+    assert built_b.snapshot_status == "blocked"
+    codes_b = [b["code"] for b in built_b.blockers if b["section"] == "yield_spread"]
+    assert codes_b.count("OBSERVATION_INVALID") == 1
+    assert built_b.payload["sections"]["yield_spread"]["spread_change"]["spread_change_bp"] is None
+    json.loads(built_b.payload_bytes.decode("utf-8"))
+
+
+def test_d3_s2_redundant_need_macro_dead_code_removed(tmp_path):
+    import inspect
+
+    mod = _mod()
+    source = inspect.getsource(mod.build_report_snapshot)
+    assert "if not need_macro:" not in source
+    assert "macro_list = ()" not in source
+
+    built = mod.build_report_snapshot(
+        report_month=OCT, report_kind="flash", report_version=1, rules_version="rules-v1",
+        fx_store=fx_fixture(tmp_path / "f"), macro_series=("cn_cpi_yoy",),
+        macro_store=None, generated_at=datetime(2026, 11, 1, 9, 0, tzinfo=TZ8))
+    assert built.snapshot_status == "ready"
+    assert built.payload["sections"]["macro"]["status"] == "skipped"
+    assert built.summary["macro"] is None

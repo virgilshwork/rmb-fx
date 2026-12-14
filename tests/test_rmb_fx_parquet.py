@@ -304,3 +304,185 @@ def test_vintages_read_back_and_selector_still_correct(tmp_path):
     after = pick("2027-01-20T00:00:00+08:00")
     assert after.status is ObservationStatus.WITHDRAWN
     assert after.value is None, "撤回不得复活旧值"
+
+
+# --------------------------------------------------------------------------- #
+# Task D3 · macro.series 元数据批次契约
+# --------------------------------------------------------------------------- #
+def _ms(series_id="cn_lpr_1y", **over):
+    from src.domains.rmb_fx.contracts import (
+        Frequency, MacroSeries, Measure, SeasonalAdjustment, Unit,
+    )
+    base = dict(
+        series_id=series_id,
+        label_zh="贷款市场报价利率(1Y)",
+        economy="CN",
+        theme="policy_rate",
+        frequency=Frequency.E,
+        measure=Measure.LEVEL,
+        unit=Unit.PCT,
+        seasonal_adjustment=SeasonalAdjustment.NA,
+        provider="PBOC",
+        definition="1 年期贷款市场报价利率",
+        tenor="1Y",
+        source_series_code=None,
+    )
+    base.update(over)
+    return MacroSeries(**base)
+
+
+def _publish_series(tmp_path, rows, batch_id="ms-1"):
+    from src.domains.rmb_fx.parquet_batch import publish_parquet_batch
+    from src.domains.rmb_fx.publish import BatchSpec
+    return publish_parquet_batch(
+        BatchSpec(batch_id=batch_id, dataset="macro.series", object_name="macro.series",
+                  schema_version="v1", rows=rows,
+                  published_at=datetime(2026, 12, 10, 9, 0, tzinfo=CST)),
+        tmp_path / "ms",
+    )
+
+
+def _rewrite_parquet(batch_dir, select_sql):
+    import hashlib
+    import json as _json
+
+    import duckdb
+
+    data = Path(batch_dir) / "rows.parquet"
+    tmp = Path(batch_dir) / "rewritten.parquet"
+    duckdb.connect().execute(f"COPY ({select_sql}) TO '{tmp}' (FORMAT PARQUET)")
+    tmp.replace(data)
+    manifest_path = Path(batch_dir) / "manifest.json"
+    manifest = _json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["data_sha256"] = hashlib.sha256(data.read_bytes()).hexdigest()
+    manifest_path.write_text(
+        _json.dumps(manifest, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+
+
+def test_d3_macro_series_parquet_round_trip_without_release_and_contract_alignment(tmp_path):
+    import dataclasses as _dc
+
+    from src.domains.rmb_fx.contracts import (
+        Frequency, MacroSeries, Measure, SeasonalAdjustment, Unit,
+    )
+    from src.domains.rmb_fx.parquet_batch import (
+        REQUIRES_RELEASE, SCHEMAS, load_batch, read_macro_series, read_manifest, read_rows,
+    )
+    from src.domains.rmb_fx.publish import ROW_GATES, BatchSpec, publish_batch
+
+    expected = {f.name for f in _dc.fields(MacroSeries)}
+    assert set(SCHEMAS["macro.series"]["v1"]) == expected
+    assert len(SCHEMAS["macro.series"]["v1"]) == 12
+    assert "macro.series" not in REQUIRES_RELEASE
+    assert "macro.series" in ROW_GATES
+
+    rows = [
+        _ms(),
+        _ms("cn_m2_yoy", label_zh="M2 同比", frequency=Frequency.M,
+            measure=Measure.YOY_PCT, unit=Unit.PCT,
+            seasonal_adjustment=SeasonalAdjustment.NSA, tenor=None,
+            source_series_code="A0B01"),
+        _ms("cn_bop_goods", label_zh="货物贸易差额", theme="external",
+            frequency=Frequency.M, measure=Measure.BALANCE, unit=Unit.BP,
+            seasonal_adjustment=SeasonalAdjustment.UNKNOWN, tenor=None),
+    ]
+    manifest = _publish_series(tmp_path, rows)
+    assert manifest.release_batches == ()
+    assert manifest.row_count == 3
+
+    reread = read_manifest(manifest.path)
+    assert reread.object_name == "macro.series" and reread.release_batches == ()
+    loaded = load_batch(manifest.path)
+    assert loaded.object_name == "macro.series" and loaded.releases == {}
+    assert len(read_rows(manifest.path)) == 3
+    assert read_macro_series(manifest.path) == rows
+
+    assert publish_batch(
+        BatchSpec(batch_id="ms-2", dataset="macro.series", object_name="macro.series",
+                  schema_version="v1", rows=[_ms("cn_cpi_yoy")]),
+        tmp_path / "ms2") is not None
+
+
+def test_d3_macro_series_gate_rejects_illegal_enums_and_blank_fields(tmp_path):
+    from src.domains.rmb_fx.gates import GateError
+
+    text_cases = [
+        dict(series_id="  "), dict(label_zh=""), dict(economy=""),
+        dict(theme=" "), dict(provider=""), dict(definition=""),
+        dict(tenor=""), dict(source_series_code="   "),
+    ]
+    for idx, over in enumerate(text_cases):
+        with pytest.raises(GateError) as exc:
+            _publish_series(tmp_path / f"bad-t{idx}", [_ms(**over)], batch_id=f"bad-t{idx}")
+        assert exc.value.code == "FIELD_INVALID", over
+
+    enum_cases = [
+        dict(frequency="E"), dict(measure="LEVEL"), dict(unit="BP"),
+        dict(seasonal_adjustment="NA"),
+    ]
+    for idx, over in enumerate(enum_cases):
+        with pytest.raises(GateError) as exc:
+            _publish_series(tmp_path / f"bad-e{idx}", [_ms(**over)], batch_id=f"bad-e{idx}")
+        assert exc.value.code == "ENUM_INVALID", over
+
+    with pytest.raises(GateError) as exc:
+        _publish_series(tmp_path / "dup", [_ms(), _ms()], batch_id="dup")
+    assert exc.value.code == "DUPLICATE_BUSINESS_KEY"
+
+    assert [p for p in tmp_path.rglob("manifest.json")] == []
+    assert not [p for p in tmp_path.rglob(".staging-*")]
+
+
+def test_d3_macro_series_schema_tampering_rejected_on_read(tmp_path):
+    from src.domains.rmb_fx.contracts import MacroObservation, ObservationStatus
+    from src.domains.rmb_fx.parquet_batch import (
+        BatchReadError, publish_parquet_batch, read_macro_series,
+    )
+    from src.domains.rmb_fx.publish import BatchSpec
+
+    manifest = _publish_series(tmp_path / "t1", [_ms()], batch_id="ms-t1")
+    data = manifest.path / "rows.parquet"
+    _rewrite_parquet(manifest.path, (
+        "SELECT series_id, label_zh, economy, theme, frequency, measure, unit, "
+        f"seasonal_adjustment, provider, definition, tenor FROM read_parquet('{data}')"))
+    with pytest.raises(BatchReadError) as exc:
+        read_macro_series(manifest.path)
+    assert exc.value.code == "SCHEMA_COLUMN_MISMATCH"
+
+    manifest2 = _publish_series(tmp_path / "t2", [_ms()], batch_id="ms-t2")
+    data2 = manifest2.path / "rows.parquet"
+    _rewrite_parquet(manifest2.path, (
+        "SELECT series_id, label_zh, economy, theme, frequency, measure, unit, "
+        "seasonal_adjustment, provider, definition, "
+        f"CAST(NULL AS DOUBLE) AS tenor, source_series_code FROM read_parquet('{data2}')"))
+    with pytest.raises(BatchReadError) as exc:
+        read_macro_series(manifest2.path)
+    assert exc.value.code == "SCHEMA_TYPE_MISMATCH"
+
+    obs_out = tmp_path / "obs"
+    obs_manifest = publish_parquet_batch(
+        BatchSpec(batch_id="d3-obs", dataset="macro.observation",
+                  object_name="macro.observation", schema_version="v1",
+                  rows=[MacroObservation(series_id="cn_cpi_yoy", period_start=OCT,
+                                         period_end=date(2026, 10, 31),
+                                         release_id="rel_safe_202610",
+                                         status=ObservationStatus.REPORTED,
+                                         source_locator="fixture", value=0.4)],
+                  published_at=datetime(2026, 12, 10, 9, 0, tzinfo=CST)),
+        obs_out, release_batches=[publish_release(obs_out).path])
+    with pytest.raises(BatchReadError) as exc:
+        read_macro_series(obs_manifest.path)
+    assert exc.value.code == "OBJECT_MISMATCH"
+
+
+def test_d3_view_store_keeps_single_responsibility_rejecting_macro_series(tmp_path):
+    from src.domains.rmb_fx.parquet_batch import read_manifest
+    from src.domains.rmb_fx.view import ViewError, ViewStore, register_batches
+
+    manifest = _publish_series(tmp_path, [_ms()], batch_id="ms-view")
+    store = ViewStore()
+    with pytest.raises(ViewError) as exc:
+        store.load(register_batches([manifest.path]), batch_dirs=[manifest.path])
+    assert exc.value.code == "VIEW_SCOPE_UNSUPPORTED"
+    assert store.count() == {"obs": 0, "release": 0}
+    assert read_manifest(manifest.path).object_name == "macro.series"

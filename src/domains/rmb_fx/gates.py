@@ -16,10 +16,15 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from src.domains.rmb_fx.contracts import (
     AvailabilityBasis,
+    Frequency,
     FxPriceMonthEnd,
     InstrumentKind,
     Layer,
     MacroObservation,
+    MacroSeries,
+    Measure,
+    SeasonalAdjustment,
+    Unit,
     OBJECT_LAYERS,
     ObservationStatus,
     QuoteDirection,
@@ -337,6 +342,21 @@ def check_object_layer(obj: object, expected: Layer) -> None:
         )
 
 
+def check_macro_series_row(row: MacroSeries) -> MacroSeries:
+    """macro.series 元数据行：必填文本非空 + 四个枚举合法；可选文本不得为空串。"""
+    for field in ("series_id", "label_zh", "economy", "theme", "provider", "definition"):
+        _require_text(getattr(row, field), field)
+    check_enum(row.frequency, Frequency, "frequency")
+    check_enum(row.measure, Measure, "measure")
+    check_enum(row.unit, Unit, "unit")
+    check_enum(row.seasonal_adjustment, SeasonalAdjustment, "seasonal_adjustment")
+    for field in ("tenor", "source_series_code"):
+        value = getattr(row, field)
+        if value is not None:
+            _require_text(value, field)
+    return row
+
+
 __all__ = [
     "GateError",
     "check_enum",
@@ -351,6 +371,7 @@ __all__ = [
     "check_calendar_row",
     "check_fx_price_row",
     "check_macro_observation_row",
+    "check_macro_series_row",
     "check_business_key_unique",
     "check_references",
     "check_object_layer",

@@ -30,9 +30,14 @@ import duckdb
 
 from src.domains.rmb_fx.contracts import (
     AvailabilityBasis,
+    Frequency,
     MacroObservation,
+    MacroSeries,
+    Measure,
     ObservationStatus,
     Release,
+    SeasonalAdjustment,
+    Unit,
 )
 from src.domains.rmb_fx.gates import check_business_key_unique, check_release
 from src.domains.rmb_fx.publish import ROW_GATES, BatchSpec, PublishError
@@ -123,6 +128,22 @@ SCHEMAS: Mapping[str, Mapping[str, Mapping[str, str]]] = {
             "quote_direction": "VARCHAR",
             "time_basis": "VARCHAR",
             "official_mom_pct": "DOUBLE",
+        },
+    },
+    "macro.series": {
+        "v1": {
+            "series_id": "VARCHAR",
+            "label_zh": "VARCHAR",
+            "economy": "VARCHAR",
+            "theme": "VARCHAR",
+            "frequency": "VARCHAR",
+            "measure": "VARCHAR",
+            "unit": "VARCHAR",
+            "seasonal_adjustment": "VARCHAR",
+            "provider": "VARCHAR",
+            "definition": "VARCHAR",
+            "tenor": "VARCHAR",
+            "source_series_code": "VARCHAR",
         },
     },
     "ref.trading_calendar": {
@@ -753,6 +774,33 @@ def read_macro_observations(batch_dir: str | Path) -> list[MacroObservation]:
     return [_observation(r) for r in _read_parquet_rows(Path(manifest.data_file))]
 
 
+def read_macro_series(batch_dir: str | Path) -> list[MacroSeries]:
+    manifest = read_manifest(batch_dir)
+    if manifest.object_name != "macro.series":
+        raise BatchReadError(
+            "OBJECT_MISMATCH",
+            f"{manifest.path}: object_name={manifest.object_name!r}，不是 macro.series",
+        )
+    return [_macro_series(r) for r in _read_parquet_rows(Path(manifest.data_file))]
+
+
+def _macro_series(row: Mapping[str, Any]) -> MacroSeries:
+    return MacroSeries(
+        series_id=row["series_id"],
+        label_zh=row["label_zh"],
+        economy=row["economy"],
+        theme=row["theme"],
+        frequency=Frequency(row["frequency"]),
+        measure=Measure(row["measure"]),
+        unit=Unit(row["unit"]),
+        seasonal_adjustment=SeasonalAdjustment(row["seasonal_adjustment"]),
+        provider=row["provider"],
+        definition=row["definition"],
+        tenor=row.get("tenor"),
+        source_series_code=row.get("source_series_code"),
+    )
+
+
 def _observation(row: Mapping[str, Any]) -> MacroObservation:
     return MacroObservation(
         series_id=row["series_id"],
@@ -922,6 +970,7 @@ __all__ = [
     "read_manifest",
     "read_rows",
     "read_macro_observations",
+    "read_macro_series",
     "load_batch",
     "LoadedBatch",
     "load_releases",
