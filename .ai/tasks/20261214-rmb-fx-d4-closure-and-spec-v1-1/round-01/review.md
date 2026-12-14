@@ -1,280 +1,225 @@
-# Round-01 独立评审报告：D4 复审 4 项收口 + 落地统一实施规范 v1.1（Task D5）
+# Round-01 独立复审报告：D4 复审 4 项收口 + 落地统一实施规范 v1.1（Task D5）
+
+> **复审标记**：**RE-REVIEW（round-01 第 2 次评审 / 针对首轮 `REVISE` 修订稿的独立复审）**
 
 ## 评审元信息
 
 | 字段 | 取值 |
 |---|---|
 | 任务 ID | `20261214-rmb-fx-d4-closure-and-spec-v1-1` |
-| 轮次 | `round-01` |
+| 轮次 | `round-01`（**复审**） |
 | 评审方 | `agy` |
 | 仓库与分支 | `virgilshwork/rmb-fx` / `feat/rmb-fx-d4-closure-and-spec-v1-1`（PR #15 → `main`） |
 | 基准 `base_sha` | `15cbccb4d673e80cd15190d0fd43fe1428ce2c56`（短 SHA `15cbccb`） |
-| 输入 `plan_sha` | `4954956fcec9017ee7f31c5e7fc3ea5f6835a1e0`（短 SHA `4954956`） |
-| 被评审 `impl_sha` | `5b329600a18938dbcfb5ad685032f4ef374052b4`（短 SHA `5b32960`） |
-| PR head SHA | `c93522e0653f6f676cb78c30875631e12fc10488`（短 SHA `c93522e`） |
-| 评审时间 | `2026-12-14T21:41:00Z` |
+| 首轮被评审 `impl_sha` | `5b329600a18938dbcfb5ad685032f4ef374052b4`（短 SHA `5b329600`，首轮 PR head `c93522e0`） |
+| 本轮被评审修订 `impl_sha` | `179d791a313855c89c3c18330361e8e1ab98da26`（短 SHA `179d791a`） |
+| 首轮 `review.md` 提交 | `443e673263cfd5c4908f61eb7e2959172f390674`（短 SHA `443e6732`；注：本支线提交顺序为 `c93522e0` → `179d791a` 修订 → `443e6732` 首轮评审入库 → `9bae6612` CI 回填） |
+| PR head SHA | `9bae6612d593fb5b5282f0d37d883eaf10529e2c`（短 SHA `9bae6612`） |
+| 评审时间 | `2026-12-14T22:16:00Z` |
 
-> **可信度与环境诚实声明**：
-> 1. 评审沙盒内无 `docker` 二进制与 Docker socket（`which docker` 无命令），故未能直接执行 `docker run --network none` 冻结镜像封装；本地测试在容器内同版本运行环境（实测 `Python 3.12.16`、`duckdb 1.5.5`、`pytest 8.4.2`）下，对只读权限保护副本（`chmod -R a-w /tmp/rev15_copy`）及独立负向副本（`/tmp/negctl15`）完成全部六组回归、负向对照与自建探针。
-> 2. GitHub 公共 API 无认证令牌，查询 PR #15 与 Actions run/jobs 状态成功（`run 49341816243`，`test` job `10/10` 步骤成功），但拉取原始日志 `/logs` 返回 HTTP `403`；云端原始日志内依赖版本与测试计数标记为**未验证**，未做任何编造。
+> **可信度与脱敏声明**：所有「读了 / 跑了」均附可复现命令与真实输出；GitHub 公共 API 无认证令牌，查询 PR #15 与 Actions run/jobs 成功，拉取 `/logs` 返回 HTTP `403`，故云端原始日志内依赖版本与精确测试计数诚实标记为**未验证**。
 
 ---
 
-## 1. 验收标准逐项结论（AC-1 ~ AC-11，严格沿用 plan 原编号）
+## 1. 首轮结论摘要与修订范围核验
 
-| 编号 | 验收项 | 结论 | 独立核验证据 |
+首轮评审（`review.md`，提交 `443e6732`，裁决 `REVISE`）确认 Part A（`src/domains/rmb_fx/renderer.py` 四项修复 U-1 ~ U-4 与 12 条 `test_d5_*` 补测）经六组隔离测试、独立负向对照与四组自建探针验证**零缺陷、无需改代码**；但 Part B 唯一权威规范 `docs/spec/unified_spec_v1_1.md` 存在 3 项会误导 Phase 1b 实现的源码事实错误/遗漏（M-1 ~ M-3）及 `report.md` §4 统计失实，并附 5 项 Suggestion（S-1 ~ S-5）。本轮独立复审核验 `c93522e0..HEAD`（含 `179d791a`、`443e6732`、`9bae6612`）与 `443e6732..HEAD` 全部改动，确认 **`src/` 零变更**，仅改动规范文档、`report.md` 与 `tests/test_rmb_fx_policy_events.py` 删除 1 行恒真断言；但独立深核发现 **M-2 仍未完全关闭（`VERSION_ORDER_UNVERIFIED` 仍缺失于附录 A，§8.1 S-4 依据依然悬空）**，且本轮修订**新引入 1 处规范正文 JSON 路径事实错误（§4.2 L141）与 5 处附录 A 行号截断/重复缺陷（L530–L534）**。
+
+### 1.1 Git 修订范围与 `src/` 零变更实证
+
+```bash
+$ git log -n 6 --oneline
+9bae661 (HEAD -> feat/rmb-fx-d4-closure-and-spec-v1-1, origin/feat/rmb-fx-d4-closure-and-spec-v1-1) docs(ai): 回填修订头云端 CI（run 49401291935 success）
+443e673 docs(ai): round-01 review (REVISE) for 20261214-rmb-fx-d4-closure-and-spec-v1-1
+179d791 fix(rmb_fx): 按复审 M-1~M-3 修订统一实施规范与报告（Task D5 修订）
+c93522e docs(ai): 回填 round-01 云端 CI 结果（PR #15）
+52b936f docs(ai): round-01 report for 20261214-rmb-fx-d4-closure-and-spec-v1-1
+5b32960 feat(rmb_fx): D4 复审 4 项收口 + 落地统一实施规范 v1.1（Task D5）
+
+$ git diff --stat 443e6732..HEAD
+ .ai/tasks/20261214-rmb-fx-d4-closure-and-spec-v1-1/round-01/report.md | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+$ git diff --stat c93522e0..HEAD
+ .ai/tasks/20261214-rmb-fx-d4-closure-and-spec-v1-1/round-01/report.md |  42 +++-
+ .ai/tasks/20261214-rmb-fx-d4-closure-and-spec-v1-1/round-01/review.md | 280 +++++++++++++++++++++
+ docs/spec/unified_spec_v1_1.md                                        | 158 ++++++++++--
+ tests/test_rmb_fx_policy_events.py                                    |   1 -
+ 4 files changed, 457 insertions(+), 24 deletions(-)
+
+$ git diff --stat c93522e0..HEAD -- src/
+（无输出，src/ 零变更）
+```
+
+> 注：实际首轮 `review.md` 提交 SHA 为 `443e6732`（而非 `443e6738`），且修订提交 `179d791a` 位于 `443e6732` 之前、首轮 PR head `c93522e0` 之后；故以 `c93522e0..HEAD` 核验全部实质修订，以 `443e6732..HEAD` 核验 CI 回填。`c93522e0..HEAD` 新增行脱敏扫描（私网 IP / 私有路径 / 个人邮箱 / 凭据令牌）全部 0 命中。
+
+### 1.2 首轮 Must-Fix（M-1 ~ M-3）关闭状态表
+
+| 编号 | 首轮问题摘要 | 复审状态 | 独立核验证据 |
 |---|---|---|---|
-| **AC-1** | 路径范围与禁止触碰边界 | **PASS** | `git diff --name-only 15cbccb..HEAD` 仅 8 文件（`renderer.py`、3 个测试文件、`docs/spec/unified_spec_v1_1.md`、`.ai/.../{request,plan,report}.md`）；15 个禁改路径输出为空；`git diff 15cbccb..HEAD -- tests/ \| grep -E '^-[^-]'` 输出为空（既有用例零删除、零改行）；`impl_sha..HEAD` 仅改 `report.md`。 |
-| **AC-2** | 负向对照有效且零 collection error | **PASS** | 独立副本 `/tmp/negctl15` 仅将 `renderer.py` 换回 `15cbccb` 后：`-k test_d5_u` 实测 `5 failed, 15 deselected`（`exit=1`，0 passed / 0 errors），5 条均为真实断言或未抛 `RenderError` 失败；3 文件 `-k test_d5_` 实测 `5 failed, 7 passed, 54 deselected`（`exit=1`，0 errors）。 |
-| **AC-3** | U-1 修复与利差全态保持 | **PASS** | `renderer.py:477` 改为 `status != "ok"`；遍历 `report_snapshot.py` 确认 `sections["yield_spread"]["status"]` 全集仅 `{ok, advisory, blocked, omitted, skipped}`，`"ok"` 为唯一正常态；自建探针 5a 实证正常态无空原因块，6 类非 `ok` 态原因块与免责声明完整，`BASE_OBSERVATION_MISSING` 保留当期 `+15.00 bp`。 |
-| **AC-4** | U-2 修复与 D5-1 表结构落地 | **PASS** | `gates.py:223-225` 与 `fx_monthly.py:117,718-722` 确认指数 `time_basis` 恒 `None`；自建探针 5b 程序化解析表 1.1（4 行全 9 列，含 `取价口径` 实值）与表 1.2（3 行全 6 列，已移 `时间基准`），对比 `15cbccb` 同夹具渲染数值单元格 100% 一致。 |
-| **AC-5** | U-3 修复：外传与内嵌双路径统计闭合 | **PASS** | 自建探针 5c 实证 4 条有政策路径（内嵌/外传对象/外传目录/0 条空清单）均精确填充 `checklist.metrics.policy_events`，不传时不含该键；隔离 U-3 比对内嵌快照下 `_metrics_block` 与去 `markdown_sha256` 后的 `checklist` 均逐字节一致，U-3 本身零哈希漂移（整体 `render_sha256` 变化完全来自 U-1/U-2 预期 Markdown 修复）。 |
-| **AC-6** | U-4 与 D5-2 防篡改联检闭合 | **PASS** | 源码核实阶段 5 为 9 项（补 `policy_events_sha256`，`renderer.py:985-988`）、阶段 6 为 6 项（补 `snapshot_generated_at` 且不加 `policy_events_sha256`，`renderer.py:1001-1008`）；自建探针 5d 实证篡改 `snapshot_generated_at` 重算哈希带 `snapshot_dir` 抛 `RENDER_SNAPSHOT_MISMATCH`，外传政策事件带 `snapshot_dir` 正常通过不被误拒，单改 `checklist.policy_events_sha256` 抛 `RENDER_MANIFEST_INVALID`。 |
-| **AC-7** | S-4 缺失测试断言与回归用例全补齐 | **PASS** | D5-06 ~ D5-12 全部落地并通过；覆盖平盘 `-0.0`、利差 6 态、SAFE 负净额/`bank_self`/非 CNY、双栏溯源、`after_write` 清理、`VERIFIED_DATE_ONLY` 11-16/11-17 真实门禁、政策绑定快照上更正通告（仅 `test_rmb_fx_policy_events.py:304` 有一行无害冗余 `or True`，列 Suggestion）。 |
-| **AC-8** | Part B 规范完整、源码核对一致与脱敏合规 | **FAIL** | 8 章齐全、三红线（旧路径 0 命中、`ROW_NUMBER` 仅废弃语境、未宣称 Phase 1a 已授权生产）与 `SPEC_CHECK_OK refs=167` 通过；但独立深核发现 **3 项 Must-Fix**（M-1：`versioning.py` 错划进 Canonical 写入层且职责错写成“批次版本与清单工具”；M-2：遗漏 `view.py:286-310` 仍含 `ROW_NUMBER` 历史方法说明且 §8.1 S-4 指向附录 A 中不存在的条目；M-3：附录 A「错码」仅覆盖 6/12 个模块，漏掉 6 个核心模块 73 个错码，且与 `report.md` §4 自称“跨 12 个含错码模块全量提取”矛盾），另有 `__init__.py` 职责写反与若干行号/章节精度缺陷。 |
-| **AC-9** | 六组隔离测试全绿与精确计数 | **PASS（无 docker 注记）** | 评审方在只读副本 `/tmp/rev15_copy`（`Python 3.12.16` / `duckdb 1.5.5` / `pytest 8.4.2`）实跑六组：`7 / 20 / 39 / 71 / 299 / 324 passed`，`0 failed / 0 skipped / 0 errors`，退出码全 `0`（注：冻结镜像 `--network none` 封装因评审环境无 `docker` 未独立复现）。 |
-| **AC-10** | 双绿评审门槛（`ci-gate.md`） | **PARTIAL（云端日志 403 未验证）** | PR #15 head `c93522e0` 云端 `run 49341816243` 为 `completed / success`，`test` job `10/10` 成功；`impl_sha..pr_head_sha` 仅改 `report.md`；但无令牌拉 `/logs` 得 `403`，云端日志中的依赖版本与 `299/324` 计数为**未验证**。 |
-| **AC-11** | 交付规范、脱敏与合并策略 | **FAIL（report 数据失实）** | `report.md` 严格沿用 AC-1..AC-11、新增 diff 脱敏扫描 0 命中、提交作者均为规范本地标识；但 `report.md` §4 L71 声称附录 A 错码“跨 12 个含错码模块全量提取”与实测 6 个模块不符，须随 Part B 修订一并纠正。 |
+| **M-1** | `versioning.py` 错划进 Canonical 写入层且职责描述错；`__init__.py` 错写成「仅暴露包路径」 | **CLOSED** | 实读 `docs/spec/unified_spec_v1_1.md` §2.2 L46–L47：`versioning.py` 已从 Canonical 发布层移至只读分析 / 选版层，描述为「共享选版内核（纯内存实现，不做任何持久化读写）」；附录 A L275 同步为「共享选版内核：纯内存实现，不做任何持久化读写」，与 `src/domains/rmb_fx/versioning.py:1` 逐字吻合；附录 A L264 改为「聚合导出公开符号（纯 re-export，无业务逻辑）」，与 `src/domains/rmb_fx/__init__.py:11-113`（`__all__` 导出 46 个符号、无业务逻辑）吻合。 |
+| **M-2** | §5.2 遗漏 `view.py:286-310` 仍含 `ROW_NUMBER` 历史方法警示；§8.1 S-4 指向附录 A 不存在条目 | **未关闭** | ① §5.2 L161 已补「历史遗留陷阱」段，明示 `src/domains/rmb_fx/view.py:286-310` 的 `ViewStore.select_as_of()` 现网仍保留 `ROW_NUMBER() OVER (... ORDER BY r.available_at_epoch DESC, o.release_id DESC)`、属历史底层辅助方法、严禁正式月报/快照链路调用（已到位）；② 附录 A 已补 `AVAILABLE_AT_AMBIGUOUS`（L468，`monthly.py:320`）与 `ViewStore.select_as_of`（L535，`view.py:286-310`）；③ **但 §8.1 S-4 L233 依据明确指向「附录 A 错码 `AVAILABLE_AT_AMBIGUOUS`（`monthly.py`）、`VERSION_ORDER_UNVERIFIED`（`versioning.py`）与 `ViewStore.select_as_of`（`view.py:286-310`）」，独立脚本全表检索附录 A 实测：`VERSION_ORDER_UNVERIFIED` 仍为 0 行（缺失）！** 实读 `src/domains/rmb_fx/versioning.py:23-26,126`，其为异常类属性 `VersionOrderUnverified.code = "VERSION_ORDER_UNVERIFIED"`，未被仅匹配 `XError("...")` 的提取脚本扫入，导致 §8.1 S-4 悬空引用未消除，且 `report.md` §11 L172 自称已指向具体行与事实不符。 |
+| **M-3** | 附录 A 错码仅覆盖 6/12 模块，漏 6 核心模块 73 错码；`report.md` §4 自称 12 模块全量失实 | **CLOSED（附 2 处全量漏提注记）** | 独立 Python 脚本核验附录 A 共 **272 行**（模块路径 **14** / 对象与字段 **22** / 枚举与常量 **27** / 错码 **187** / 公式与门禁 **22**），与 `report.md` §4 统计完全一致；错码已覆盖全部 **12 个模块**（详见下方实测分布），全部 279 处全文 `file:line` 0 越界，187 条错码 0 条未在该行命中。但 AST 全量比对发现「全量」仍有 2 处非 `XError("...")` 形式漏提：`versioning.py:26` 的 `VERSION_ORDER_UNVERIFIED`（直接导致 M-2 未关闭）与 `parquet_batch.py:519` 的 `_fail("RELEASE_REF_NOT_SAME_ROOT", ...)`；另 `report.md` §4 L71 称「6 个模块字符串字面量抛错 100 条」实为 9 个模块（详见第 5 节）。 |
+
+**独立脚本实测附录 A 12 模块错码分布（共 187 条 = 87 条 `CODE_*` + 100 条字面量抛错）**：
+
+```text
+Total Appendix A rows: 272
+  模块路径: 14 | 对象与字段: 22 | 枚举与常量: 27 | 错码: 187 | 公式与门禁: 22
+OOB / bad format refs: 0 | Error code string NOT on referenced line: 0
+
+模块              附录A总计  CODE_*  字面量  源码AST全量  缺失错码
+fx_monthly.py         21      10      11        21      []
+gates.py              26       0      26        26      []
+monthly.py             6       0       6         6      []
+parquet_batch.py      24       0      24        25      ['RELEASE_REF_NOT_SAME_ROOT'] (L519 _fail)
+policy_events.py      11      11       0        11      []
+publish.py             6       0       6         6      []
+renderer.py           13      13       0        13      []
+report_snapshot.py    37      37       0        37      []
+safe_view.py          15       6       9        15      []
+versioning.py          4       0       4         5      ['VERSION_ORDER_UNVERIFIED'] (L26 class attr)
+view.py                7       0       7         7      []
+yield_spread.py       17      10       7        17      []
+合计                 187      87     100       189      2 条（见 M-2 / N-1~N-2）
+```
 
 ---
 
-## 2. 六组计数与双绿对账表（`.ai/policies/ci-gate.md` §3.2）
+## 2. S-1 ~ S-5 处置与新增内容特别裁量核对
 
-### 2.1 六组本地实跑计数对账
-
-| 组别 | 测试集 | 期望数 | 本地实测（`c93522e` / 与 `5b32960` 代码一致） | 耗时 | 退出码 | 对账 |
-|---|---|---:|---|---:|---:|---|
-| ① | `tests/test_rmb_fx_policy_events.py` | 7 | `7 passed`（0 failed / 0 skipped / 0 errors） | 0.16s | 0 | `MATCH` |
-| ② | `tests/test_rmb_fx_renderer.py` | 20 | `20 passed`（0 failed / 0 skipped / 0 errors） | 94.69s | 0 | `MATCH` |
-| ③ | `tests/test_rmb_fx_report_snapshot.py` | 39 | `39 passed`（0 failed / 0 skipped / 0 errors） | 193.15s | 0 | `MATCH` |
-| ④ | `test_rmb_fx_fx_monthly.py` + `monthly.py` + `parquet.py` | 71 | `71 passed`（0 failed / 0 skipped / 0 errors） | 54.24s | 0 | `MATCH` |
-| ⑤ | `tests/test_rmb_fx_*.py` | 299 | `299 passed`（0 failed / 0 skipped / 0 errors） | 391.05s | 0 | `MATCH` |
-| ⑥ | `tests/` | 324 | `324 passed`（0 failed / 0 skipped / 0 errors） | 388.65s | 0 | `MATCH` |
-
-### 2.2 双绿证据表（`ci-gate.md` §3.2 标准表）
-
-| 字段 | 本地评审实测侧 | 云端 `GitHub Actions` 侧 |
+| 编号 | 处置状态 | 独立核对结论与源码实证 |
 |---|---|---|
-| SHA | `c93522e0653f6f676cb78c30875631e12fc10488`（`impl_sha` `5b329600a18938dbcfb5ad685032f4ef374052b4` 到 `HEAD` 经 `git diff --name-only` 核实仅改 `report.md` 1 文件，代码/测试/规范零变更） | `c93522e0653f6f676cb78c30875631e12fc10488`（PR #15 `open`, `draft=False`, base `main`） |
-| 运行标识 | 独立只读副本 `/tmp/rev15_copy` 执行 6 组 `pytest -q -p no:cacheprovider`，退出码全 `0` | `run 49341816243`，`event=pull_request`，`status=completed`，`conclusion=success`（另核 `report.md` 所引 `run 49339893229` 对应旧 head `52b936f3`，`success`） |
-| 环境 | 容器沙盒 Debian 13、`chmod -R a-w` 只读源码副本、`PYTHONPATH=/tmp/rev15_copy`、`HOME=/tmp`、`PYTHONDONTWRITEBYTECODE=1`（无 `docker` 命令，`local/finance-data-mcp:0.3.0-rmbfx-candidate-20261210` + `--network none` 容器封装**未验证**） | `ubuntu-latest`，Python 3.12（见 `.github/workflows/ci.yml`） |
-| 依赖版本 | 实测 `Python 3.12.16`、`duckdb 1.5.5`、`pytest 8.4.2` | **未验证**（公开 API 请求 `/actions/runs/49341816243/logs` 返回 HTTP `403`） |
-| 各测试集计数 | `tests/test_rmb_fx_*.py`: `299 passed`；`tests/`: `324 passed`（其余四组 `7 / 20 / 39 / 71 passed`） | **未验证**（日志 HTTP `403`；但 `Run rmb_fx tests` 与 `Run full test suite` 步骤结论均为 `success`） |
-| job 结论 | — | `test` job（id `151838898874`）：`success (10/10)`（10 个步骤全 `completed / success`） |
-
-**三项对账结论**：
-1. **SHA 一致性**：`MATCH`（`local_sha == ci_head_sha == pr_head_sha == c93522e0653f6f676cb78c30875631e12fc10488`，且 `5b329600..c93522e0` 仅改 `report.md`）。
-2. **依赖版本一致性**：**未验证**（云端原始日志 HTTP `403`）。
-3. **计数一致性**：**未验证**（云端原始日志 HTTP `403`；本地六组与 `plan.md` 期望 `7/20/39/71/299/324` 全部 `MATCH`）。
+| **S-1** | **部分完成，但新引入事实错误与行号缺陷** | ① **§2.2.1 四组路径模板**（L56–L59）：逐一核对源码 `parquet_batch.py:497`（`root / dataset / batch_id`）、`report_snapshot.py:1143-1144`（`out_dir/report.snapshot/{report_kind}/{YYYY-MM}/v{N}`）、`policy_events.py:362-364`（`out_dir/report.policy_events/{YYYY-MM}/policy_events.json`）、`renderer.py:826-828`（`out_dir/report.render/{report_kind}/{YYYY-MM}/v{N}`），**4 组模板全部吻合**。<br>② **§4.2 表 1.1 / 1.2 表头与无墙钟约束**（L139–L142）：表 1.1（9 列：`序列 \| 报价方向 \| 取价口径 \| 基期点位 \| 期末点位 \| 原始报价变动率 \| 人民币升贬值 \| 方向 \| 升贬值公式`）与表 1.2（6 列：`序列 \| 基期点位 \| 期末点位 \| 官方公告环比 \| 点位重算环比 \| 勾稽差值`）与 `renderer.py:316,335` 逐字吻合；无墙钟约束属实。**但新增 L141 出现事实错误（N-1）**：写称「`取价口径` 读 `sections["fx"]["summary"][series]["time_basis"]`」，而源码 `sections["fx"]`（`fx_monthly.py:656-666`）**根本无 `summary` 键**，`renderer.py:307,320-323` 实际读取顶层 **`summary["fx"][series]["time_basis"]`**（由 `report_snapshot.py:707-719` 从 `sections["fx"]["items"][series]["time_basis"]` 汇总）。<br>③ **§3.2 / §3.3 键集与枚举**：AST 实测 `snapshot.json` 16 键（`report_snapshot.py:1041-1059`）、`correction_notice` 15 键（`report_snapshot.py:1595-1611`）、`pointer.json` 14 键（`report_snapshot.py:99-103`）、`policy_events` 5 键（`policy_events.py:112-118`）、`checklist.json` 16 键（`renderer.py:749-766`）、`render_manifest.json` 13 键（`renderer.py:74-79`）、`CORRECTION_AFFECTED_SECTIONS` 5 值（`fx`/`safe`/`yield_spread`/`macro`/`summary`），**正文键数与成员全对**。<br>④ **但附录 A 新增 L530–L534 出现 4 处截断/错位行号与 1 处重复行（N-2）**，且附录 A 未补 `correction_notice` 15 键行（详见第 3 节与第 5 节）。 |
+| **S-2** | **部分完成** | ① L412 `mom_reconciliation_diff_pp` 已修正为 `fx_monthly.py:625`（实为 `self_mom_pct - result["official_mom_pct"]` 实际计算行，吻合；建议 `624-625` 涵盖赋值左值）；<br>② L421–L429 `def` 行章节已由 `§6` 批量改为 `§7`（其中 L424 `def check_macro_series_row` 在正文位于 §3.1 L85，归 `§3` 更贴切）；<br>③ **未完成项**：L304 `checklist.json` 仍为单行 `renderer.py:749`（未改 `749-766`），与 `report.md` §11 L175「`checklist.json` 等改起止行段」自述不符；L305 `render_manifest.json` 为 `74-78`（闭括号在 L79）。 |
+| **S-3** | **CLOSED** | `git diff c93522e0..HEAD -- tests/` 实证已精准删除 `tests/test_rmb_fx_policy_events.py:304` 恒真断言 `assert list(staging.glob(".staging-*")) == [] or True`，保留其后 2 条真实断言（`policy_events.json` 存在与 `.staging-` 前缀检查）。 |
+| **S-4** | **按建议留待后续** | `report.md` §11 L177 如实声明需另开任务新增 `tests/test_spec_traceability.py`（本轮路径范围外）；本次修订中新增行号截断、重复行与正则漏提 `VersionOrderUnverified` 进一步印证该自动化校验的必要性。 |
+| **S-5** | **部分闭环** | `report.md` §11.2 已回填修订头 `443e6732` 的云端 `run 49401291935`（`pull_request`，`success`）（注：§11 表 L178 写「见 §8 补记」实为 §11.2）；但未附新 head 云端原始日志中的 `Show resolved versions` / `299 passed` / `324 passed` 摘要，评审方无令牌查 `/logs` 返回 HTTP `403`，仍记**未验证**。 |
 
 ---
 
-## 3. 实跑测试、负向对照与独立探针输出摘要
+## 3. 新增抽检 25 条结果表（覆盖五类 + 新加 6 个字面量错码模块每模块 ≥1 条）
 
-### 3.1 Git 范围、禁改路径与测试零删除检查
-
-```bash
-$ git diff --name-only 15cbccb4d673e80cd15190d0fd43fe1428ce2c56..HEAD
-.ai/tasks/20261214-rmb-fx-d4-closure-and-spec-v1-1/round-01/plan.md
-.ai/tasks/20261214-rmb-fx-d4-closure-and-spec-v1-1/round-01/report.md
-.ai/tasks/20261214-rmb-fx-d4-closure-and-spec-v1-1/round-01/request.md
-docs/spec/unified_spec_v1_1.md
-src/domains/rmb_fx/renderer.py
-tests/test_rmb_fx_policy_events.py
-tests/test_rmb_fx_renderer.py
-tests/test_rmb_fx_report_snapshot.py
-
-$ git diff --name-only 15cbccb4d673e80cd15190d0fd43fe1428ce2c56..HEAD -- <15 个禁改路径>
-（无输出，15 个禁改路径零改动）
-
-$ git diff 15cbccb4d673e80cd15190d0fd43fe1428ce2c56..HEAD -- tests/ | grep -E '^-[^-]' || echo "ZERO_DELETED_TEST_LINES"
-ZERO_DELETED_TEST_LINES
-
-$ git diff --name-only 5b329600a18938dbcfb5ad685032f4ef374052b4..HEAD
-.ai/tasks/20261214-rmb-fx-d4-closure-and-spec-v1-1/round-01/report.md
-```
-
-### 3.2 独立负向对照（`/tmp/negctl15` 仅将 `renderer.py` 换回 `15cbccb`）
-
-```bash
-$ git -C /tmp/negctl15 show 15cbccb4d673e80cd15190d0fd43fe1428ce2c56:src/domains/rmb_fx/renderer.py > /tmp/negctl15/src/domains/rmb_fx/renderer.py
-$ PYTHONPATH=/tmp/negctl15 HOME=/tmp PYTHONUSERBASE=$USER_BASE PYTHONDONTWRITEBYTECODE=1 \
-  pytest -q -p no:cacheprovider --tb=short tests/test_rmb_fx_renderer.py -k test_d5_u
-5 failed, 15 deselected in 22.29s
-NEGCTL_U_EXIT=1
-
-$ PYTHONPATH=/tmp/negctl15 HOME=/tmp PYTHONUSERBASE=$USER_BASE PYTHONDONTWRITEBYTECODE=1 \
-  pytest -q -p no:cacheprovider --tb=line tests/test_rmb_fx_policy_events.py tests/test_rmb_fx_renderer.py tests/test_rmb_fx_report_snapshot.py -k test_d5_
-5 failed, 7 passed, 54 deselected in 54.02s
-NEGCTL_EXIT=1
-```
-
-逐条核对 5 条失败原因（全部为真实断言/未抛错失败，0 夹具错、0 导入错）：
-1. `test_d5_u1_yield_ok_omits_empty_status_block`：`AssertionError: assert '**利差状态与原因**' not in ...`
-2. `test_d5_u2_fx_tables_move_time_basis_to_bilateral_and_drop_index_col`：`AssertionError: flash`（`header_11 in md` 失败）
-3. `test_d5_u3_external_policy_events_populates_checklist_metrics`：`KeyError: 'policy_events'`（`by_object.checklist["metrics"]["policy_events"]` 缺键）
-4. `test_d5_u4_verify_rejects_tampered_snapshot_generated_at`：`Failed: DID NOT RAISE <class 'src.domains.rmb_fx.renderer.RenderError'>`
-5. `test_d5_u4_verify_rejects_checklist_policy_events_sha_mismatch`：`Failed: DID NOT RAISE <class 'src.domains.rmb_fx.renderer.RenderError'>`
-
-### 3.3 独立自建探针结果（5a ~ 5d、5f）
-
-所有探针均自建独立 Parquet 批次与 Store，不复用我方测试辅助函数，且通过 `importlib.util` 并行加载 `15cbccb` 旧版 `renderer.py` 与当前新版 `renderer.py` 逐单元格/逐哈希比对：
-
-- **探针 5a（U-1 风险面）**：
-  - `report_snapshot.py` 全量 grep 确认 `sections["yield_spread"]["status"]` 全部赋值点仅 L587（`"ok"`）、L624（`"blocked"`）、L626（`"advisory"`）、L1000（`"omitted"`）、L1015（`"skipped"`），无其他正常态取值，`!= "ok"` 不存在漏印风险。
-  - 7 态独立实测输出：
-    ```text
-    mode=ok                        section.status=ok       reason_hdr=False empty_dash=False code_in_41=True  curr_15bp=True  disc=True
-    mode=omitted                   section.status=omitted  reason_hdr=False empty_dash=False code_in_41=True  curr_15bp=False disc=True
-    mode=CALENDAR_UNCOVERED        section.status=advisory reason_hdr=True  empty_dash=False code_in_41=True  curr_15bp=False disc=True
-    mode=OBSERVATION_MISSING       section.status=advisory reason_hdr=True  empty_dash=False code_in_41=True  curr_15bp=False disc=True
-    mode=BASE_OBSERVATION_MISSING  section.status=advisory reason_hdr=True  empty_dash=False code_in_41=True  curr_15bp=True  disc=True
-    mode=WITHDRAWN                 section.status=advisory reason_hdr=True  empty_dash=False code_in_41=True  curr_15bp=False disc=True
-    mode=SUPPRESSED                section.status=advisory reason_hdr=True  empty_dash=False code_in_41=True  curr_15bp=False disc=True
-    ```
-- **探针 5b（U-2 表格结构与数值不变性）**：
-  - `fx_monthly.py:117,718-722` 与 `gates.py:223-225` 确认 `index_level` 严禁携带 `time_basis`（恒 `None`）。
-  - 程序化解析 Markdown 表格实测：
-    ```text
-    Table 1.1 new row col counts: [9, 9, 9, 9]
-    Table 1.2 new row col counts: [6, 6, 6]
-    1.1 fx.usd_cny numeric_cells_identical=True time_basis='16:30 CST closing'
-    1.1 fx.usd_cnh numeric_cells_identical=True time_basis='17:00 HKT closing'
-    1.2 cfets.rmb_index numeric_cells_identical=True old_dropped_col='—'
-    ```
-- **探针 5c（U-3 五路径实测 + 既有产物哈希漂移专项评估）**：
-  - 五路径实测：
-    ```text
-    [No policy]   policy_events_sha256: None         metrics.policy_events: <ABSENT>
-    [Embedded]    metrics.policy_events: {'manifest_sha256': '2c45923a...', 'event_count': 1}
-    [Ext obj]     policy_events_sha256: 2c45923a1561 metrics.policy_events: {'manifest_sha256': '2c45923a...', 'event_count': 1}
-    [Ext dir]     policy_events_sha256: 2c45923a1561 same_render_sha: True
-    [Ext empty 0] policy_events_sha256: 9cdb4e410e00 metrics.policy_events: {'manifest_sha256': '9cdb4e41...', 'event_count': 0}
-    ```
-  - **15cbccb vs HEAD 哈希漂移拆解（重点核查）**：
-    ```text
-    [Embedded] metrics dict identical (new vs old): True
-    [Embedded] canonical_json_bytes(metrics) identical: True
-    [Embedded] _metrics_block direct byte-identical (U-3 isolated): True
-    [Embedded] checklist (excl markdown_sha256) identical: True
-    [Embedded] markdown_sha256 identical: False  (由 U-1/U-2 预期 Markdown 修复导致)
-    [Embedded] checklist_sha256 identical: False (因 checklist 内嵌 markdown_sha256)
-    [Embedded] render_sha256 identical: False    (因 render_manifest 内嵌 markdown_sha256 与 checklist_sha256)
-    ```
-    **评估结论**：**U-3 本身对内嵌政策事件（与无政策事件）场景引入 0 字节漂移**；整体 `checklist_sha256` / `render_sha256` 相对 `15cbccb` 变化仅因 U-1/U-2 预期修改了 `report.md`，属本次任务明文授权的渲染修复，不构成非预期哈希回归。
-- **探针 5d（U-4 联检 + D5-2 外传路径不误拒）**：
-  - 阶段 5 核对字段实测 9 项（含 `policy_events_sha256`），阶段 6 `pairs` 实测 6 项（含 `snapshot_generated_at`，不含 `policy_events_sha256`）。
-  - 独立实测输出：
-    ```text
-    1. Normal embedded + snapshot_dir -> PASS, render_sha256: 303e04d381ac
-    2. External policy_events + snapshot_dir (D5-2) -> PASS, policy_events_sha256: 2c45923a1561
-    3a. Tampered snapshot_generated_at WITHOUT snapshot_dir -> self-consistent PASS
-    3b. Tampered snapshot_generated_at WITH snapshot_dir -> RAISED RENDER_SNAPSHOT_MISMATCH: snapshot_generated_at 与源快照不一致（清单 '2026-11-01T12:00:00+08:00' vs 快照 '2026-11-01T10:00:00+08:00'）
-    4. Tampered checklist.policy_events_sha256 -> RAISED RENDER_MANIFEST_INVALID: checklist.policy_events_sha256='0000...0000' 与清单 '2c45923a...' 不一致
-    ```
-- **探针 5f（规范 CI 校验覆盖）**：全量扫描 `.github/` 与 `tests/`，**无任何 CI 步骤或测试校验 `docs/spec/unified_spec_v1_1.md`**（见 Suggestion S-4）。
-
----
-
-## 4. 规范文档（`docs/spec/unified_spec_v1_1.md`）独立核查与抽检结果表
-
-### 4.1 宏观结构、红线与数量核对
-
-- **8 章结构**：第 1–8 章 + 附录 A 均存在。
-- **三条红线**：
-  1. 旧域目录前缀出现次数：`0`（合规）；
-  2. `ROW_NUMBER` 出现 2 处（L141、L214），均在「已废弃」语境（合规，但遗漏 `view.py:286-310` 现状说明，见 M-2）；
-  3. Phase 1a / 生产授权表述（L5, L20-25, L219-235）：明确声明「Phase 1a 收官 ≠ 生产授权」（合规）。
-- **plan §9.2 C 扫描脚本复跑**：输出 `SPEC_CHECK_OK refs=167`。
-- **附录 A 条数与分类下限实测**：总计 **167 条**——`模块路径` 14（≥13）、`对象与字段` 19（≥12）、`枚举与常量` 26（≥15）、`错码` 87（≥28，**但仅覆盖 6/12 个含错码模块，见 M-3**）、`公式与门禁` 21（≥12）。
-- **核心口径核对**：顶层键数 `16 / 15 / 14 / 16 / 13`（AST 实测全对）、`REQUIRES_RELEASE` 4 对象（全对）、`macro.series` 12 列全 `VARCHAR`（对）、`E` 频两段式（对）、`COMBINED_PERIOD_LABEL = "1–2 月"` U+2013（对）、`RELEASE_GATE_TABLE_V1` 三行核心边界（对）。
-
-### 4.2 附录 A 20 条跨五类抽检结果表（实读对应 `file:line`）
+以下 25 条均由独立 Python 脚本实读对应 `src/domains/rmb_fx/*.py` 精确行号核对：
 
 | # | 文档行 | 类别 | 标识名 | 引用 `file:line` | 实读源码核对结果 | 判定 |
 |---:|---:|---|---|---|---|---|
-| 1 | L245 | 模块路径 | `src/domains/rmb_fx/__init__.py` | `__init__.py:1` | 文档称「仅暴露包路径」，但源码 L11–L113 在 `__all__` 聚合导出了 **46 个公开符号**（`contracts`/`gates`/`publish`/`versioning`） | **错（不实）** |
-| 2 | L251 | 模块路径 | `src/domains/rmb_fx/policy_events.py` | `policy_events.py:1` | 源码 docstring 与职责吻合 | **对** |
-| 3 | L256 | 模块路径 | `src/domains/rmb_fx/versioning.py` | `versioning.py:1` | 文档称「批次版本与清单工具（只读辅助）」且 §2.2 L46 划入 Canonical 写入层；实读源码 L1 为「**共享选版内核：纯内存实现，不做任何持久化读写**」 | **错（严重不实，M-1）** |
-| 4 | L258 | 模块路径 | `src/domains/rmb_fx/yield_spread.py` | `yield_spread.py:1` | 源码 docstring 与职责吻合 | **对** |
-| 5 | L269 | 对象与字段 | `Release`（12 字段） | `contracts.py:111-126` | 12 字段名称与顺序逐一吻合（含 `first_seen_at`） | **对** |
-| 6 | L282 | 对象与字段 | `SCHEMAS["macro.series"]["v1"]` | `parquet_batch.py:133-148` | 12 列名及全 `VARCHAR` 逐一吻合 | **对** |
-| 7 | L284 | 对象与字段 | `REQUIRES_RELEASE` | `parquet_batch.py:180-187` | 4 观测对象集合与注释精确吻合 | **对** |
-| 8 | L286 | 对象与字段 | `checklist.json`（16 键） | `renderer.py:749` | `checklist: dict[str, Any] = {` 位于 L749，16 键逐一吻合（建议标行段 `749-766`） | **对** |
-| 9 | L260 | 枚举与常量 | `AvailabilityBasis` | `contracts.py:30` | `verified_timestamp` / `verified_date_only` / `first_seen` 精确吻合 | **对** |
-| 10 | L263 | 枚举与常量 | `Measure` | `contracts.py:53` | 6 个成员精确吻合 | **对** |
-| 11 | L289 | 枚举与常量 | `CORRECTION_REASON_CODES` | `report_snapshot.py:129` | 5 个成员精确吻合 | **对** |
-| 12 | L298 | 枚举与常量 | `COMBINED_PERIOD_LABEL` | `monthly.py:32` | `COMBINED_PERIOD_LABEL = "1–2 月"`（`0x2013`）精确吻合 | **对** |
-| 13 | L311 | 错码 | `CODE_CURRENT_VALUE_ZERO` | `fx_monthly.py:42` | 常量名、值与行号精确吻合 | **对** |
-| 14 | L322 | 错码 | `CODE_SYMLINK_ESCAPE` | `policy_events.py:46` | 常量名、值与行号精确吻合 | **对** |
-| 15 | L337 | 错码 | `CODE_RENDER_SNAPSHOT_MISMATCH` | `renderer.py:72` | 常量名、值与行号精确吻合 | **对** |
-| 16 | L366 | 错码 | `CODE_SAFE_CUSTOMER_CONVERSION_REQUIRED` | `report_snapshot.py:117` | 常量名、值与行号精确吻合 | **对** |
-| 17 | L391 | 公式与门禁 | `FORMULA_CNY_PER_USD` | `fx_monthly.py:45` | `FORMULA_CNY_PER_USD = "base / current - 1"` 精确吻合 | **对** |
-| 18 | L394 | 公式与门禁 | `mom_reconciliation_diff_pp = self_mom_pct - official_mom_pct` | `fx_monthly.py:532` | L532 实际是初始化空值 `"mom_reconciliation_diff_pp": None,`；真正公式计算在 `fx_monthly.py:624-625` | **错（行号失准）** |
-| 19 | L400 | 公式与门禁 | `E 频政策利率阶梯两段式月末选版` | `monthly.py:364` | `def get_step_rate` 位于 L364，两段式逻辑吻合 | **对** |
-| 20 | L409 | 公式与门禁 | `def verify_rendered_report` | `renderer.py:946` | 函数定义位于 L946 吻合，但「对应章节」误标为 `§6`（应为 `§7`） | **半错（章节标错）** |
+| 1 | L264 | 模块路径 | `src/domains/rmb_fx/__init__.py` | `__init__.py:1` | 描述「聚合导出公开符号（纯 re-export，无业务逻辑）」，实读 L11–L113 导出 46 符号且无业务逻辑 | **对** |
+| 2 | L275 | 模块路径 | `src/domains/rmb_fx/versioning.py` | `versioning.py:1` | 与源码 L1 docstring「共享选版内核：纯内存实现，不做任何持久化读写」逐字吻合 | **对** |
+| 3 | L276 | 模块路径 | `src/domains/rmb_fx/view.py` | `view.py:1` | 与源码 `ViewStore`（已发布批次 → 内存 DuckDB）职责吻合 | **对** |
+| 4 | L304 | 对象与字段 | `checklist.json`（16 键） | `renderer.py:749` | 16 键与 L749–L766 逐一吻合；但仅标首行 `749`，未如 `report.md` §11 所称改为起止行段 `749-766` | **半对（单行未改段）** |
+| 5 | L530 | 对象与字段 | `snapshot.json`（flash / official）16 顶层键 | `report_snapshot.py:1041-1057` | 16 键名全对；**但行段 `1041-1057` 截断了第 16 个键 `"summary"`（位于 L1058）与闭括号（L1059）** | **错（行段截断，N-2）** |
+| 6 | L531 | 对象与字段 | `pointer.json` 14 键 | `report_snapshot.py:99-106` | `_POINTER_KEYS` 14 键实位于 **L99–L103**；L105–L106 是无关章节注释 `# 固定 v1 分级发布门禁` | **错（行段越位，N-2）** |
+| 7 | L533 | 对象与字段 | `PolicyEvent`（7 字段） | `policy_events.py:71-73` | 7 字段名全对；**但 L71–L73 仅含 `class PolicyEvent:` + docstring + 空行，0 个字段在内（7 字段在 L74–L80）** | **错（行段不含字段，N-2）** |
+| 8 | L534 | 对象与字段 | `PolicyEventsManifest`（5 字段） | `policy_events.py:99-103` | 5 字段名全对；**但 L99–L103 仅含前 2 字段，截断 `manifest_sha256`（L104）、`schema_version`（L105）、`object_name`（L106）** | **错（行段截断，N-2）** |
+| 9 | L308 | 枚举与常量 | `CORRECTION_AFFECTED_SECTIONS` | `report_snapshot.py:137` | L137 为该常量定义首行，但**与 L532 重复列两次** | **错（重复行，N-2）** |
+| 10 | L311 | 枚举与常量 | `RELEASE_GATE_TABLE_V1` | `report_snapshot.py:174` | `RELEASE_GATE_TABLE_V1: Mapping[str, ReleaseGatePolicy] = MappingProxyType({` 精确吻合 | **对** |
+| 11 | L532 | 枚举与常量 | `CORRECTION_AFFECTED_SECTIONS` | `report_snapshot.py:137-142` | 5 值与 L138–L142 吻合，但**与 L308 重复**且闭括号在 L143 | **错（重复行，N-2）** |
+| 12 | L355 | 错码 | `CODE_RENDER_SNAPSHOT_MISMATCH` | `renderer.py:72` | `CODE_RENDER_SNAPSHOT_MISMATCH = "RENDER_SNAPSHOT_MISMATCH"` 精确吻合 | **对** |
+| 13 | L448 | 错码（新模块） | `AVAILABLE_AT_MISMATCH` | `gates.py:101` | 源码 L101 精确含 `"AVAILABLE_AT_MISMATCH",` | **对** |
+| 14 | L460 | 错码（新模块） | `FX_KIND_CONFLICT` | `gates.py:221` | 源码 L221 精确含 `"FX_KIND_CONFLICT",` | **对** |
+| 15 | L468 | 错码（新模块） | `AVAILABLE_AT_AMBIGUOUS` | `monthly.py:320` | 源码 L320 精确含 `"AVAILABLE_AT_AMBIGUOUS",` | **对** |
+| 16 | L470 | 错码（新模块） | `INVALID_COMBINED_MONTH` | `monthly.py:456` | 源码 L456 精确含 `"INVALID_COMBINED_MONTH",` | **对** |
+| 17 | L483 | 错码（新模块） | `RELEASE_COVERAGE_MISSING` | `parquet_batch.py:571` | 源码 L571 精确含 `"RELEASE_COVERAGE_MISSING",` | **对** |
+| 18 | L501 | 错码（新模块） | `BATCH_EXISTS` | `publish.py:139` | 源码 L139 精确含 `raise PublishError("BATCH_EXISTS", ...)` | **对** |
+| 19 | L515 | 错码（新模块） | `AMBIGUOUS_LOGICAL_KEY` | `versioning.py:167` | 源码 L167 精确含 `"AMBIGUOUS_LOGICAL_KEY",` | **对** |
+| 20 | L520 | 错码（新模块） | `VIEW_SCOPE_UNSUPPORTED` | `view.py:207` | 源码 L207 精确含 `"VIEW_SCOPE_UNSUPPORTED",` | **对** |
+| 21 | L412 | 公式与门禁 | `mom_reconciliation_diff_pp = self_mom_pct - official_mom_pct` | `fx_monthly.py:625` | 源码 L624–L625 为实际计算行，已由旧版 L532 修正 | **对** |
+| 22 | L421 | 公式与门禁 | `def classify_domain_issue` | `report_snapshot.py:206` | 函数定义与 `§7` 章节均吻合 | **对** |
+| 23 | L424 | 公式与门禁 | `def check_macro_series_row` | `gates.py:345` | 函数定义 L345 吻合；对应章节标 `§7`，实位于正文 §3.1 L85（宜改 `§3`） | **半对（章节微偏）** |
+| 24 | L427 | 公式与门禁 | `def verify_rendered_report` | `renderer.py:946` | 函数定义 L946 与 `§7` 章节均吻合 | **对** |
+| 25 | L535 | 公式与门禁 | `ViewStore.select_as_of`（历史底层辅助方法） | `view.py:286-310` | L286–L310 精确涵盖完整方法体及 `ROW_NUMBER() ... ORDER BY r.available_at_epoch DESC, o.release_id DESC`，对应 `§5` 吻合 | **对** |
 
-抽检统计（20 条）：**16 条完全正确、3 条事实/行号错误（#1、#3、#18）、1 条章节索引错误（#20，且同类错标遍及 L403–L411 共 9 行）**。
-
----
-
-## 5. 未披露偏差（plan 与实现/report 之间未在 `report.md` §7 披露的项）
-
-1. **附录 A「错码」实际仅覆盖 6 个模块，而非 `plan.md` §5.2 要求的 12 个模块，且 `report.md` §4 L71 误报为 12 个模块**：
-   - 实测分布：`fx_monthly.py`（10）、`policy_events.py`（11）、`renderer.py`（13）、`report_snapshot.py`（37）、`safe_view.py`（6）、`yield_spread.py`（10）= 87 条（仅 6 个模块）。
-   - 其余 6 个含错码模块（因以字符串字面量传参 `GateError("...")` / `MonthlyError("...")` / `PublishError("...")` / `BatchReadError("...")` / `ViewError("...")` / `VersionOrderUnverified` 而非 `CODE_*` 常量）在附录 A「错码」类别中全部缺失（`gates.py` 26、`parquet_batch.py` 24、`view.py` 7、`monthly.py` 6、`publish.py` 6、`versioning.py` 4，合计 73 个错码）。
-   - `report.md` §7 未披露此截断，反而在 §4 L71 误称「跨 12 个含错码模块全量提取」。
-2. **S-4 与 §5.2 遗漏 `view.py:286-310` 现状说明且 §8.1 L214 出现悬空引用**：
-   - `plan.md` §5.1.5、§5.3.2、§5.4 S-4 明确要求规范如实注明 `view.py:286-310` 的 `ViewStore.select_as_of()` 为历史底层辅助方法、不被正式月报/快照链路调用；规范正文未写出，`§8.1` L214 称「见附录 A 选版 `MonthlyError("AVAILABLE_AT_AMBIGUOUS")` 与 `view.py` 现状」，但附录 A 中两者均不存在。
-3. **`versioning.py` 被错误移入 Canonical 写入层且职责描述与源码相反**：`plan.md` §5.1.2 与 `request.md` §3.2 均将其归入只读分析/选版层；规范 §2.2 L46 与附录 A L256 偏离计划且与源码矛盾，未在 `report.md` 披露。
-4. **plan §5.1 必覆盖项缺失（未披露）**：
-   - §2 未列出 4 组落盘物理路径格式（`plan.md` §5.1.2）；
-   - §4.2 未列出 D5 U-2 收口后的表 1.1（9 列）/ 表 1.2（6 列）精确表头与「`report.md` 不输出墙钟 `generated_at`」（`plan.md` §5.1.4）；
-   - §3.3 未列出 `CORRECTION_AFFECTED_SECTIONS` 具体值，附录 A 未列出 `pointer.json`（14 键）、`correction_notice`（15 键）、`PolicyEvent`（7 字段）、`PolicyEventsManifest`（5 键）及 `snapshot.json` 键名清单（`plan.md` §5.2 item 2）。
+抽检统计（25 条）：**17 条完全正确、2 条轻微瑕疵（#4、#23）、6 条新增行号错误/重复行（#5、#6、#7、#8、#9/#11）**；此外 6 个新提取字面量错码模块抽检 8 条 **8/8 精确命中**。
 
 ---
 
-## 6. 问题清单（必须修复 / 建议改进）
+## 4. 复跑测试与 PR #15 云端 CI 对账
 
-> **分级准绳**：Part A（`renderer.py` + 12 条新测试）全部通过独立实测与负向对照，**不会导致 official 月报发错数，零 Must-Fix**。以下 Must-Fix 均落在「仓库唯一权威规范（SSOT）与源码事实相悖、会直接误导 Phase 1b 实现」及「报告事实失实」红线上；修订仅涉及 `docs/spec/unified_spec_v1_1.md` 与 `report.md`，零代码改动风险。
+### 4.1 本地实跑测试（HEAD `9bae6612`，环境 `Python 3.12.16` / `duckdb 1.5.5` / `pytest 8.4.2`）
 
-### 6.1 必须修复（Must-Fix，阻断合并）
+```bash
+$ python3 -c "import sys, duckdb, pytest; print('Python', sys.version.split()[0], 'duckdb', duckdb.__version__, 'pytest', pytest.__version__)"
+Python 3.12.16 duckdb 1.5.5 pytest 8.4.2
 
-- **M-1（规范误导架构与模块职责：`versioning.py` 归属与描述错误 + `__init__.py` 描述失实）**
-  - **位置**：`docs/spec/unified_spec_v1_1.md` §2.2 L46、附录 A L245 & L256。
-  - **事实**：`versioning.py` 实为「纯内存共享 `as_of` 选版内核，不做任何持久化读写」，规范却将其列入 Canonical 发布层（唯一写入方）并写成「批次版本与清单工具（只读辅助）」；`__init__.py` 实为聚合导出 46 个公开符号，却写成「仅暴露包路径」。
-  - **裁量理由**：SSOT 写错核心模块所属读写层与职责，会直接误导后续 Phase 1b 开发者破坏三层物理分离。
-  - **修复要求**：将 `versioning.py` 归位至 §2.2「只读分析 / 选版层」并按 `versioning.py:1` 如实描述其共享选版内核职责；按 `__init__.py:11-113` 修正附录 A L245 描述。
+$ PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 pytest -q -p no:cacheprovider tests/test_rmb_fx_policy_events.py
+7 passed in 0.15s    (exit=0)
 
-- **M-2（规范隐匿现存 `ROW_NUMBER` 历史方法陷阱 + §8.1 S-4 悬空引用）**
-  - **位置**：`docs/spec/unified_spec_v1_1.md` §5.2 L141、§8.1 L214、附录 A。
-  - **事实**：`src/domains/rmb_fx/view.py:286-310` 的 `ViewStore.select_as_of()` 现网代码中仍含 `ROW_NUMBER() OVER (... ORDER BY r.available_at_epoch DESC, o.release_id DESC)`。规范 §5.2 未按 plan 要求明示该历史底层方法不被正式月报/快照链路调用；§8.1 S-4 指向附录 A 的 `MonthlyError("AVAILABLE_AT_AMBIGUOUS")` 与 `view.py` 现状，但附录 A 中并无对应行。
-  - **裁量理由**：Phase 1b 开发者若依 SSOT 误以为现网所有 `select_as_of` 方法皆已 Fail-Closed 而调用 `ViewStore.select_as_of()`，会在同刻多版本冲突时静默按 `release_id` 字典序择真，直接引发 official 月报静默错数。
-  - **修复要求**：在 §5.2 与 §8.1 S-4 明确注明 `src/domains/rmb_fx/view.py:286-310` 的 `ViewStore.select_as_of()` 为历史底层辅助方法、严禁正式月报/快照链路调用；在附录 A 补齐 `AVAILABLE_AT_AMBIGUOUS`、`VERSION_ORDER_UNVERIFIED` 等错码与 `view.py:286-310` 对应出处，消除悬空引用。
+$ PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 pytest -q -p no:cacheprovider tests/test_rmb_fx_renderer.py
+20 passed in 88.47s (0:01:28)    (exit=0)
 
-- **M-3（附录 A 错码漏掉 6/12 个模块且 `report.md` §4 数据失实）**
-  - **位置**：`docs/spec/unified_spec_v1_1.md` 附录 A L304–L390；`report.md` §4 L71。
-  - **事实**：附录 A「错码」仅覆盖 6 个使用 `CODE_*` 常量的模块，遗漏 `gates.py`、`parquet_batch.py`、`view.py`、`monthly.py`、`publish.py`、`versioning.py` 全部 6 个核心模块（含 `AVAILABLE_AT_MISMATCH`、`FX_KIND_CONFLICT`、`VERSION_ORDER_UNVERIFIED`、`AVAILABLE_AT_AMBIGUOUS`、`INVALID_COMBINED_MONTH`、`OBSERVATION_INVALID` 等关键错码）；而 `report.md` §4 L71 误称「跨 12 个含错码模块全量提取」。
-  - **裁量理由**：错码契约缺半使规范无法作为 Phase 1b 适配器与上游门禁实现的权威索引，且报告陈述与事实直接冲突。
-  - **修复要求**：在附录 A 补齐上述 6 个模块的代表性/全量核心错码及精确 `file:line`（满足 `plan.md` §5.2 第 4 条「覆盖全部 12 个含错码模块」），并同步更正 `report.md` §4 的实际模块数与条数统计。
+$ PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 pytest -q -p no:cacheprovider tests/test_rmb_fx_*.py
+299 passed in 432.26s (0:07:12)    (exit=0)
 
-### 6.2 建议改进（Suggestion，非阻断，建议本轮修规范时一并补齐）
+$ PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 pytest -q -p no:cacheprovider tests/
+324 passed in 433.18s (0:07:13)    (exit=0)
+```
 
-- **S-1（补齐 plan §5.1 / §5.2 正文细节）**：
-  - §2 补全 4 组落盘物理路径模板（Canonical Parquet 批次、`report.snapshot`、`report.policy_events`、`report.render`）；
-  - §4.2 补全 D5 U-2 收口后的表 1.1（9 列）与表 1.2（6 列）精确表头，并明文注明 `report.md` 不输出墙钟 `generated_at`；
-  - §3.3 补出 `CORRECTION_AFFECTED_SECTIONS` 五个枚举值（`fx`/`safe`/`yield_spread`/`macro`/`summary`），附录 A 补齐 `pointer.json`（14 键）、`correction_notice`（15 键）、`PolicyEvent`（7 字段）、`PolicyEventsManifest`（5 键）及 `snapshot.json` 顶层键清单。
-- **S-2（修正附录 A 少量行号与章节号偏差）**：
-  - L394 `mom_reconciliation_diff_pp = self_mom_pct - official_mom_pct` 出处由 `fx_monthly.py:532`（`None` 初始化行）修正为 `fx_monthly.py:624-625`；
-  - L403–L411 对应章节由误标的 `§6` 分别修正为 `§7` / `§3`；L285/L286 改为起止行段（`1041-1059` / `749-766`）。
-- **S-3（测试微瑕清理）**：`tests/test_rmb_fx_policy_events.py:304` 的 `assert list(staging.glob(".staging-*")) == [] or True` 为恒真无操作语句（紧随其后的真实断言已保证测试有效），后续可顺手移除。
-- **S-4（规范防漂移机制，对应 5f 评估）**：当前 `.github/workflows/ci.yml` 与 `tests/` 均不校验 `docs/spec/unified_spec_v1_1.md`，且生成脚本未入库。附录 A 包含 167+ 条精确 `file:line`，Phase 1b 改动代码行号后极易静默漂移。建议后续另开小任务在 `tests/` 新增轻量 `test_spec_traceability.py`，自动校验附录 A 全部 `file:line` 存在性、标识符命中与红线词零命中，自然纳入现有 CI `pytest tests/` 门禁（无需改动 `ci.yml`）。
-- **S-5（云端 CI 日志复核）**：`REVISE` 修订提交推送到 PR #15 并跑绿后，建议执行方或负责人在有令牌环境下留存最新 `head_sha` 的云端 `Show resolved versions`、`299 passed`、`324 passed` 原始日志摘要，以闭合 `.ai/policies/ci-gate.md` §3.2 三项 `MATCH` 对账。
+| 测试集 | 期望数 | 本地复审实测（`9bae6612`） | 耗时 | 退出码 | 对账 |
+|---|---:|---|---:|---:|---|
+| `tests/test_rmb_fx_policy_events.py` | 7 | `7 passed`（0 failed / 0 skipped / 0 errors） | 0.15s | 0 | `MATCH` |
+| `tests/test_rmb_fx_renderer.py` | 20 | `20 passed`（0 failed / 0 skipped / 0 errors） | 88.47s | 0 | `MATCH` |
+| `tests/test_rmb_fx_*.py` | 299 | `299 passed`（0 failed / 0 skipped / 0 errors） | 432.26s | 0 | `MATCH` |
+| `tests/` | 324 | `324 passed`（0 failed / 0 skipped / 0 errors） | 433.18s | 0 | `MATCH` |
+
+结论：Part A 源码（`src/` 零改动）与全仓 324 条测试 **100% 通过，零回归**。
+
+### 4.2 PR #15 最新 head 云端 CI 独立核对（GitHub 公共 API）
+
+```text
+GET /repos/virgilshwork/rmb-fx/pulls/15 -> HTTP 200
+  state=open, draft=False, base=main, head.sha=9bae6612d593fb5b5282f0d37d883eaf10529e2c
+
+GET /repos/virgilshwork/rmb-fx/actions/runs/49403916429 -> HTTP 200
+  head_sha=9bae6612d593fb5b5282f0d37d883eaf10529e2c, event=pull_request, status=completed, conclusion=success
+  job 152060837733 (test): completed / success, steps 10/10 (含 Show resolved versions / Run rmb_fx tests / Run full test suite 全 success)
+  /logs -> HTTP 403（无认证令牌，云端原始日志内依赖版本与精确测试计数标记为「未验证」）
+
+GET /repos/virgilshwork/rmb-fx/actions/runs/49401291935 -> HTTP 200
+  head_sha=443e673263cfd5c4908f61eb7e2959172f390674, event=pull_request, status=completed, conclusion=success
+  job 152051520681 (test): completed / success, steps 10/10；/logs -> HTTP 403（未验证）
+```
+
+对账结论：**SHA 一致性 `MATCH`**（`local_sha == ci_head_sha == pr_head_sha == 9bae6612d593fb5b5282f0d37d883eaf10529e2c`，且 `run 49403916429` 为 `pull_request / success` `10/10`）；云端原始日志依赖版本与 `299/324` 计数因 `/logs` HTTP `403` 为**未验证**。
 
 ---
 
-## 7. 最终裁决
+## 5. 问题清单（必须修复 / 建议改进）
 
-Part A（`src/domains/rmb_fx/renderer.py` 四项修复 U-1 ~ U-4 与 12 条 `test_d5_*` 回归/补测）经独立全量六组测试、负向对照与四组自建探针验证，质量扎实、零缺陷、**无需修改代码与测试**；但 Part B（`docs/spec/unified_spec_v1_1.md`）作为仓库唯一 SSOT 存在 3 项会直接误导实现的源码不实/遗漏（M-1 ~ M-3），且 `report.md` §4 存在统计失实。请按 M-1 ~ M-3（并建议顺手收口 S-1、S-2）修订规范与报告，保留 merge commit 策略，待新 head 云端 CI 跑绿后复审。
+> **裁量说明**：Part A 代码与测试依然**零缺陷、零回归、无需改动**；但本轮修订仍遗留首轮 Must-Fix **M-2** 未闭环，并在新增规范正文与附录行中引入了 2 项新的源码事实/行号错误（N-1、N-2）。以下仅改 `docs/spec/unified_spec_v1_1.md` 与 `report.md` 约十余行即可彻底闭环，无任何代码风险。
+
+### 5.1 必须修复（Must-Fix，阻断合并）
+
+- **M-2（首轮未关闭：附录 A 仍缺失 `VERSION_ORDER_UNVERIFIED`，§8.1 S-4 依据依然悬空）**
+  - **位置**：`docs/spec/unified_spec_v1_1.md` §8.1 S-4 L233、附录 A L512–L515（`versioning.py` 段）。
+  - **事实**：§8.1 S-4 L233 依据指向「附录 A 错码……`VERSION_ORDER_UNVERIFIED`（`versioning.py`）」，但附录 A 中并无 `VERSION_ORDER_UNVERIFIED` 行（仅含 4 条 `SelectionError` 字面量错码），漏掉了 `src/domains/rmb_fx/versioning.py:26` 的 `VersionOrderUnverified.code = "VERSION_ORDER_UNVERIFIED"`（于 L126 抛出）。同时 AST 全量比对显示 `src/domains/rmb_fx/parquet_batch.py:519` 的 `_fail("RELEASE_REF_NOT_SAME_ROOT", ...)` 亦被正则漏提。
+  - **修复要求**：在附录 A「错码」类别补齐 `VERSION_ORDER_UNVERIFIED`（`src/domains/rmb_fx/versioning.py:26`）以闭合 §8.1 S-4 引用，并一并补齐 `RELEASE_REF_NOT_SAME_ROOT`（`src/domains/rmb_fx/parquet_batch.py:519`）使「12 模块全量错码」名副其实。
+
+- **N-1（本轮修订新引入：§4.2 L141 `取价口径` 读取路径与源码事实相悖）**
+  - **位置**：`docs/spec/unified_spec_v1_1.md` §4.2 L141。
+  - **事实**：规范写称「`取价口径` 读 `sections["fx"]["summary"][series]["time_basis"]`」，但源码 `sections["fx"]`（`fx_monthly.py:656-666`）**根本不存在 `summary` 键**；`renderer.py:307,320-323` 实际读取的是快照顶层 **`summary["fx"][series]["time_basis"]`**（由 `report_snapshot.py:707-719` 从 `sections["fx"]["items"][series]["time_basis"]` 汇总）。下游按 SSOT 路径取值会直接 `KeyError` / 取空。
+  - **修复要求**：将 §4.2 L141 修正为 `` `summary["fx"][series]["time_basis"]`（源于 `sections["fx"]["items"][series]["time_basis"]`） ``。
+
+- **N-2（本轮修订新引入：附录 A L530–L534 四处行段截断/错位与 `CORRECTION_AFFECTED_SECTIONS` 重复行）**
+  - **位置**：`docs/spec/unified_spec_v1_1.md` 附录 A L308、L530–L534；`report.md` §4 / §11 统计数字。
+  - **事实**：本轮新增 5 行中 4 行行号与声明对象严重错位、1 行与既有行重复：
+    1. L533 `PolicyEvent`（7 字段）标 `policy_events.py:71-73`（仅含类声明与 docstring，**0 个字段在内**，7 字段在 `74-80`）→ 须改为 `policy_events.py:71-80`；
+    2. L534 `PolicyEventsManifest`（5 字段）标 `policy_events.py:99-103`（截断后 3 个字段 `manifest_sha256` / `schema_version` / `object_name`）→ 须改为 `policy_events.py:99-106`；
+    3. L530 `snapshot.json`（16 顶层键）标 `report_snapshot.py:1041-1057`（截断第 16 键 `"summary"` L1058 与闭括号 L1059）→ 须改为 `report_snapshot.py:1041-1059`；
+    4. L531 `pointer.json`（14 键）标 `report_snapshot.py:99-106`（`_POINTER_KEYS` 止于 L103，L105–L106 为无关注释）→ 须改为 `report_snapshot.py:99-103`；
+    5. L308 与 L532 重复列出 `CORRECTION_AFFECTED_SECTIONS`（且 L532 `137-142` 缺闭括号 L143）→ 须合并为单行 `report_snapshot.py:137-143`。
+  - **修复要求**：修正上述 5 处附录行段与去重，并同步更新 `report.md` §4 与 §11 中的实际总行数与五类计数。
+
+### 5.2 建议改进（Suggestion，非阻断，建议修订时顺手收口）
+
+- **S-1'（附录 A 细节收口）**：L304 `checklist.json` 由 `renderer.py:749` 改为起止行段 `renderer.py:749-766`（与 `report.md` §11 S-2 自述一致）；L305 `render_manifest.json` 改为 `renderer.py:74-79`；附录 A 补齐 `correction_notice`（15 键，`report_snapshot.py:1595-1611`）；L424 `def check_macro_series_row` 对应章节由 `§7` 改为 `§3`。
+- **S-2'（`report.md` 陈旧/笔误数字对齐）**：§4 L63「正文 412 行」（实测 `docs/spec/unified_spec_v1_1.md` 现为 535 行）、§4 L71「6 个模块字符串字面量抛错 100 条」（实为 9 个模块：6 个非 `CODE_*` 模块 73 条 + `fx_monthly` 11 / `safe_view` 9 / `yield_spread` 7）、§4 L80 残留初版 `SPEC_CHECK_OK refs=167`、§11 L178「见 §8 补记」（实为 §11.2），建议一并同步。
+- **S-3'（后续治理保留）**：沿用首轮 S-4（后续另开小任务新增 `tests/test_spec_traceability.py` 自动校验附录 A 行号/标识符/重复行/红线词）与 S-5（有令牌环境留存最新 head 云端 `Show resolved versions` 与 `299/324` 原始日志摘要）。
+
+---
+
+## 6. 复审最终裁决
+
+Part A 代码与全仓 324 条测试及 PR #15 最新 head `9bae6612` 云端 CI（`run 49403916429`）均已通过、零回归；M-1 与 S-3 已扎实关闭，M-3 已覆盖全部 12 模块。但首轮 Must-Fix **M-2** 因附录 A 仍缺 `VERSION_ORDER_UNVERIFIED` 而导致 §8.1 S-4 依据继续悬空，且本轮修订在 SSOT 中新引入了 §4.2 L141 不存在的 JSON 路径（**N-1**）与附录 A 新增 5 行的行段截断/重复问题（**N-2**）。请仅针对 M-2、N-1、N-2 修订 `docs/spec/unified_spec_v1_1.md` 与 `report.md`（并顺手收口 S-1'、S-2'），零代码改动，推送并待新 head CI 跑绿后即可快速复审放行。
 
 Decision: REVISE
