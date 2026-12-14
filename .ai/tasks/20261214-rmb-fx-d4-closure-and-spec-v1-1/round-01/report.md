@@ -175,6 +175,14 @@ Must-Fix 全部落在 Part B 规范与报告的源码事实偏差。
 | **S-2** | 附录行号/章节号偏差（`mom_reconciliation_diff_pp` 出处、`def` 行章节误标、若干起止行段） | 已改：公式出处改指实际计算行；`def` 类条目按内容归 §5/§6/§7；`checklist.json` 等改起止行段 |
 | **S-3** | `test_rmb_fx_policy_events.py` 存在恒真断言 | 已删除该行（真实断言保留） |
 | **S-4** | 规范无自动校验，存在漂移风险 | 未做：需另开任务新增 `tests/test_spec_traceability.py`（本轮路径范围外） |
-| **S-5** | 修订后留存新 head 云端日志摘要 | 修订推送后回填本文件 §8 |
+| **S-5** | 修订后留存新 head 云端日志摘要 | 已回填：修订 head `443e6732` 的云端 `run 49401291935`（pull_request）conclusion=success，见 §8 补记 |
 
 修订后机器校验：`python3 /tmp/spec_check.py` → `SPEC_CHECK_OK refs=273`；自查行数 272、行号 0 越界、187 条错码 0 未命中。
+
+### 11.2 修订头云端 CI 补记
+
+```
+run 49401291935   head 443e673263cfd5c4908f61eb7e2959172f390674   event=pull_request   conclusion=success
+```
+
+工作流只跑 `tests/test_rmb_fx_*.py` 与 `tests/` 两组；SPEC_CHECK 与附录行号自查在本地执行（`SPEC_CHECK_OK refs=273`、272 行 0 越界、187 条错码 0 未命中）。
