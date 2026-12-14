@@ -29,6 +29,7 @@ from src.domains.rmb_fx.gates import (
     check_business_key_unique,
     check_fx_price_row,
     check_macro_observation_row,
+    check_macro_series_row,
     check_safe_conversion_row,
     check_safe_crossborder_row,
 )
@@ -50,6 +51,7 @@ ROW_GATES: Mapping[str, Callable[[Any], Any]] = {
     "fx.price_month_end": check_fx_price_row,
     "ref.trading_calendar": check_calendar_row,
     "macro.observation": check_macro_observation_row,
+    "macro.series": check_macro_series_row,
 }
 
 
