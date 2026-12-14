@@ -164,3 +164,32 @@ duckdb 1.5.5 pytest 8.4.2
 - 未合并 PR、未开 round-02。
 - 阻塞项：无。
 - 提示：第 7 节未覆盖的 5 项建议在 D5 或 round-02 补齐；若评审认为其中任一属阻断级，请在 `review.md` 明确，我按裁决补测后再请复审。
+
+## 11. 评审后勘误与建议登记（append-only，不修改上文）
+
+### 11.1 勘误（报告 §2 diffstat 笔误）
+
+评审 U-5 指出 §2 的改动统计不准确。以 `git show --stat --format= 42872cc0` 实测为准：
+
+```
+src/domains/rmb_fx/policy_events.py    |  474 +++
+src/domains/rmb_fx/renderer.py         | 1049 +++
+src/domains/rmb_fx/report_snapshot.py  |   88 ++-
+tests/test_rmb_fx_policy_events.py     |  289 +++
+tests/test_rmb_fx_renderer.py          |  638 +++
+tests/test_rmb_fx_report_snapshot.py   |  145 +++
+6 files changed, 2679 insertions(+), 4 deletions(-)
+```
+
+原文 §2 写的 `+55/−2`、`5 files changed` 有误（应为 `+88/−4`、6 文件）；原文保持原样，以本节为准。
+
+### 11.2 评审建议（Suggestion，无 Must-Fix，交 D5 收口）
+
+- **S-1 / U-1**：`renderer.py` 利差区块用 `STATUS_READY("ready")` 与 `sections["yield_spread"]["status"]("ok")` 比较，导致正常态多渲染一段空的「利差状态与原因」块。不涉数值，判建议；修复点 L466 改比较 `"ok"`。
+- **S-2 / U-2**：`time_basis` 列放在表 1.2（指数，其值恒 `None`）而非表 1.1（双边，实际有 `16:30 CST closing` 等值）。不涉数值，判建议。
+- **S-3 / U-3、U-4**：仅外传政策事件时 `checklist["metrics"]` 缺 `policy_events` 统计；`verify_rendered_report` 阶段 6 未把 `snapshot_generated_at` 纳入源快照联检。均为加固项，判建议。
+- **S-4**：补齐本报告 §7 披露的 5 项断言，并补「含政策事件 `official` 上的 `correction_notice` 回归用例」与「`VERIFIED_DATE_ONLY` 真实发布门禁用例」。评审探针已实证 5 项行为均正确（平盘无 `-0.00%`、利差 6 类非 `ok` 状态、`bank_self` 对照与跨零负净额双单位、双栏溯源、policy 侧 `after_write` 清理），因此判建议而非阻断。
+
+### 11.3 本轮不做的理由
+
+按「PASS 后不偷改代码」的既有纪律，上述 4 条建议不在本 PR 内改动，统一登记为 D5 收口项；如需在合并前处理，请明确指示。
