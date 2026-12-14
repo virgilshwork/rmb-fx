@@ -10,7 +10,7 @@
 - **实现 commit SHA（`impl_sha`）**：`5b329600a18938dbcfb5ad685032f4ef374052b4`
 - **本地回归 `local_sha`**：`5b329600a18938dbcfb5ad685032f4ef374052b4`（工作区 0 项未提交）
 - **报告 commit SHA（`report_sha`）**：本文件所在提交
-- **CI 状态**：见第 8 节
+- **CI 状态**：本地隔离绿 + 云端 `CI / test` 绿（`run 49339893229`，见第 8 节）
 
 ---
 
@@ -118,7 +118,21 @@ NEGCTL_EXIT=1
 
 ## 8. 云端 GitHub Actions（双绿门槛云端侧）
 
-PR 创建后回填（本轮由 PR 触发云端 CI / test，不合并）
+PR #15（head `52b936f3`）创建后云端自动运行：
+
+```
+run 49339893229   event=pull_request   conclusion=success   test job 10/10 步骤成功
+```
+
+runner 原始日志实测：
+
+```
+duckdb 1.5.5 pytest 8.4.2
+299 passed   （Run rmb_fx tests，199.84s）
+324 passed   （Run full test suite，202.27s）
+```
+
+说明：工作流只跑 rmb_fx 与仓库全量两组；其余四组（7 / 20 / 39 / 71）仅在本地隔离执行。本段补记后 head 变更会触发新的 run，评审以 PR 最新 `head` 为准。
 
 ## 9. 验收标准对照（严格沿用 plan 原始编号 AC-1 ~ AC-11）
 
