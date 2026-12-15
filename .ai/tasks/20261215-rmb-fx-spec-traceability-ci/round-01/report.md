@@ -134,3 +134,19 @@ B) pytest tests/test_rmb_fx_spec_traceability.py -k self_test
 
 - 新门禁并随 CI 双步骤运行（`Run rmb_fx tests` 与 `Run full test suite`），Phase 1b 改动源码导致行号漂移或新增错码时 CI 直接失败，并给出 `[SPEC_TRACE_FAIL]` 与 `suggested_line`。
 - 只读同步工具：`suggest_appendix_updates(SPEC_PATH, SRC_DIR)` 输出待同步条目与缺失错码 Markdown 草稿行（不自动改写规范）。
+
+---
+
+## 7. 勘误与补充（append-only）
+
+### 7.1 AC-8 云端双绿回填
+
+PR #16（head `2c8a6e41f80c3723d7330c5f332d6d30a9234641`）：
+
+```
+run 49496229071   event=pull_request   conclusion=success   job test 10/10 success
+step 6 Run rmb_fx tests      → 311 passed in 213.52s
+step 7 Run full test suite   → 336 passed in 205.92s
+```
+
+云端计数与本地隔离组（`311 / 336`）一致，AC-8 闭合。
