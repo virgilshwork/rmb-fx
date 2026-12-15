@@ -287,3 +287,28 @@ def test_d4_policy_events_exports_and_layer_isolation(tmp_path):
         assert "report.policy_events" in str(exc.value) or \
             getattr(exc.value, "code", "") in ("OBJECT_UNSUPPORTED", "SCHEMA_UNSUPPORTED"), \
             exc.value
+
+
+def test_d5_s4_policy_events_after_write_failure_cleans_staging(tmp_path):
+    mod = _mod()
+    manifest = mod.build_policy_events_manifest(OCT, [
+        mod.PolicyEvent(
+            event_id="cn-rate-1", economy="CN", event_type="policy_rate",
+            announced_date=date(2026, 10, 15), effective_date=date(2026, 10, 20),
+            summary="公开市场操作利率下调 10bp", raw_source="PBOC 公告 fixture-001")])
+
+    seen = []
+
+    def boom(staging):
+        seen.append(staging)
+        assert (staging / "policy_events.json").is_file()
+        assert staging.name.startswith(".staging-")
+        raise RuntimeError("注入写后失败")
+
+    with pytest.raises(RuntimeError):
+        mod.write_policy_events_manifest(manifest, tmp_path, after_write=boom)
+
+    assert len(seen) == 1
+    assert list(tmp_path.rglob(".staging-*")) == []
+    assert not (tmp_path / "report.policy_events" / "2026-10").exists()
+    assert not (tmp_path / "report.policy_events" / "2026-10" / "policy_events.json").exists()

@@ -194,7 +194,12 @@ def _text(value: Any) -> str:
     return text if text.strip() else _DASH
 
 
-def _metrics_block(payload: dict[str, Any], summary: dict[str, Any] | None) -> dict[str, Any]:
+def _metrics_block(
+        payload: dict[str, Any],
+        summary: dict[str, Any] | None,
+        *,
+        policy_manifest: PolicyEventsManifest | None = None,
+) -> dict[str, Any]:
     sections = payload.get("sections") or {}
     metrics: dict[str, Any] = {}
 
@@ -281,12 +286,18 @@ def _metrics_block(payload: dict[str, Any], summary: dict[str, Any] | None) -> d
             }
         metrics["macro"] = macro_metrics
 
-    policy_section = sections.get("policy_events")
-    if isinstance(policy_section, dict):
+    if policy_manifest is not None:
         metrics["policy_events"] = {
-            "manifest_sha256": policy_section.get("manifest_sha256"),
-            "event_count": len(policy_section.get("events") or []),
+            "manifest_sha256": policy_manifest.manifest_sha256,
+            "event_count": len(policy_manifest.events),
         }
+    else:
+        policy_section = sections.get("policy_events")
+        if isinstance(policy_section, dict):
+            metrics["policy_events"] = {
+                "manifest_sha256": policy_section.get("manifest_sha256"),
+                "event_count": len(policy_section.get("events") or []),
+            }
     return metrics
 
 
@@ -302,13 +313,14 @@ def _fx_tables(sections: dict[str, Any], summary: dict[str, Any]) -> list[str]:
     lines: list[str] = ["## 一、汇率结果", ""]
     lines += ["### 1.1 双边汇率（主口径：人民币升贬值幅度）", ""]
     if bilateral:
-        lines += ["| 序列 | 报价方向 | 基期点位 | 期末点位 | 原始报价变动率 | 人民币升贬值 | 方向 | 升贬值公式 |",
-                  "|---|---|---|---|---|---|---|---|"]
+        lines += ["| 序列 | 报价方向 | 取价口径 | 基期点位 | 期末点位 | 原始报价变动率 | 人民币升贬值 | 方向 | 升贬值公式 |",
+                  "|---|---|---|---|---|---|---|---|---|"]
         for sid in bilateral:
             item = items.get(sid) or {}
             smry = fx_summary.get(sid) or {}
             lines.append(
                 f"| {sid} | {_text(smry.get('quote_direction'))} | "
+                f"{_text(smry.get('time_basis'))} | "
                 f"{_fmt(item.get('base_value'), 4)} | {_fmt(item.get('current_value'), 4)} | "
                 f"{_fmt(smry.get('self_mom_pct'), 2, sign=True, suffix='%')} | "
                 f"{_fmt(smry.get('rmb_appreciation_pct'), 2, sign=True, suffix='%')} | "
@@ -320,8 +332,8 @@ def _fx_tables(sections: dict[str, Any], summary: dict[str, Any]) -> list[str]:
         lines += ["本期无双边汇率序列。", ""]
     lines += ["### 1.2 人民币汇率指数（主口径：官方公告环比）", ""]
     if index_level:
-        lines += ["| 序列 | 基期点位 | 期末点位 | 官方公告环比 | 点位重算环比 | 勾稽差值 | 时间基准 |",
-                  "|---|---|---|---|---|---|---|"]
+        lines += ["| 序列 | 基期点位 | 期末点位 | 官方公告环比 | 点位重算环比 | 勾稽差值 |",
+                  "|---|---|---|---|---|---|"]
         for sid in index_level:
             item = items.get(sid) or {}
             smry = fx_summary.get(sid) or {}
@@ -330,8 +342,7 @@ def _fx_tables(sections: dict[str, Any], summary: dict[str, Any]) -> list[str]:
                 f"{_fmt(item.get('current_value'), 2)} | "
                 f"{_fmt(smry.get('official_mom_pct'), 2, sign=True, suffix='%')} | "
                 f"{_fmt(smry.get('self_mom_pct'), 2, sign=True, suffix='%')} | "
-                f"{_fmt(smry.get('mom_reconciliation_diff_pp'), 4, sign=True, suffix=' pp')} | "
-                f"{_text(smry.get('time_basis'))} |")
+                f"{_fmt(smry.get('mom_reconciliation_diff_pp'), 4, sign=True, suffix=' pp')} |")
         lines += ["", "指数环比不代表双边人民币升贬值幅度；勾稽差值仅作核对留痕，不设阈值阻断。", ""]
     else:
         lines += ["本期无汇率指数序列。", ""]
@@ -463,7 +474,7 @@ def _yield_lines(sections: dict[str, Any], summary: dict[str, Any],
             f"- 较基期变动：{_DASH}（{_text(change.get('blocker_code') or change.get('change_status'))}）")
     lines.append("")
     section_advisories = [a for a in advisories if a.get("section") == "yield_spread"]
-    if status != STATUS_READY or monthly.get("spread_status") != "ok" \
+    if status != "ok" or monthly.get("spread_status") != "ok" \
             or change.get("change_status") != "ok":
         lines.append("**利差状态与原因**")
         lines.append("")
@@ -750,7 +761,7 @@ def render_report(snapshot_or_dir: LoadedSnapshot | str | Path, *,
         "snapshot_status": loaded.snapshot_status,
         "advisories": advisories,
         "inputs": list(snapshot.inputs),
-        "metrics": _metrics_block(payload, summary),
+        "metrics": _metrics_block(payload, summary, policy_manifest=effective),
         "disclaimer": OFFLINE_DRAFT_DISCLAIMER,
     }
     checklist_bytes = canonical_json_bytes(checklist)
@@ -973,7 +984,8 @@ def verify_rendered_report(render_dir: str | Path, *,
         raise RenderError(CODE_RENDER_MANIFEST_INVALID, "checklist.json 必须为对象")
     for field in ("report_month", "report_kind", "report_version", "as_of",
                   "snapshot_generated_at", "rules_version",
-                  "snapshot_manifest_sha256", "markdown_sha256"):
+                  "snapshot_manifest_sha256", "policy_events_sha256",
+                  "markdown_sha256"):
         if checklist.get(field) != manifest[field]:
             raise RenderError(
                 CODE_RENDER_MANIFEST_INVALID,
@@ -992,6 +1004,7 @@ def verify_rendered_report(render_dir: str | Path, *,
             "report_kind": snapshot.report_kind,
             "report_version": snapshot.report_version,
             "as_of": snapshot.as_of.isoformat(),
+            "snapshot_generated_at": snapshot.generated_at.isoformat(),
         }
         for field, expected in pairs.items():
             if manifest[field] != expected:

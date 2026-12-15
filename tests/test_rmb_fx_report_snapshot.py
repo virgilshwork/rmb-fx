@@ -2006,3 +2006,51 @@ def test_d4_flash_skips_policy_events_and_rejects_injected_section(tmp_path):
         mod.load_report_snapshot(written.snapshot_dir)
     assert exc.value.code == "SNAPSHOT_INVALID"
     assert "policy_events" in exc.value.message
+
+
+def test_d5_s4_correction_notice_on_policy_bound_official_preserves_original_and_renders(
+        tmp_path):
+    mod = _mod()
+    renderer = importlib.import_module("src.domains.rmb_fx.renderer")
+    manifest = _policy_manifest()
+    stores = world(tmp_path, macro=macro_fixture(tmp_path))
+    bound = build(mod, stores, macro_series=("cn_cpi_yoy",), policy_events=manifest)
+    assert "policy_events" in bound.payload["sections"]
+
+    official_dir = mod.write_report_snapshot(bound, tmp_path / "snap").snapshot_dir
+    snapshot_bytes = (official_dir / "snapshot.json").read_bytes()
+    pointer_bytes = (official_dir / "pointer.json").read_bytes()
+    assert manifest.manifest_sha256.encode() in snapshot_bytes
+
+    notice = mod.build_correction_notice(
+        target_snapshot_dir=official_dir,
+        target_manifest_sha256=bound.snapshot.manifest_sha256,
+        report_version=1, rules_version="rules-v1",
+        reason_code="DATA_REVISED", reason_detail="代客结售汇原始表修订",
+        affected_sections=("safe",), as_of=datetime(2026, 11, 20, 18, 0, tzinfo=TZ8),
+        generated_at=datetime(2026, 11, 21, 9, 0, tzinfo=TZ8))
+    assert set(notice.payload) == {
+        "schema_version", "object_name", "report_month", "report_kind",
+        "report_version", "as_of", "cutoff_source", "rules_version",
+        "snapshot_status", "ready_for_render", "input_batches", "blockers",
+        "advisories", "correction", "summary"}
+    assert "base_month" not in notice.payload and "sections" not in notice.payload
+    assert notice.payload["summary"] == notice.payload["correction"]
+
+    notice_dir = mod.write_report_snapshot(notice, tmp_path / "snap").snapshot_dir
+    loaded = mod.load_report_snapshot(notice_dir)
+    assert loaded.snapshot.report_kind == "correction_notice"
+
+    assert (official_dir / "snapshot.json").read_bytes() == snapshot_bytes
+    assert (official_dir / "pointer.json").read_bytes() == pointer_bytes
+    reloaded = mod.load_report_snapshot(official_dir)
+    assert reloaded.payload["sections"]["policy_events"]["manifest_sha256"] == \
+        manifest.manifest_sha256
+
+    rendered = renderer.render_report(notice_dir)
+    md = rendered.markdown
+    assert "## 一、汇率结果" not in md
+    assert "## 二、跨境资金流" not in md
+    assert f"| {USDCNY} |" not in md
+    assert rendered.policy_events_sha256 is None
+    assert "DATA_REVISED" in md and "代客结售汇原始表修订" in md
