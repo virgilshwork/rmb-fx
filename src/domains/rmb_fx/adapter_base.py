@@ -2,7 +2,7 @@
 
 纯离线：只读本地归档文件，不发起任何网络 I/O，不修改任何状态。
 为 D6a/D6b/D6c/D6d 所有离线解析适配器提供：
-- 受控异常 ``AdapterError`` 与 13 个 ``CODE_ADAPTER_*`` 错码；
+- 受控异常 ``AdapterError`` 与 14 个 ``CODE_ADAPTER_*`` 错码；
 - ``RawArtifact`` + ``read_raw_artifact``：原始归档读取、符号链接外逃拦截、
   非空校验与 SHA-256 防篡改；
 - ``build_release_from_artifact``：三种 ``AvailabilityBasis`` 的发布时点构造
@@ -11,7 +11,6 @@
 """
 from __future__ import annotations
 
-import dataclasses
 import hashlib
 import json
 import math
@@ -43,6 +42,7 @@ CODE_ADAPTER_DATE_OUT_OF_MONTH = "ADAPTER_DATE_OUT_OF_MONTH"
 CODE_ADAPTER_BASIS_MISMATCH = "ADAPTER_BASIS_MISMATCH"
 CODE_ADAPTER_RELEASE_INVALID = "ADAPTER_RELEASE_INVALID"
 CODE_ADAPTER_DUPLICATE_RECORD = "ADAPTER_DUPLICATE_RECORD"
+CODE_ADAPTER_RECONCILIATION_MISMATCH = "ADAPTER_RECONCILIATION_MISMATCH"
 
 #: 同文件重抓去重判定结果
 DEDUP_NEW = "new"
@@ -339,6 +339,7 @@ __all__ = [
     "CODE_ADAPTER_BASIS_MISMATCH",
     "CODE_ADAPTER_RELEASE_INVALID",
     "CODE_ADAPTER_DUPLICATE_RECORD",
+    "CODE_ADAPTER_RECONCILIATION_MISMATCH",
     "DEDUP_NEW",
     "DEDUP_DUPLICATE",
     "ALLOWED_DEDUP_DECISIONS",

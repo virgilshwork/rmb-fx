@@ -14,7 +14,7 @@ import re
 from dataclasses import dataclass
 from datetime import date, datetime
 from html.parser import HTMLParser
-from pathlib import Path, PurePath
+from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from src.domains.rmb_fx.adapter_base import (
@@ -335,11 +335,22 @@ def _parse_cfets_text(
     if len(values) > 1:
         raise AdapterError(CODE_ADAPTER_AMBIGUOUS_RECORD, f"CFETS 公告存在互相冲突的指数点位: {sorted(values)}")
     value = _finite_positive(hits[0][2], "CFETS 指数点位")
-    line_no, clause, _ = hits[0]
-    mom_values, _hit = _parse_percent_block(clause)
-    official_mom = mom_values[0] if len(mom_values) == 1 else None
-    if len(mom_values) > 1:
-        raise AdapterError(CODE_ADAPTER_AMBIGUOUS_RECORD, "CFETS 子句出现多个环比值")
+    line_no = hits[0][0]
+    merged_mom: dict[float, None] = {}
+    for _hit_line, hit_clause, _hit_value in hits:
+        clause_mom, _hit_flag = _parse_percent_block(hit_clause)
+        if len(clause_mom) > 1:
+            raise AdapterError(CODE_ADAPTER_AMBIGUOUS_RECORD, "CFETS 子句出现多个环比值")
+        if len(clause_mom) == 1:
+            merged_mom[round(clause_mom[0], 6)] = None
+    if len(merged_mom) > 1:
+        raise AdapterError(
+            CODE_ADAPTER_AMBIGUOUS_RECORD,
+            f"CFETS 同点位多子句环比互相冲突: {sorted(merged_mom)}",
+        )
+    official_mom = next(iter(merged_mom)) if merged_mom else None
+    if official_mom == 0.0:
+        official_mom = 0.0
 
     resolved_month = _resolve_month(observed, report_month)
     locator = f"html:text:line={line_no}" if is_html else f"text:line={line_no}"
@@ -497,7 +508,13 @@ def _read_tabular(artifact: RawArtifact) -> tuple[list[dict[str, Any]], str, lis
         if len(set(header)) != len(header):
             raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "CSV 表头存在重复列名")
         records: list[dict[str, Any]] = []
-        for row in reader:
+        csv_locators: list[dict[str, Any]] = []
+        while True:
+            try:
+                row = next(reader)
+            except StopIteration:
+                break
+            row_no = reader.line_num
             if row is None:
                 continue
             cleaned: dict[str, Any] = {}
@@ -508,8 +525,8 @@ def _read_tabular(artifact: RawArtifact) -> tuple[list[dict[str, Any]], str, lis
             if all(value in (None, "") for value in cleaned.values()):
                 continue
             records.append(cleaned)
-        locators = [{"kind": "csv", "row": idx + 2} for idx in range(len(records))]
-        return records, "csv", locators  # type: ignore[return-value]
+            csv_locators.append({"kind": "csv", "row": row_no})
+        return records, "csv", csv_locators  # type: ignore[return-value]
     if media in _JSON_MEDIA:
         payload = _json_loads_strict(_decode_utf8(artifact))
         records, shape = _json_records(payload)
@@ -557,14 +574,15 @@ def parse_fx_bilateral_archive(
     records, shape, locators = _read_tabular(artifact)
     if not records:
         raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "双边汇率归档无数据行")
+    for item in records:
+        for column in _BILATERAL_COLUMNS:
+            if column not in item:
+                raise AdapterError(CODE_ADAPTER_PARSE_FAILED, f"双边汇率归档记录缺少列: {column}")
     if shape == "csv":
         for item in records:
             item["value"] = _csv_number(item.get("value"), "value")
             if "official_mom_pct" in item:
                 item["official_mom_pct"] = _csv_number(item.get("official_mom_pct"), "official_mom_pct")
-    for column in _BILATERAL_COLUMNS:
-        if column not in records[0]:
-            raise AdapterError(CODE_ADAPTER_PARSE_FAILED, f"双边汇率归档缺少列: {column}")
 
     rows: list[FxPriceMonthEnd] = []
     seen: set[tuple[str, date]] = set()
@@ -663,9 +681,10 @@ def parse_trading_calendar_archive(
     records, shape, _locators = _read_tabular(artifact)
     if not records:
         raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "交易日历归档无数据行")
-    for column in _CALENDAR_COLUMNS:
-        if column not in records[0]:
-            raise AdapterError(CODE_ADAPTER_PARSE_FAILED, f"交易日历归档缺少列: {column}")
+    for item in records:
+        for column in _CALENDAR_COLUMNS:
+            if column not in item:
+                raise AdapterError(CODE_ADAPTER_PARSE_FAILED, f"交易日历归档记录缺少列: {column}")
 
     rows: list[TradingCalendarEntry] = []
     seen: set[tuple[str, str, date]] = set()
