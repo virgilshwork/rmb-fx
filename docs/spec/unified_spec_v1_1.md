@@ -293,7 +293,7 @@
 | 对象与字段 | §3 | `MacroSeries`（12 字段） | `series_id`、`label_zh`、`economy`、`theme`、`frequency`、`measure`、`unit`、`seasonal_adjustment`、`provider`、`definition`、`tenor`、`source_series_code` | `src/domains/rmb_fx/contracts.py:297-311` |
 | 对象与字段 | §3 | `MacroObservation`（8 字段） | `series_id`、`period_start`、`period_end`、`release_id`、`status`、`source_locator`、`value`、`observation_date` | `src/domains/rmb_fx/contracts.py:335-345` |
 | 对象与字段 | §3 | `ReportSnapshot`（9 字段） | `report_month`、`report_kind`、`report_version`、`as_of`、`generated_at`、`rules_version`、`manifest_uri`、`manifest_sha256`、`inputs` | `src/domains/rmb_fx/contracts.py:366-377` |
-| 对象与字段 | §3 | `SCHEMAS["core.release"]["v1"]`（12 列） | `release_id`:VARCHAR、`source_url`:VARCHAR、`source_vintage`:VARCHAR、`source_timezone`:VARCHAR、`availability_basis`:VARCHAR、`available_at`:VARCHAR、`fetched_at`:VARCHAR、`raw_uri`:VARCHAR、`raw_sha256`:VARCHAR、`published_date`:DATE、`published_at`:VARCHAR、`first_seen_at`:VARCHAR | `src/domains/rmb_fx/parquet_batch.py:57-72` |
+| 对象与字段 | §3 | `SCHEMAS["core.release"]["v1"]`（12 列） | `release_id`:VARCHAR、`source_url`:VARCHAR、`source_vintage`:VARCHAR、`source_timezone`:VARCHAR、`availability_basis`:VARCHAR、`available_at`:VARCHAR、`fetched_at`:VARCHAR、`raw_uri`:VARCHAR、`raw_sha256`:VARCHAR、`published_date`:DATE、`published_at`:VARCHAR、`first_seen_at`:VARCHAR | `src/domains/rmb_fx/parquet_batch.py:57-75` |
 | 对象与字段 | §3 | `SCHEMAS["macro.observation"]["v1"]`（8 列） | `series_id`:VARCHAR、`period_start`:DATE、`period_end`:DATE、`release_id`:VARCHAR、`status`:VARCHAR、`source_locator`:VARCHAR、`value`:DOUBLE、`observation_date`:DATE | `src/domains/rmb_fx/parquet_batch.py:76-87` |
 | 对象与字段 | §3 | `SCHEMAS["safe.crossborder_monthly"]["v1"]`（11 列） | `period_month`:DATE、`item`:VARCHAR、`currency`:VARCHAR、`scope`:VARCHAR、`release_id`:VARCHAR、`income_mn`:DOUBLE、`expenditure_mn`:DOUBLE、`status`:VARCHAR、`source_locator`:VARCHAR、`original_unit`:VARCHAR、`conversion_basis`:VARCHAR | `src/domains/rmb_fx/parquet_batch.py:88-102` |
 | 对象与字段 | §3 | `SCHEMAS["safe.fx_conversion_monthly"]["v1"]`（11 列） | `period_month`:DATE、`item`:VARCHAR、`scope`:VARCHAR、`currency`:VARCHAR、`release_id`:VARCHAR、`settlement_mn`:DOUBLE、`sale_mn`:DOUBLE、`status`:VARCHAR、`source_locator`:VARCHAR、`original_unit`:VARCHAR、`conversion_basis`:VARCHAR | `src/domains/rmb_fx/parquet_batch.py:103-117` |
@@ -301,8 +301,8 @@
 | 对象与字段 | §3 | `SCHEMAS["macro.series"]["v1"]`（12 列） | `series_id`:VARCHAR、`label_zh`:VARCHAR、`economy`:VARCHAR、`theme`:VARCHAR、`frequency`:VARCHAR、`measure`:VARCHAR、`unit`:VARCHAR、`seasonal_adjustment`:VARCHAR、`provider`:VARCHAR、`definition`:VARCHAR、`tenor`:VARCHAR、`source_series_code`:VARCHAR | `src/domains/rmb_fx/parquet_batch.py:133-148` |
 | 对象与字段 | §3 | `SCHEMAS["ref.trading_calendar"]["v1"]`（7 列） | `calendar_version`:VARCHAR、`series_id`:VARCHAR、`calendar_date`:DATE、`expected_value`:BOOLEAN、`basis`:VARCHAR、`coverage_start`:DATE、`coverage_end`:DATE | `src/domains/rmb_fx/parquet_batch.py:149-159` |
 | 对象与字段 | §3 | `REQUIRES_RELEASE` | `macro.observation`、`safe.fx_conversion_monthly`、`safe.crossborder_monthly`、`fx.price_month_end`（**不含** `macro.series` 与 `ref.trading_calendar`） | `src/domains/rmb_fx/parquet_batch.py:180-187` |
-| 对象与字段 | §3 | `checklist.json`（16 键） | `schema_version`、`object_name`、`report_month`、`report_kind`、`report_version`、`as_of`、`snapshot_generated_at`、`rules_version`、`snapshot_manifest_sha256`、`policy_events_sha256`、`markdown_sha256`、`snapshot_status`、`advisories`、`inputs`、`metrics`、`disclaimer` | `src/domains/rmb_fx/renderer.py:749` |
-| 对象与字段 | §3 | `render_manifest.json`（13 键） | `schema_version`、`object_name`、`report_month`、`report_kind`、`report_version`、`as_of`、`snapshot_generated_at`、`rules_version`、`snapshot_manifest_sha256`、`policy_events_sha256`、`markdown_sha256`、`checklist_sha256`、`render_sha256` | `src/domains/rmb_fx/renderer.py:74-78` |
+| 对象与字段 | §3 | `checklist.json`（16 键） | `schema_version`、`object_name`、`report_month`、`report_kind`、`report_version`、`as_of`、`snapshot_generated_at`、`rules_version`、`snapshot_manifest_sha256`、`policy_events_sha256`、`markdown_sha256`、`snapshot_status`、`advisories`、`inputs`、`metrics`、`disclaimer` | `src/domains/rmb_fx/renderer.py:749-766` |
+| 对象与字段 | §3 | `render_manifest.json`（13 键） | `schema_version`、`object_name`、`report_month`、`report_kind`、`report_version`、`as_of`、`snapshot_generated_at`、`rules_version`、`snapshot_manifest_sha256`、`policy_events_sha256`、`markdown_sha256`、`checklist_sha256`、`render_sha256` | `src/domains/rmb_fx/renderer.py:74-79` |
 | 枚举与常量 | §3 | `ALLOWED_REPORT_KINDS` | `flash`、`official`、`correction_notice` | `src/domains/rmb_fx/report_snapshot.py:111` |
 | 枚举与常量 | §3 | `CORRECTION_REASON_CODES` | `DATA_WITHDRAWN`、`DATA_REVISED`、`CALENDAR_CORRECTED`、`METHODOLOGY_CORRECTED`、`ERRATA` | `src/domains/rmb_fx/report_snapshot.py:129-135` |
 | 枚举与常量 | §3 | `CORRECTION_AFFECTED_SECTIONS` | 更正通告允许声明的受影响章节元组 | `src/domains/rmb_fx/report_snapshot.py:137-143` |
@@ -421,7 +421,7 @@
 | 公式与门禁 | §7 | `def classify_domain_issue` | 按固定门禁表判定 blocker / advisory 归属 | `src/domains/rmb_fx/report_snapshot.py:206` |
 | 公式与门禁 | §7 | `def verify_snapshot_inputs` | 上游批次复验（`dataset/batch_id@manifest_sha256`） | `src/domains/rmb_fx/report_snapshot.py:1657` |
 | 公式与门禁 | §7 | `def build_correction_notice` | 不可变更正通告构建（不修改原快照） | `src/domains/rmb_fx/report_snapshot.py:1517` |
-| 公式与门禁 | §7 | `def check_macro_series_row` | `macro.series` 行级门禁（必填非空 + 四枚举） | `src/domains/rmb_fx/gates.py:345` |
+| 公式与门禁 | §3.1 | `def check_macro_series_row` | `macro.series` 行级门禁（必填非空 + 四枚举） | `src/domains/rmb_fx/gates.py:345` |
 | 公式与门禁 | §7 | `def render_report` | 只读离线渲染入口（拒绝 Store / 非快照入参） | `src/domains/rmb_fx/renderer.py:674` |
 | 公式与门禁 | §7 | `def write_rendered_report` | 渲染产物原子落盘（三文件） | `src/domains/rmb_fx/renderer.py:831` |
 | 公式与门禁 | §7 | `def verify_rendered_report` | 渲染产物防篡改校验（三哈希 + 清单自洽 + 源快照联检） | `src/domains/rmb_fx/renderer.py:946` |
@@ -528,7 +528,13 @@
 | 错码 | §7 | `CALENDAR_CONFLICT` | `CALENDAR_CONFLICT`（字面量抛错） | `src/domains/rmb_fx/yield_spread.py:254` |
 | 错码 | §7 | `OBSERVATION_CONFLICT` | `OBSERVATION_CONFLICT`（字面量抛错） | `src/domains/rmb_fx/yield_spread.py:275` |
 | 错码 | §7 | `RELEASE_REF_NOT_SAME_ROOT` | `RELEASE_REF_NOT_SAME_ROOT`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:519` |
-| 错码 | §7 | `VERSION_ORDER_UNVERIFIED` | `VERSION_ORDER_UNVERIFIED`（字面量抛错） | `src/domains/rmb_fx/versioning.py:26` |
+| 错码 | §7 | `VERSION_ORDER_UNVERIFIED` | `VERSION_ORDER_UNVERIFIED`（异常类属性 `code`） | `src/domains/rmb_fx/versioning.py:26` |
+| 错码 | §7 | `MANIFEST_MISSING` | `MANIFEST_MISSING`（`raise_as` 动态异常抛错） | `src/domains/rmb_fx/parquet_batch.py:586` |
+| 错码 | §7 | `MANIFEST_TIMESTAMP_INVALID` | `MANIFEST_TIMESTAMP_INVALID`（`raise_as` 动态异常抛错） | `src/domains/rmb_fx/parquet_batch.py:627-630` |
+| 错码 | §7 | `BASE_OBSERVATION_MISSING` | `BASE_OBSERVATION_MISSING`（`PpChangeValue.blocker_code` 字典映射） | `src/domains/rmb_fx/monthly.py:569` |
+| 错码 | §7 | `OBSERVATION_MISSING` | `OBSERVATION_MISSING`（`PpChangeValue.blocker_code` 字典映射） | `src/domains/rmb_fx/monthly.py:581` |
+| 错码 | §7 | `OBSERVATION_WITHDRAWN` | `OBSERVATION_WITHDRAWN`（`PpChangeValue.blocker_code` 字典映射） | `src/domains/rmb_fx/monthly.py:570` |
+| 错码 | §7 | `OBSERVATION_SUPPRESSED` | `OBSERVATION_SUPPRESSED`（`PpChangeValue.blocker_code` 字典映射） | `src/domains/rmb_fx/monthly.py:571` |
 | 对象与字段 | §3 | `snapshot.json`（flash / official）16 顶层键（含 `base_month`） | `schema_version`、`object_name`、`report_month`、`base_month`、`report_kind`、`report_version`、`as_of`、`cutoff_source`、`rules_version`、`snapshot_status`、`ready_for_render`、`input_batches`、`blockers`、`advisories`、`sections`、`summary` | `src/domains/rmb_fx/report_snapshot.py:1041-1059` |
 | 对象与字段 | §3 | `pointer.json` 14 键 | 见该元组字面量 | `src/domains/rmb_fx/report_snapshot.py:99-103` |
 | 对象与字段 | §3 | `PolicyEvent`（7 字段） | `event_id`、`economy`、`event_type`、`announced_date`、`effective_date`、`summary`、`raw_source` | `src/domains/rmb_fx/policy_events.py:71-83` |
