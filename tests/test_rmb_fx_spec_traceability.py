@@ -41,8 +41,6 @@ SEMANTIC_MARKERS = {
     "pp_change = current - base": ("pp_change",),
     "E 频政策利率阶梯两段式月末选版": ("get_step_rate",),
     'period_label="1–2 月"': ("period_label",),
-    "pending_release": ("pending_release",),
-    "verifiable_source": ("verifiable_source",),
 }
 
 
@@ -275,38 +273,38 @@ def check_duplicates(rows: list[AppendixRow]) -> list[str]:
 
 
 def _balanced_brackets(segment: str) -> bool:
-    """用 tokenize 仅统计 OP token 的括号配平（注释/字符串内括号不参与）。"""
-    depth = 0
-    pairs = {"(": ")", "[": "]", "{": "}"}
+    """用 tokenize 做 OP 括号栈匹配（注释/字符串内括号不参与，且校验配型）。"""
+    stack: list[str] = []
     closing = {")": "(", "]": "[", "}": "{"}
     try:
         for tok in tokenize.generate_tokens(StringIO(segment).readline):
             if tok.type != tokenize.OP:
                 continue
-            if tok.string in pairs:
-                depth += 1
+            if tok.string in ("(", "[", "{"):
+                stack.append(tok.string)
             elif tok.string in closing:
-                depth -= 1
-                if depth < 0:
+                if not stack or stack.pop() != closing[tok.string]:
                     return False
     except (tokenize.TokenError, IndentationError):
         return False
-    return depth == 0
+    return not stack
 
 
 def _split_sections(spec_text: str) -> dict[str, str]:
-    """按 Markdown 标题把规范正文切成 §章节 文本（仅正文，不含附录 A）。"""
+    """按 Markdown 标题把规范正文切成 §章节 文本；``### N.M`` 子节同时归入父章节 ``§N``。"""
     body = spec_text.split("## 附录 A")[0]
     sections: dict[str, list[str]] = {}
-    current: str | None = None
+    stack: list[str] = []
     for line in body.splitlines():
         match = re.match(r"^#{2,3}\s+(\d+(?:\.\d+)*)\.?\s", line)
         if match:
-            current = "§" + match.group(1)
-            sections.setdefault(current, [])
-            sections[current].append(line)
-        elif current is not None:
-            sections[current].append(line)
+            parts = match.group(1).split(".")
+            stack = ["§" + ".".join(parts[:i]) for i in range(1, len(parts) + 1)]
+            for key in stack:
+                sections.setdefault(key, []).append(line)
+        elif stack:
+            for key in stack:
+                sections.setdefault(key, []).append(line)
     return {key: "\n".join(value) for key, value in sections.items()}
 
 
@@ -483,7 +481,8 @@ def check_symbol_hits(
             # 语义/公式短语
             markers = SEMANTIC_MARKERS.get(item) or SEMANTIC_MARKERS.get(item.strip("`").strip())
             if markers is None:
-                markers = tuple(t for t in re.findall(r"[A-Za-z_]{4,}", item)) or (first_line.strip(),)
+                _fail(row, "未登记的纯中文语义条目，需在 SEMANTIC_MARKERS 显式配置稳定代码标记")
+                continue
             body = _function_body(lines, row.start_line) if first_line.lstrip().startswith("def ") else segment
             if not all(m in body for m in markers):
                 _fail(row, f"语义条目未命中稳定标记 {list(markers)}")
@@ -517,8 +516,6 @@ def check_enum_contracts(spec_text: str, rows: list[AppendixRow]) -> list[str]:
         obj = getattr(report_snapshot, name)
         if name not in spec_text:
             errors.append(f"常量 {name} 未在规范中登记")
-        if name == "CORRECTION_AFFECTED_SECTIONS":
-            continue
         for value in obj:
             if value not in spec_text:
                 errors.append(f"常量 {name} 取值 {value!r} 未在规范中登记")
@@ -548,17 +545,24 @@ def check_enum_contracts(spec_text: str, rows: list[AppendixRow]) -> list[str]:
             errors.append(f"flash optional_domains 应为 ()，实际 {flash.optional_domains!r}")
         if not flash.allow_build_snapshot:
             errors.append("flash 应允许 build_snapshot")
+        if flash.require_customer_conversion is not False:
+            errors.append("flash require_customer_conversion 必须为 False")
     official = table.get("official")
     if official is not None:
         if "fx" not in official.required_domains or "safe" not in official.required_domains:
             errors.append("official required_domains 须同时包含 fx 与 safe")
-    elif True:
+        if official.require_customer_conversion is not True:
+            errors.append("official require_customer_conversion 必须为 True")
+    else:
         errors.append("RELEASE_GATE_TABLE_V1 缺少 official 档")
     correction = table.get("correction_notice")
     if correction is None:
         errors.append("RELEASE_GATE_TABLE_V1 缺少 correction_notice 档")
-    elif correction.allow_build_snapshot:
-        errors.append("correction_notice 必须 allow_build_snapshot=False")
+    else:
+        if correction.allow_build_snapshot:
+            errors.append("correction_notice 必须 allow_build_snapshot=False")
+        if correction.require_customer_conversion is not False:
+            errors.append("correction_notice require_customer_conversion 必须为 False")
     for kind in ("flash", "official", "correction_notice"):
         if f"`{kind}`" not in spec_text and f"**`{kind}`**" not in spec_text:
             errors.append(f"规范 §7 未记载 report_kind {kind}")
@@ -572,7 +576,7 @@ def check_redaction(text: str) -> list[str]:
     hits: list[str] = []
     patterns = [
         ("private_ip", re.compile(r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b")),
-        ("private_path", re.compile(r"/(?:home|Users|root|srv)/|C:\\\\Users\\\\|" + "/work" + r"space/agent-loop")),
+        ("private_path", re.compile(r"(?:^|(?<=[\s`'\"(\[,=]))/(?:home|Users|root|srv)/|file:///(?:home|Users|root|srv)/|C:\\Users\\|" + "/work" + r"space/agent-loop")),
         ("email", re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")),
         ("token", re.compile(r"\bghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|\bsk-[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16}")),
         ("legacy_path", re.compile("finance-" + r"data/domains/rmb_fx/")),
@@ -780,7 +784,7 @@ def test_d5_1_self_test_catches_private_ip_and_redaction_leaks() -> None:
             "172." + "16.0.5",
             "/h" + "ome/alice/proj",
             "/U" + "sers/bob/repo",
-            "C:\\\\U" + "sers\\\\bob",
+            "C:\\U" + "sers\\bob",
             "alice" + "@example.com",
             "gh" + "p_" + "A" * 36,
             "sk-" + "a1b2c3d4e5f6g7h8i9",
@@ -793,6 +797,9 @@ def test_d5_1_self_test_catches_private_ip_and_redaction_leaks() -> None:
     assert {"private_ip", "private_path", "email", "token", "legacy_path"} <= kinds, kinds
     clean = "本地标识 hermes@local 与公开来源 https://www.chinamoney.com.cn/ 均为合规内容。"
     assert check_redaction(clean) == []
+    url_with_segment = "https://www.chinamoney.com.cn" + "/ho" + "me/index.html"
+    assert check_redaction(url_with_segment) == []
+    assert any(h.startswith("private_path") for h in check_redaction("C:" + "\\" + "U" + "sers" + "\\" + "bob"))
 
 
 def test_d5_1_self_test_catches_symbol_line_drift(tmp_path: Path) -> None:
@@ -833,3 +840,27 @@ def test_d5_1_self_test_catches_symbol_line_drift(tmp_path: Path) -> None:
     assert "suggested_line=4" in joined
     assert "obj" in joined
     assert "demo_gate" in joined and "§7" in joined
+
+    # S-3a：栈配型（(] 等错配必须为 False）
+    assert not _balanced_brackets("(]")
+    assert not _balanced_brackets("([)]")
+    assert _balanced_brackets("({[]})")
+
+    # S-3b：### N.M 子节正文归入父章节 §N
+    sections = _split_sections("## 7. 固定门禁\n\n### 7.1 子节\n\ndemo_gate 说明\n")
+    assert "demo_gate" in sections["§7"] and "demo_gate" in sections["§7.1"]
+
+    # S-3c：未登记的纯中文语义短语必须显式报错（不再恒真）
+    mock_dir = tmp_path / "src" / "domains" / "rmb_fx"
+    mock_dir.mkdir(parents=True, exist_ok=True)
+    (mock_dir / "mock_mod.py").write_text("x = 1\n", encoding="utf-8")
+    phrase_spec = (
+        "## 附录 A\n\n"
+        "| 类别 | 对应章节 | 标识名 | 规范口径值 | 源码出处（file:line） |\n"
+        "|---|---|---|---|---|\n"
+        "| 公式与门禁 | §7 | 纯中文未登记短语 | 说明 | `src/domains/rmb_fx/mock_mod.py:1` |\n"
+    )
+    phrase_rows, phrase_errors = parse_appendix_rows(phrase_spec)
+    assert phrase_errors == []
+    phrase_fails = check_symbol_hits(phrase_spec, phrase_rows, mock_dir)
+    assert len(phrase_fails) == 1 and "未登记的纯中文语义条目" in phrase_fails[0], phrase_fails

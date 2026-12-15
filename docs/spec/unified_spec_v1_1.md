@@ -47,7 +47,9 @@
 | **只读分析 / 选版层** | 只读派生 | `view.py`、`fx_monthly.py`、`safe_view.py`、`yield_spread.py`、`monthly.py`、`versioning.py` | 严格只读已发布批次；不写 Canonical；同刻异载荷一律 Fail-Closed；`versioning.py` 为**共享选版内核（纯内存实现，不做任何持久化读写）** |
 | **独立报告与离线渲染层** | 冻结与出稿 | `policy_events.py`、`report_snapshot.py`、`renderer.py` | 只消费冻结快照与冻结人工事件清单；不联网、不重选版、不写 Canonical、不修改源快照 |
 
-模块级用途与出处（14 个文件）见附录 A「模块路径」类别。
+**Phase 1b 离线解析适配器（纯离线，不含外网抓取）**：`adapter_base.py`、`fx_adapter.py` —— Canonical 发布前置离线解析适配器：纯离线读取本地归档文件，经既有 `gates` / `parquet_batch` 发布标准 Parquet 批次，不发起任何外网 I/O。
+
+模块级用途与出处（16 个文件，含 Phase 1b 纯离线归档解析适配器 2 个）见附录 A「模块路径」类别。
 
 ### 2.2.1 四组落盘物理路径模板
 
@@ -65,6 +67,7 @@
 - 报告/渲染层可依赖只读层与契约；**只读层不得导入报告层**。
 - `policy_events.py` 只依赖标准库与 `contracts.Layer`，不导入 `report_snapshot` / `duckdb` / 任何 Store。
 - `renderer.py` 只做「读快照 → 出文本」，其入参白名单见第 7 章。
+- `adapter_base.py` 与 `fx_adapter.py` 只依赖标准库与 Canonical 发布 / 只读口径契约，不导入报告层或渲染层，不执行任何外网 I/O。
 
 ---
 
@@ -252,6 +255,11 @@
 3. **13 个月回填与总分勾稽**：历史月份回填、分项与总量勾稽；
 4. **只读 DuckDB 视图**：与外部工作区的只读对接（不写 Canonical）；
 5. **生产运维审批**：生产目录、镜像、定时调度与对外发送。
+
+### 8.3.1 Phase 1b 离线解析适配器进展（Task D6a，纯离线）
+
+- D6a 已落地 `adapter_base.py`（`read_raw_artifact`、`build_release_from_artifact`、`compute_content_signature`、`dedup_decision`）与 `fx_adapter.py`（`parse_cfets_index_announcement`、`parse_fx_bilateral_archive`、`parse_trading_calendar_archive`、`publish_fx_archive_batches`），均为纯离线归档解析（无外网抓取、无第三方依赖、经既有 `gates` / `parquet_batch` 校验发布）。
+- 仍**未授权**：外网抓取 / 重试 / 调度、SAFE 适配器（D6b）、宏观与 10Y 利差适配器（D6c）、同刻在岸 / 离岸价差（D6d）、生产目录写入、镜像构建与定时任务。
 
 ---
 
@@ -540,3 +548,31 @@
 | 对象与字段 | §3 | `PolicyEvent`（7 字段） | `event_id`、`economy`、`event_type`、`announced_date`、`effective_date`、`summary`、`raw_source` | `src/domains/rmb_fx/policy_events.py:71-83` |
 | 对象与字段 | §3 | `PolicyEventsManifest`（5 字段） | `report_month`、`events`、`schema_version`、`object_name`、`manifest_sha256` | `src/domains/rmb_fx/policy_events.py:99-109` |
 | 公式与门禁 | §5 | `ViewStore.select_as_of`（历史底层辅助方法） | **现网仍含 `ROW_NUMBER() ... ORDER BY available_at_epoch DESC, release_id DESC`，属已废弃的字典序择真写法；严禁正式月报 / 快照链路调用** | `src/domains/rmb_fx/view.py:286-310` |
+| 模块路径 | §2 | `src/domains/rmb_fx/adapter_base.py` | 纯离线适配器公共底座：原始归档校验、SHA-256 防篡改、Release 时点构造与同文件重抓去重 | `src/domains/rmb_fx/adapter_base.py:1` |
+| 模块路径 | §2 | `src/domains/rmb_fx/fx_adapter.py` | CFETS 指数公告、双边汇率收盘与交易日历纯离线归档解析及标准 Parquet 批次发布 | `src/domains/rmb_fx/fx_adapter.py:1` |
+| 对象与字段 | §3 | `RawArtifact`（5 字段） | `raw_uri`、`raw_sha256`、`byte_size`、`content_bytes`、`media_type` | `src/domains/rmb_fx/adapter_base.py:82-89` |
+| 对象与字段 | §3 | `FxPublishedBatches`（5 字段） | `release_manifest`、`calendar_manifest`、`fx_manifest`、`batch_dirs`、`out_dir` | `src/domains/rmb_fx/fx_adapter.py:717-724` |
+| 枚举与常量 | §5 | `DEDUP_NEW` | `new`（同文件重抓去重：首次文件允许入库） | `src/domains/rmb_fx/adapter_base.py:48` |
+| 枚举与常量 | §5 | `DEDUP_DUPLICATE` | `deduplicated`（同文件重抓去重：同哈希同载荷幂等跳过） | `src/domains/rmb_fx/adapter_base.py:49` |
+| 枚举与常量 | §5 | `ALLOWED_DEDUP_DECISIONS` | `new`、`deduplicated` | `src/domains/rmb_fx/adapter_base.py:50` |
+| 错码 | §7 | `CODE_ADAPTER_RAW_MISSING` | `ADAPTER_RAW_MISSING`（受控错码常量） | `src/domains/rmb_fx/adapter_base.py:33` |
+| 错码 | §7 | `CODE_ADAPTER_RAW_EMPTY` | `ADAPTER_RAW_EMPTY`（受控错码常量） | `src/domains/rmb_fx/adapter_base.py:34` |
+| 错码 | §7 | `CODE_ADAPTER_RAW_HASH_MISMATCH` | `ADAPTER_RAW_HASH_MISMATCH`（受控错码常量） | `src/domains/rmb_fx/adapter_base.py:35` |
+| 错码 | §7 | `CODE_ADAPTER_SYMLINK_ESCAPE` | `ADAPTER_SYMLINK_ESCAPE`（受控错码常量） | `src/domains/rmb_fx/adapter_base.py:36` |
+| 错码 | §7 | `CODE_ADAPTER_RAW_URI_INVALID` | `ADAPTER_RAW_URI_INVALID`（受控错码常量） | `src/domains/rmb_fx/adapter_base.py:37` |
+| 错码 | §7 | `CODE_ADAPTER_PARSE_FAILED` | `ADAPTER_PARSE_FAILED`（受控错码常量） | `src/domains/rmb_fx/adapter_base.py:38` |
+| 错码 | §7 | `CODE_ADAPTER_FORMAT_UNSUPPORTED` | `ADAPTER_FORMAT_UNSUPPORTED`（受控错码常量） | `src/domains/rmb_fx/adapter_base.py:39` |
+| 错码 | §7 | `CODE_ADAPTER_AMBIGUOUS_RECORD` | `ADAPTER_AMBIGUOUS_RECORD`（受控错码常量） | `src/domains/rmb_fx/adapter_base.py:40` |
+| 错码 | §7 | `CODE_ADAPTER_VALUE_INVALID` | `ADAPTER_VALUE_INVALID`（受控错码常量） | `src/domains/rmb_fx/adapter_base.py:41` |
+| 错码 | §7 | `CODE_ADAPTER_DATE_OUT_OF_MONTH` | `ADAPTER_DATE_OUT_OF_MONTH`（受控错码常量） | `src/domains/rmb_fx/adapter_base.py:42` |
+| 错码 | §7 | `CODE_ADAPTER_BASIS_MISMATCH` | `ADAPTER_BASIS_MISMATCH`（受控错码常量） | `src/domains/rmb_fx/adapter_base.py:43` |
+| 错码 | §7 | `CODE_ADAPTER_RELEASE_INVALID` | `ADAPTER_RELEASE_INVALID`（受控错码常量） | `src/domains/rmb_fx/adapter_base.py:44` |
+| 错码 | §7 | `CODE_ADAPTER_DUPLICATE_RECORD` | `ADAPTER_DUPLICATE_RECORD`（受控错码常量） | `src/domains/rmb_fx/adapter_base.py:45` |
+| 公式与门禁 | §8 | `def read_raw_artifact` | 离线原始归档读取：符号链接外逃拦截、非空、SHA-256 防篡改与私有路径 `raw_uri` 拒绝 | `src/domains/rmb_fx/adapter_base.py:108` |
+| 公式与门禁 | §8 | `def build_release_from_artifact` | 三种 `AvailabilityBasis` 时点推算（含 `ZoneInfo` DST）与 `gates.check_release` 复核 | `src/domains/rmb_fx/adapter_base.py:170` |
+| 公式与门禁 | §8 | `def compute_content_signature` | 契约对象规范化 JSON 的 SHA-256 载荷摘要（排除纯溯源字段） | `src/domains/rmb_fx/adapter_base.py:274` |
+| 公式与门禁 | §8 | `def dedup_decision` | 同文件重抓去重判定（`new` / `deduplicated` / 同哈希异载荷阻断） | `src/domains/rmb_fx/adapter_base.py:306` |
+| 公式与门禁 | §8 | `def parse_cfets_index_announcement` | CFETS 月末指数公告离线解析（HTML/文本/JSON、中英文方向与跨月 Fail-Closed） | `src/domains/rmb_fx/fx_adapter.py:461` |
+| 公式与门禁 | §8 | `def parse_fx_bilateral_archive` | 双边汇率月末收盘离线归档解析（CSV/JSON、强校验 `time_basis` 与状态一致性） | `src/domains/rmb_fx/fx_adapter.py:546` |
+| 公式与门禁 | §8 | `def parse_trading_calendar_archive` | 交易日历离线归档解析（CSV/JSON、覆盖窗与 `require_verifiable` 占位拦截） | `src/domains/rmb_fx/fx_adapter.py:655` |
+| 公式与门禁 | §8 | `def publish_fx_archive_batches` | 串联 `publish_parquet_batch` 依次原子发布 `core.release`、`ref.trading_calendar`、`fx.price_month_end` | `src/domains/rmb_fx/fx_adapter.py:727` |
