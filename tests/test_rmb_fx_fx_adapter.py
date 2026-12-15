@@ -667,6 +667,8 @@ def _archive_world(root: Path) -> dict:
         "releases": releases,
         "calendars": calendars,
         "fx_rows": fx_rows,
+        "fx_sep": fx_sep,
+        "fx_oct": fx_oct,
         "cfets_sep": cfets_sep,
         "cfets_oct": cfets_oct,
     }
@@ -677,17 +679,29 @@ def _run_closed_loop(root: Path) -> dict:
     fa = _mod("fx_adapter")
     world = _archive_world(root)
 
-    # 去重判定：首次全部 new；同归档重解析全部 deduplicated
+    # 去重判定：按各归档真实解析产物计算签名；异 release_id 重解析应幂等去重
+    parsed_by_file = {
+        "cfets_sep.txt": [world["cfets_sep"]],
+        "cfets_oct.html": [world["cfets_oct"]],
+        "fx_sep.csv": list(world["fx_sep"]),
+        "fx_oct.csv": list(world["fx_oct"]),
+        "cal.csv": list(world["calendars"]),
+    }
     signatures = {}
     existing: dict[str, str] = {}
     for name, art in world["artifacts"].items():
-        related = [r for r in world["fx_rows"] if r.report_month]  # 仅用于签名示例
-        sig = ab.compute_content_signature([world["cfets_oct"]])
-        decision = ab.dedup_decision(existing, art.raw_sha256, sig)
-        assert decision == ab.DEDUP_NEW
+        sig = ab.compute_content_signature(parsed_by_file[name])
+        assert sig not in signatures.values(), f"不同归档不应共享载荷签名: {name}"
+        assert ab.dedup_decision(existing, art.raw_sha256, sig) == ab.DEDUP_NEW
         existing[art.raw_sha256] = sig
         signatures[name] = sig
-    sig_again = ab.compute_content_signature([world["cfets_oct"]])
+    reparsed_oct = fa.parse_cfets_index_announcement(
+        world["artifacts"]["cfets_oct.html"],
+        release_id="d6a-cfets-2026-10-refetch",
+        report_month=OCT,
+    )
+    sig_again = ab.compute_content_signature([reparsed_oct])
+    assert sig_again == signatures["cfets_oct.html"]
     assert ab.dedup_decision(existing, world["artifacts"]["cfets_oct.html"].raw_sha256,
                              sig_again) == ab.DEDUP_DUPLICATE
 
@@ -788,7 +802,7 @@ def test_d6a_e2e_verifiable_source_flash_v1_closed_loop(tmp_path):
     markdown = result["rendered"].markdown
     assert "103.77" in markdown
     assert "+0.55%" in markdown
-    assert "-0.98%" in markdown or "0.98%" in markdown
+    assert "-0.98%" in markdown
     assert CNY_BASIS in markdown and CNH_BASIS in markdown
     assert "pp" in markdown
     assert "⚠ 本期含合成夹具来源数据" not in markdown
@@ -818,3 +832,60 @@ def test_d6a_e2e_verifiable_source_flash_v1_byte_for_byte_determinism(tmp_path):
     assert first["rendered"].markdown_bytes == second["rendered"].markdown_bytes
     assert first["rendered"].render_sha256 == second["rendered"].render_sha256
     assert first["written"].manifest_sha256 == second["written"].manifest_sha256
+
+
+# --------------------------------------------------------------------------- #
+# 8. D6a 复审建议 2 回归（Task D6b）
+# --------------------------------------------------------------------------- #
+def test_d6b_s2_csv_blank_line_preserves_physical_row_locator():
+    ab = _mod("adapter_base")
+    fa = _mod("fx_adapter")
+    for blank_line in ("\n", ",,,,\n"):
+        csv_text = ("series_id,observed_date,value,quote_direction,time_basis\n"
+                    f"fx.usd_cny,2026-10-30,7.1200,cny_per_usd,{CNY_BASIS}\n"
+                    + blank_line +
+                    f"fx.usd_cnh,2026-10-29,7.1350,cny_per_usd,{CNH_BASIS}\n")
+        rows = fa.parse_fx_bilateral_archive(
+            _artifact(ab, csv_text, media_type="text/csv"), release_id="rel-fx", report_month=OCT)
+        locs = {r.series_id: r.source_locator for r in rows}
+        assert locs == {"fx.usd_cny": "csv:row=2", "fx.usd_cnh": "csv:row=4"}, blank_line
+
+
+def test_d6b_s2_json_subsequent_record_missing_required_key_parse_failed():
+    ab = _mod("adapter_base")
+    fa = _mod("fx_adapter")
+    good_fx = {"series_id": "fx.usd_cny", "observed_date": "2026-10-30", "value": 7.12,
+               "quote_direction": "cny_per_usd", "time_basis": CNY_BASIS}
+    bad_fx = {"series_id": "fx.usd_cnh", "observed_date": "2026-10-29", "value": 7.135,
+              "quote_direction": "cny_per_usd"}
+    with _expect(ab.CODE_ADAPTER_PARSE_FAILED):
+        fa.parse_fx_bilateral_archive(
+            _artifact(ab, json.dumps([good_fx, bad_fx]), media_type="application/json"),
+            release_id="rel-fx", report_month=OCT)
+    good_cal = {"calendar_version": CNY_CAL, "series_id": "fx.usd_cny",
+                "calendar_date": "2026-10-30", "expected_value": True, "basis": CAL_BASIS,
+                "coverage_start": "2026-01-01", "coverage_end": "2026-12-31"}
+    bad_cal = {k: v for k, v in good_cal.items() if k != "basis"}
+    with _expect(ab.CODE_ADAPTER_PARSE_FAILED):
+        fa.parse_trading_calendar_archive(
+            _artifact(ab, json.dumps([good_cal, bad_cal]), media_type="application/json"))
+
+
+def test_d6b_s2_cfets_multi_clause_same_level_mom_reconciliation():
+    ab = _mod("adapter_base")
+    fa = _mod("fx_adapter")
+
+    def parse(text):
+        return fa.parse_cfets_index_announcement(
+            _artifact(ab, text, media_type="text/plain"), release_id="rel", report_month=OCT)
+
+    conflict = ("As of October 30, 2026, the CFETS RMB Index stood at 103.77, up 0.55% from the previous "
+                "month. The CFETS RMB Index was 103.77, down 0.55%.")
+    with _expect(ab.CODE_ADAPTER_AMBIGUOUS_RECORD):
+        parse(conflict)
+    first_quiet = ("As of October 30, 2026, the CFETS RMB Index stood at 103.77. "
+                   "The CFETS RMB Index was 103.77, up 0.55% from the previous month.")
+    assert parse(first_quiet).official_mom_pct == pytest.approx(0.55)
+    both_same = ("As of October 30, 2026, the CFETS RMB Index stood at 103.77, up 0.55% from the previous "
+                 "month. The CFETS RMB Index was 103.77, up 0.55%.")
+    assert parse(both_same).official_mom_pct == pytest.approx(0.55)
