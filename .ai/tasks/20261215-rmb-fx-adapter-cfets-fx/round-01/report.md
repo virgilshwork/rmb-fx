@@ -119,3 +119,19 @@ G6: 16 passed in 2.28s
 G7: 327 passed in 398.36s (0:06:38)
 G8: 352 passed in 398.66s (0:06:38)
 ```
+
+---
+
+## 7. 勘误与补充（append-only）
+
+### 7.1 AC-10 云端双绿回填
+
+PR #17（head `2d0a5f8a96d8f2f4be18bb53a4b1b70301cb4c85`）：
+
+```
+run 49551946382   event=pull_request   conclusion=success   job test 10/10 success
+step 6 Run rmb_fx tests      → 327 passed in 313.54s
+step 7 Run full test suite   → 352 passed in 309.84s
+```
+
+云端计数与本地隔离第八组（`327 / 352`）一致，AC-10 闭合。
