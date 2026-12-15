@@ -114,3 +114,19 @@ G8: 16 passed in 22.63s
 G9: 364 passed in 430.46s (0:07:10)
 G10: 389 passed in 429.14s (0:07:09)
 ```
+
+---
+
+## 7. 勘误与补充（append-only）
+
+### 7.1 AC-13 云端双绿回填
+
+PR #19（head `2f5d7f205a128531cd83e244a4301b7b2348b614`）：
+
+```
+run 49655073656   event=pull_request   conclusion=success   job test 10/10 success
+step 6 Run rmb_fx tests      → 364 passed in 239.70s
+step 7 Run full test suite   → 389 passed in 238.66s
+```
+
+云端计数与本地隔离第九、十组（`364 / 389`）一致，AC-13 闭合。
