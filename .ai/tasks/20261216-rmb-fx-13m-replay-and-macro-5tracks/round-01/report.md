@@ -136,3 +136,14 @@
 - 待 append：PR 编号/URL、impl/report head SHA、Actions run 与 job 结果、`400`→`418`/`425`→`443` 日志取证。
 - 评审：待 `agy` 独立评审。
 - 合并：待用户明确授权后以 merge commit 合并（禁 squash）。
+
+---
+
+## 7. 云端 CI 与修复回填（append-only，2026-12-16）
+
+- **首次 Actions**：run `49825683305`（PR #22，head `c6791bab4f964abb1d57affe6ca17857ffe5a626`）failure：`2 failed, 416 passed`，两处 `test_d7b_renderer_*` 因原引用 `test_rmb_fx_report_snapshot._d7b_special_store`（6 条用例已迁出）报 `AttributeError`；本地此前未在最终布局下复跑 renderer 测试，披露为流程疏漏。
+- **修复提交**：`5a2e0291405c1ad6d7ccc986069b4d55e7358af3`（仅 `tests/test_rmb_fx_renderer.py`）：新增本文件内 `_d7b_render_special_store` 夹具辅助，D7b renderer 4 条用例自包含；本地 `4 passed, 20 deselected`。
+- **修复后 Actions**：run `49827390707`（pull_request，head `5a2e0291...`）→ **completed / success**；job `test` `success`（steps `10 / 10`）；日志取证 `418 passed in 323.39s (0:05:23)`、`443 passed in 322.64s (0:05:22)`。
+- 本地最终布局复核：`test_rmb_fx_13m_replay.py` `14 passed in 72.08s`；`test_rmb_fx_report_snapshot.py`（基线零改动）`39 passed in 197.73s`；合计仍为 `418 / 443`。
+- 后续仅在本节之后继续 append-only 追加评审/合并记录，不原地修改前文表格。
+
