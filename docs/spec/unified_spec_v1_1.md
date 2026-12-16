@@ -2,7 +2,7 @@
 
 > **本文件是本项目唯一权威实施规范（SSOT）。** 此前分散存在的基础版、宏观扩展版、DuckDB 表设计草案与 v1.0 基线，均以本文件为准；旧文档与旧 DDL 仅作历史参考。
 >
-> 版本：`v1.1`　｜　适用范围：`src/domains/rmb_fx/`　｜　状态：Phase 1a 机制已收官（离线）
+> 版本：`v1.1`　｜　适用范围：`src/domains/rmb_fx/`　｜　状态：Phase 1a + Phase 1b 离线开发已全部收官（D8–D10 仍未授权）
 >
 > 一致性约定：本文所有字段名、枚举、错码、公式、路径均以仓库源码为唯一真相，逐条出处见 **附录 A：源码事实核对表（Code Truth Traceability Matrix）**。
 
@@ -56,9 +56,9 @@
 | 对象 | 路径模板 | 出处 |
 |---|---|---|
 | Canonical Parquet 批次 | `{root}/{dataset}/{batch_id}/` | `parquet_batch.py:512` |
-| `report.snapshot`（含 `correction_notice`） | `{out_dir}/report.snapshot/{report_kind}/{YYYY-MM}/v{N}/` | `report_snapshot.py:1143-1144` |
+| `report.snapshot`（含 `correction_notice`） | `{out_dir}/report.snapshot/{report_kind}/{YYYY-MM}/v{N}/` | `report_snapshot.py:1310-1311` |
 | `report.policy_events` | `{out_dir}/report.policy_events/{YYYY-MM}/policy_events.json` | `policy_events.py:362-364` |
-| `report.render` | `{out_dir}/report.render/{report_kind}/{YYYY-MM}/v{N}/` | `renderer.py:826-828` |
+| `report.render` | `{out_dir}/report.render/{report_kind}/{YYYY-MM}/v{N}/` | `renderer.py:918-921` |
 
 - 版本目录已存在一律拒绝覆盖（报告层不可变）；暂存目录统一前缀 `.staging-`，读侧拒读该前缀。
 - `workspace_views.py` 仅在内存 DuckDB 注册只读 SQL 视图（不写盘），输入只接受显式已发布 Parquet 批次目录/`BatchRef`，拒绝 `.staging-*` 与报告层目录及产物，且不扫描父目录。
@@ -147,7 +147,7 @@
 - **FX 表格精确表头（D5 U-2 收口后）**：
   - 表 1.1 双边汇率（9 列）：`序列 | 报价方向 | 取价口径 | 基期点位 | 期末点位 | 原始报价变动率 | 人民币升贬值 | 方向 | 升贬值公式`
   - 表 1.2 汇率指数（6 列）：`序列 | 基期点位 | 期末点位 | 官方公告环比 | 点位重算环比 | 勾稽差值`
-  - `取价口径` 读快照顶层 `summary["fx"][series]["time_basis"]`（由 `sections["fx"]["items"][series]["time_basis"]` 汇总而来，`report_snapshot.py:707-719`）；指数 `time_basis` 恒为 `None`，故不再设该列。
+  - `取价口径` 读快照顶层 `summary["fx"][series]["time_basis"]`（由 `sections["fx"]["items"][series]["time_basis"]` 汇总而来，`report_snapshot.py:834-848`）；指数 `time_basis` 恒为 `None`，故不再设该列。
 - **无墙钟约束**：`report.md` 与 `checklist.json` 不输出 `generated_at` / 渲染时刻；墙钟时刻仅 `pointer.json` 携带（`snapshot_generated_at` 由快照 `pointer.json` 传入 `checklist.json`，不写入 Markdown）。
 
 ---

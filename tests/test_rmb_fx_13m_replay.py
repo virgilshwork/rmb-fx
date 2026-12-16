@@ -316,22 +316,43 @@ def test_d7b_13m_rmb_fx_monthly_wide_view_rolling_3m_anchors_and_zero_write(repl
         out = []
         for root in ps:
             root = Path(root)
-            for p in sorted(root.parent.rglob("*")) if root.is_file() else []:
+            base = root.parent if root.is_file() else root
+            for p in sorted(base.rglob("*")):
                 if p.is_file():
                     out.append((str(p), hashlib.sha256(p.read_bytes()).hexdigest()))
         return out
 
     src_dirs = [*dirs["fx"], *dirs["safe"], *dirs["yield"]]
     before = snap(src_dirs)
+    assert len(before) > 0
     ws = wv.WorkspaceViews(months=MONTHS, fx_batches=dirs["fx"], safe_batches=dirs["safe"],
                            yield_batches=dirs["yield"])
     _, rows = _sql_rows(ws, "rmb_fx_monthly")
     assert len(rows) == 13 and list(rows[0].keys()) == [c for c, _ in wv.RMB_FX_MONTHLY_COLUMNS]
     by = {r["report_month"].strftime("%Y-%m"): r for r in rows}
-    assert by["2025-10"]["safe_conv_customer_rolling_3m_mn"] is None
-    assert by["2025-11"]["safe_conv_customer_rolling_3m_mn"] is None
-    assert by["2025-12"]["safe_conv_customer_rolling_3m_mn"] == pytest.approx(100000.0)
-    assert by["2026-01"]["safe_conv_customer_rolling_3m_mn"] == pytest.approx(70000.0)
+    expected_roll = {
+        "2025-10": (None, None, None), "2025-11": (None, None, None),
+        "2025-12": (100000.0, 160000.0, 250000.0),
+        "2026-01": (70000.0, 120000.0, 50000.0),
+        "2026-02": (50000.0, 100000.0, 200000.0),
+        "2026-03": (10000.0, 60000.0, 150000.0),
+        "2026-04": (140000.0, 160000.0, 330000.0),
+        "2026-05": (200000.0, 230000.0, 380000.0),
+        "2026-06": (260000.0, 290000.0, 430000.0),
+        "2026-07": (280000.0, 340000.0, 470000.0),
+        "2026-08": (290000.0, 360000.0, 500000.0),
+        "2026-09": (120000.0, 120000.0, 616000.0),
+        "2026-10": (350000.0, 399700.0, 1013000.0),
+    }
+    for ym, (cust, allv, cb) in expected_roll.items():
+        row = by[ym]
+        for field, exp in (("safe_conv_customer_rolling_3m_mn", cust),
+                           ("safe_conv_all_rolling_3m_mn", allv),
+                           ("safe_cb_customer_rolling_3m_mn", cb)):
+            if exp is None:
+                assert row[field] is None, (ym, field)
+            else:
+                assert row[field] == pytest.approx(exp), (ym, field)
     octr = by["2026-10"]
     assert octr["cfets_level"] == pytest.approx(103.77)
     assert octr["cfets_official_mom_pct"] == pytest.approx(0.55)
