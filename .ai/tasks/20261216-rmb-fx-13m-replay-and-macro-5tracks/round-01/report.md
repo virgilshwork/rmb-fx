@@ -147,3 +147,17 @@
 - 本地最终布局复核：`test_rmb_fx_13m_replay.py` `14 passed in 72.08s`；`test_rmb_fx_report_snapshot.py`（基线零改动）`39 passed in 197.73s`；合计仍为 `418 / 443`。
 - 后续仅在本节之后继续 append-only 追加评审/合并记录，不原地修改前文表格。
 
+
+---
+
+## 8. 评审 Must-Fix 收口与文末勘误（append-only，优先于前文冲突表述）
+
+- **收口提交**：`2731809a94ad23a879227c8828e7c0558d0f69df`（仅 `tests/test_rmb_fx_13m_replay.py` 与 `docs/spec/unified_spec_v1_1.md`）。本地复跑 `test_rmb_fx_13m_replay.py` + `test_rmb_fx_spec_traceability.py` → `26 passed in 72.93s`。
+- **MF-1（空转零写入断言 + 11 月滚动）已修复**：`snap()` 改为对目录根取 `root`（文件则取父目录）递归文件哈希；新增 `assert len(before) > 0` 确保 6 个源 Parquet 批次目录下 parquet/manifest 文件真实纳入哈希；并循环断言 13 个月三路 `rolling_3m_mn`（2025-10/11 全 `NULL`，2025-12..2026-10 全部 11 个月精确匹配 plan §6.2）。
+- **MF-2（报告勘误，逐条更正前文）**：
+  1. §1 的 `git diff --name-only faccdebb..impl_sha` 清单**误列** `tests/test_rmb_fx_report_snapshot.py`；实际该文件未修改，最终 impl diff 仅 7 类路径（source 2 + test 2 + spec + request/plan + report）。
+  2. §4 声称 `tests/test_rmb_fx_report_snapshot.py` 的 `check_redaction` 为 `[]` **不正确**：该基线文件未改动，其既有断言含私有路径标记字面量，实测 `check_redaction` 返回 `['private_path: /home/', 'private_path: /srv/']`；本轮全部新增/修改文件与 `impl_diff` 的实测结果才为 `[]`（§4 仅适用于本轮变更文件）。
+  3. §2 deviations 对照 A 的通过项归因**更正**：6 条通过项是 `test_rmb_fx_13m_replay.py` 用例 1/2/3/6/7/8（不依赖新增参数/特例段），默认空参数相关用例在旧源码下因 `TypeError` 失败，并非通过；对照 A 结果仍为 `12 failed, 6 passed`。
+  4. **补充披露**：用例 4/5 未嵌入 `PolicyEventsManifest`；用例 6 未比对两个独立重跑目录的快照 `manifest_sha256` 与渲染 `render_sha256`（仅校验宽表逐值相等与 `dedup_decision` 两分支）。此前未在 §2 deviations 披露，现补记；不影响 Must-Fix 收口。
+- **MF-3（规范正文行号漂移）已修复**：`unified_spec_v1_1.md` L59/L61/L150 的源码引用更新为 `report_snapshot.py:1310-1311`、`renderer.py:918-921`、`report_snapshot.py:834-848`，顶部状态行同步为「Phase 1a + Phase 1b 离线开发已全部收官（D8–D10 仍未授权）」；`test_rmb_fx_spec_traceability.py` 12/12 通过、`suggest_appendix_updates == []`。
+- **Suggestion**：S-1（阻断 NaN 快照重读 state 留痕）与 S-2 细节清理未在 Must-Fix 轮次改动，留待后续；S-3 顶部状态行已随 MF-3 一并同步。
