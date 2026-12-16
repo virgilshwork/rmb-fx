@@ -80,6 +80,7 @@ _MANIFEST_KEYS = (
 _CORE_KEYS = tuple(k for k in _MANIFEST_KEYS if k != "render_sha256")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _DASH = "—"
+COMBINED_PERIOD_DISCLAIMER = "合并累计期，不替代 2 月单月值。"
 
 
 class RenderError(Exception):
@@ -286,6 +287,37 @@ def _metrics_block(
             }
         metrics["macro"] = macro_metrics
 
+    macro_special = sections.get("macro") or {}
+    step_block = macro_special.get("step_rates")
+    if isinstance(step_block, dict) and step_block.get("series_ids"):
+        step_metrics: dict[str, Any] = {}
+        for sid in step_block.get("series_ids") or []:
+            item = (step_block.get("items") or {}).get(sid) or {}
+            step_metrics[sid] = {
+                "value": _zero(_finite(item.get("value"))),
+                "state": item.get("state"),
+                "effective_date": item.get("effective_date"),
+                "release_id": item.get("release_id"),
+                "available_at": item.get("available_at"),
+            }
+        metrics["macro_step_rates"] = step_metrics
+    comb_block = macro_special.get("jan_feb_combined")
+    if isinstance(comb_block, dict) and comb_block.get("series_ids"):
+        comb_metrics: dict[str, Any] = {}
+        for sid in comb_block.get("series_ids") or []:
+            item = (comb_block.get("items") or {}).get(sid) or {}
+            comb_metrics[sid] = {
+                "value": _zero(_finite(item.get("value"))),
+                "state": item.get("state"),
+                "period_start": item.get("period_start"),
+                "period_end": item.get("period_end"),
+                "period_label": item.get("period_label"),
+                "is_combined_period": item.get("is_combined_period"),
+                "release_id": item.get("release_id"),
+                "available_at": item.get("available_at"),
+            }
+        metrics["macro_jan_feb_combined"] = comb_metrics
+
     if policy_manifest is not None:
         metrics["policy_events"] = {
             "manifest_sha256": policy_manifest.manifest_sha256,
@@ -488,6 +520,24 @@ def _yield_lines(sections: dict[str, Any], summary: dict[str, Any],
     return lines
 
 
+def _step_rate_state_label(state: Any) -> str:
+    mapping = {
+        "missing": "**无可见生效节点**",
+        "suppressed": "**源端屏蔽**（不回退更早生效日）",
+        "withdrawn": "**已撤回**（不复活旧值）",
+    }
+    return mapping.get(state, "数据无效")
+
+
+def _combined_state_label(state: Any) -> str:
+    mapping = {
+        "missing": "**待公布**",
+        "withdrawn": "**已撤回**（不复活旧值）",
+        "suppressed": "**源端屏蔽**（不补零）",
+    }
+    return mapping.get(state, "数据无效")
+
+
 def _macro_lines(sections: dict[str, Any], summary: dict[str, Any], heading: str) -> list[str]:
     section = sections.get("macro") or {}
     status = section.get("status")
@@ -500,29 +550,72 @@ def _macro_lines(sections: dict[str, Any], summary: dict[str, Any], heading: str
     for sid in section.get("series_ids") or []:
         smry = macro_summary.get(sid) or {}
         rows.append((sid, smry))
-    if not rows:
+    step_block = section.get("step_rates")
+    has_step = isinstance(step_block, dict) and bool(step_block.get("series_ids"))
+    comb_block = section.get("jan_feb_combined")
+    has_comb = isinstance(comb_block, dict) and bool(comb_block.get("series_ids"))
+    if not rows and not has_step and not has_comb:
         lines += [f"{_DASH}（本期未配置宏观序列）", ""]
         return lines
-    lines += ["| 指标 | 展示态 | 当期值 | 发布版本 | 可用时刻 | 上期参考 |",
-              "|---|---|---|---|---|---|"]
-    for sid, smry in rows:
-        display = smry.get("display_status")
-        value_text = _fmt(smry.get("value"), 2)
-        if display == "pending_release" or display == "withdrawn" \
-                or display == "suppressed" or display == "invalid":
-            value_text = f"{_DASH}（{_display_label(display)}）"
-        prior = smry.get("prior_reference")
-        if isinstance(prior, dict):
-            prior_text = (f"{_text(prior.get('period_month'))} = "
-                          f"{_fmt(prior.get('value'), 2)}（{_text(prior.get('label'))}，"
-                          f"不参与当月归因）")
-        else:
-            prior_text = _DASH
-        lines.append(
-            f"| {sid} | {_display_label(display)} | {value_text} | "
-            f"{_text(smry.get('release_id'))} | {_text(smry.get('available_at'))} | "
-            f"{prior_text} |")
-    lines.append("")
+    if rows:
+        lines += ["| 指标 | 展示态 | 当期值 | 发布版本 | 可用时刻 | 上期参考 |",
+                  "|---|---|---|---|---|---|"]
+        for sid, smry in rows:
+            display = smry.get("display_status")
+            value_text = _fmt(smry.get("value"), 2)
+            if display == "pending_release" or display == "withdrawn" \
+                    or display == "suppressed" or display == "invalid":
+                value_text = f"{_DASH}（{_display_label(display)}）"
+            prior = smry.get("prior_reference")
+            if isinstance(prior, dict):
+                prior_text = (f"{_text(prior.get('period_month'))} = "
+                              f"{_fmt(prior.get('value'), 2)}（{_text(prior.get('label'))}，"
+                              f"不参与当月归因）")
+            else:
+                prior_text = _DASH
+            lines.append(
+                f"| {sid} | {_display_label(display)} | {value_text} | "
+                f"{_text(smry.get('release_id'))} | {_text(smry.get('available_at'))} | "
+                f"{prior_text} |")
+        lines.append("")
+    if has_step:
+        items = step_block.get("items") or {}
+        lines += ["#### 政策利率阶梯（E 频，按生效日）", "",
+                  "| 序列 | 生效日 | 当期生效值 / 状态 | 发布版本 | 可用时刻 |",
+                  "|---|---|---|---|---|"]
+        for sid in step_block.get("series_ids") or []:
+            item = items.get(sid) or {}
+            state = item.get("state")
+            value = item.get("value")
+            if state == "value" and _finite(value) is not None:
+                value_text = _fmt(value, 2)
+            else:
+                value_text = f"{_DASH}（{_step_rate_state_label(state)}）"
+            lines.append(
+                f"| {sid} | {_text(item.get('effective_date'))} | {value_text} | "
+                f"{_text(item.get('release_id'))} | {_text(item.get('available_at'))} |")
+        lines += ["",
+                  "E 频阶梯按两段式选版（生效日 <= 月末，可用时刻 <= as_of）；"
+                  "撤回节点整点剔除，屏蔽节点不回退更早生效日。", ""]
+    if has_comb:
+        items = comb_block.get("items") or {}
+        lines += ["#### 1–2 月合并累计指标", "",
+                  "| 指标 | 期间标签 | 统计区间 | 合并期值 / 状态 | 发布版本 | 可用时刻 |",
+                  "|---|---|---|---|---|---|"]
+        for sid in comb_block.get("series_ids") or []:
+            item = items.get(sid) or {}
+            state = item.get("state")
+            value = item.get("value")
+            if state == "value" and _finite(value) is not None:
+                value_text = _fmt(value, 2)
+            else:
+                value_text = f"{_DASH}（{_combined_state_label(state)}）"
+            lines.append(
+                f"| {sid} | {_text(item.get('period_label'))} | "
+                f"{_text(item.get('period_start'))} ~ {_text(item.get('period_end'))} | "
+                f"{value_text} | {_text(item.get('release_id'))} | "
+                f"{_text(item.get('available_at'))} |")
+        lines += ["", COMBINED_PERIOD_DISCLAIMER, ""]
     return lines
 
 
@@ -1040,6 +1133,7 @@ __all__ = [
     "CODE_RENDER_SNAPSHOT_LOAD_FAILED",
     "CODE_RENDER_SNAPSHOT_MISMATCH",
     "CODE_SYMLINK_ESCAPE",
+    "COMBINED_PERIOD_DISCLAIMER",
     "CORRECTION_IMMUTABLE_DISCLAIMER",
     "OFFLINE_DRAFT_DISCLAIMER",
     "POLICY_EVENTS_OBJECT",

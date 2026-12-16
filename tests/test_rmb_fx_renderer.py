@@ -1159,3 +1159,98 @@ def test_d5_s4_verified_date_only_real_gate_boundary_2026_11_16(tmp_path):
     written = mod.write_rendered_report(rendered, tmp_path / "out")
     verified = mod.verify_rendered_report(written.render_dir, snapshot_dir=after_dir)
     assert verified.snapshot_manifest_sha256 == after.snapshot.manifest_sha256
+
+
+# --------------------------------------------------------------------------- #
+# D7b · 特例宏观子表渲染与 checklist 条件键
+# --------------------------------------------------------------------------- #
+def _d7b_render_step_snapshot(tmp_path):
+    rsmod = rs._mod()
+    rd = _mod()
+    store = rs._d7b_special_store(tmp_path)
+    stores = rs.world(tmp_path / "w", macro=store)
+    built = rs.build(rsmod, stores, macro_step_rate_series=("us_fed_funds_upper", "us_fed_supp"))
+    written = rsmod.write_report_snapshot(built, tmp_path / "snap")
+    rendered = rd.render_report(written.snapshot_dir)
+    return built, written, rendered, rd
+
+
+def test_d7b_renderer_default_snapshot_byte_identical_and_no_special_metric_keys(tmp_path):
+    rd = _mod()
+    rsmod = rs._mod()
+    stores = rs.world(tmp_path / "w", macro=rs.macro_fixture(tmp_path / "w"))
+    built = rs.build(rsmod, stores, macro_series=("cn_cpi_yoy",))
+    r1 = rd.render_report(rsmod.write_report_snapshot(built, tmp_path / "s1").snapshot_dir)
+    built2 = rs.build(rsmod, stores, macro_series=("cn_cpi_yoy",),
+                      macro_step_rate_series=(), macro_combined_jan_feb_series=())
+    r2 = rd.render_report(rsmod.write_report_snapshot(built2, tmp_path / "s2").snapshot_dir)
+    assert r1.markdown_bytes == r2.markdown_bytes
+    assert r1.checklist_bytes == r2.checklist_bytes
+    assert "macro_step_rates" not in r1.checklist["metrics"]
+    assert "macro_jan_feb_combined" not in r1.checklist["metrics"]
+    assert "政策利率阶梯" not in r1.markdown and "1–2 月合并累计指标" not in r1.markdown
+
+
+def test_d7b_renderer_official_step_rates_subtable_and_checklist_metrics(tmp_path):
+    built, written, rendered, rd = _d7b_render_step_snapshot(tmp_path)
+    md = rendered.markdown
+    assert "#### 政策利率阶梯（E 频，按生效日）" in md
+    assert "us_fed_funds_upper" in md and "2026-09-17" in md and "4.00" in md
+    assert "**源端屏蔽**（不回退更早生效日）" in md
+    metrics = rendered.checklist["metrics"]["macro_step_rates"]
+    assert metrics["us_fed_funds_upper"]["value"] == pytest.approx(4.0)
+    assert metrics["us_fed_funds_upper"]["effective_date"] == "2026-09-17"
+    assert metrics["us_fed_supp"]["state"] == "suppressed"
+    out = rd.write_rendered_report(rendered, tmp_path / "render")
+    verified = rd.verify_rendered_report(out.render_dir, snapshot_dir=written.snapshot_dir)
+    assert verified.checklist["metrics"]["macro_step_rates"]["us_fed_funds_upper"]["value"] == pytest.approx(4.0)
+
+
+def test_d7b_renderer_official_feb_jan_feb_combined_subtable_and_checklist_metrics(tmp_path):
+    rd = _mod()
+    sections = {"macro": {
+        "status": "advisory", "series_ids": [], "items": {},
+        "step_rates": {"series_ids": ["us_fed_funds_upper"], "items": {
+            "us_fed_funds_upper": {"series_id": "us_fed_funds_upper", "state": "value",
+                                   "value": -0.0, "effective_date": "2025-12-18",
+                                   "release_id": "r1", "available_at": "2025-12-18T18:00:00+08:00"}}},
+        "jan_feb_combined": {"series_ids": ["cn_industrial_output_ytd_yoy"], "items": {
+            "cn_industrial_output_ytd_yoy": {
+                "series_id": "cn_industrial_output_ytd_yoy", "state": "value", "value": 6.2,
+                "period_label": "1–2 月", "is_combined_period": True,
+                "period_start": "2026-01-01", "period_end": "2026-02-28",
+                "release_id": "r2", "available_at": "2026-02-28T18:00:00+08:00"}}},
+    }}
+    summary = {"macro": {}}
+    md = "\n".join(rd._macro_lines(sections, summary, "### 4.2 宏观基本面指标"))
+    assert "#### 1–2 月合并累计指标" in md
+    assert "1–2 月" in md and "2026-01-01 ~ 2026-02-28" in md
+    assert rd.COMBINED_PERIOD_DISCLAIMER in md
+    assert "政策利率阶梯" in md and "0.00" in md and "-0.00" not in md
+    metrics = rd._metrics_block({"sections": sections}, summary)
+    assert metrics["macro_jan_feb_combined"]["cn_industrial_output_ytd_yoy"]["value"] == pytest.approx(6.2)
+    assert metrics["macro_step_rates"]["us_fed_funds_upper"]["value"] == 0.0
+    assert str(metrics["macro_step_rates"]["us_fed_funds_upper"]["value"]) == "0.0"
+
+
+def test_d7b_renderer_correction_notice_on_special_macro_official_omits_data_tables(tmp_path):
+    rsmod = rs._mod()
+    rd = _mod()
+    built, written, _, _ = _d7b_render_step_snapshot(tmp_path)
+    notice = rsmod.build_correction_notice(
+        target_snapshot_dir=written.snapshot_dir,
+        target_manifest_sha256=written.manifest_sha256,
+        report_version=1, rules_version="rules-v1",
+        reason_code="DATA_WITHDRAWN", reason_detail="上游撤回后发布不可变更正通告",
+        affected_sections=["macro"], as_of=datetime(2026, 11, 3, 9, 0, tzinfo=TZ8),
+        generated_at=datetime(2026, 11, 3, 9, 30, tzinfo=TZ8))
+    wnotice = rsmod.write_report_snapshot(notice, tmp_path / "snap")
+    rendered = rd.render_report(wnotice.snapshot_dir, target_snapshot_dir=written.snapshot_dir)
+    assert "政策利率阶梯" not in rendered.markdown
+    assert "#### 1–2 月合并累计指标" not in rendered.markdown
+    assert "macro_step_rates" not in rendered.checklist["metrics"]
+    assert "macro_jan_feb_combined" not in rendered.checklist["metrics"]
+    out = rd.write_rendered_report(rendered, tmp_path / "render_notice")
+    rd.verify_rendered_report(out.render_dir, snapshot_dir=wnotice.snapshot_dir,
+                              target_snapshot_dir=written.snapshot_dir)
+    assert (written.snapshot_dir / "snapshot.json").read_bytes() == built.payload_bytes

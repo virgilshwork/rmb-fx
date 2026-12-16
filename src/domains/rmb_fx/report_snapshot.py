@@ -37,7 +37,7 @@ from src.domains.rmb_fx.policy_events import (
     parse_policy_events_dict,
 )
 from src.domains.rmb_fx.monthly import (
-    STATE_MISSING, STATE_SUPPRESSED, STATE_VALUE, STATE_WITHDRAWN, MonthlyError,
+    COMBINED_PERIOD_LABEL, STATE_MISSING, STATE_SUPPRESSED, STATE_VALUE, STATE_WITHDRAWN, MonthlyError,
     MonthlyReport, TZ, month_window,
 )
 from src.domains.rmb_fx.safe_view import CROSSBORDER, CONVERSION, SAFE_OBJECTS, SafeStore
@@ -465,6 +465,38 @@ def _advisory_detail_macro(state: str, series_id: str, curr_start: date) -> str:
     return f"{series_id} 在 {curr_start.isoformat()} 的状态为 {state}，不取值不补零"
 
 
+def _advisory_detail_macro_step_rate(state: str, series_id: str, curr_start: date,
+                                     effective_date: date | None) -> str:
+    """E 频政策利率阶梯 advisories 固定文案。"""
+    if state == STATE_MISSING:
+        return (f"{series_id} 在 {curr_start.isoformat()} 截至 as_of 无可见 E 频生效节点"
+                f"（pending_release），不借用更早生效值")
+    if state == STATE_WITHDRAWN:
+        return (f"{series_id} 在 {curr_start.isoformat()} 最新可见 E 频生效节点已撤回"
+                f"（withdrawn），不复活旧值")
+    if state == STATE_SUPPRESSED:
+        eff = effective_date.isoformat() if effective_date else "未知"
+        return (f"{series_id} 在 {curr_start.isoformat()} 生效节点 {eff} 被源端屏蔽"
+                f"（suppressed），不回退更早生效日")
+    return f"{series_id} 在 {curr_start.isoformat()} 的 E 频阶梯状态为 {state}，不取值不补零"
+
+
+def _advisory_detail_macro_combined(state: str, series_id: str,
+                                    period_start: date, period_end: date) -> str:
+    """1–2 月合并累计期 advisories 固定文案。"""
+    span = f"{period_start.isoformat()}~{period_end.isoformat()}"
+    if state == STATE_MISSING:
+        return (f"{series_id} 的 1–2 月合并期 {span} 截至 as_of 尚未公布"
+                f"（pending_release），不借用单月值")
+    if state == STATE_WITHDRAWN:
+        return (f"{series_id} 的 1–2 月合并期 {span} 最新可见版本已撤回"
+                f"（withdrawn），不复活旧值")
+    if state == STATE_SUPPRESSED:
+        return (f"{series_id} 的 1–2 月合并期 {span} 被源端屏蔽"
+                f"（suppressed），不取值不补零")
+    return f"{series_id} 的 1–2 月合并期 {span} 状态为 {state}，不取值不补零"
+
+
 # --------------------------------------------------------------------------- #
 # 四域采集
 # --------------------------------------------------------------------------- #
@@ -629,9 +661,12 @@ def _collect_yield(report_kind: str, yield_store: YieldSpreadStore,
 
 def _collect_macro(report_kind: str, macro_store: ViewStore | None,
                    macro_series: Sequence[str], curr_start: date,
-                   cutoff: datetime
+                   cutoff: datetime, *,
+                   step_rate_series: Sequence[str] = (),
+                   combined_jan_feb_series: Sequence[str] = ()
                    ) -> tuple[dict[str, Any], list[dict[str, str]], list[dict[str, str]]]:
-    if not macro_series:
+    active_combined = tuple(combined_jan_feb_series) if curr_start.month == 2 else ()
+    if not macro_series and not step_rate_series and not active_combined:
         return {"status": "ok", "series_ids": [], "items": {}}, [], []
     report = MonthlyReport(macro_store)
     items: dict[str, Any] = {}
@@ -683,17 +718,111 @@ def _collect_macro(report_kind: str, macro_store: ViewStore | None,
                     "macro", sid, code,
                     f"{sid} 在 {curr_start.isoformat()} 的状态为 {mv.state}，不取值不补零",
                 ))
+
+    step_items: dict[str, Any] = {}
+    for sid in step_rate_series:
+        try:
+            sv = report.get_step_rate(sid, curr_start, as_of=cutoff)
+        except MonthlyError as exc:
+            err_state = ("ambiguous" if exc.code == "AVAILABLE_AT_AMBIGUOUS"
+                         else "invalid")
+            step_items[sid] = {
+                "series_id": sid, "month": curr_start.isoformat(),
+                "as_of": cutoff.isoformat(), "state": err_state, "value": None,
+                "effective_date": None, "release_id": None, "available_at": None,
+                "selection_basis": exc.message,
+            }
+            if classify_domain_issue(report_kind, "macro", exc.code) == "advisory":
+                advisories.append(_blocker(
+                    "macro", sid, exc.code,
+                    _advisory_detail_macro_step_rate(err_state, sid, curr_start, None),
+                ))
+            else:
+                blockers.append(_blocker("macro", sid, exc.code, exc.message))
+            continue
+        entry = sv.to_json()
+        entry["value"] = _finite_or_none(entry.get("value"))
+        step_items[sid] = entry
+        is_valid = (sv.state == STATE_VALUE and isinstance(sv.value, (int, float))
+                    and not isinstance(sv.value, bool) and math.isfinite(sv.value))
+        if not is_valid:
+            if sv.state == STATE_VALUE:
+                code = CODE_MACRO_OBSERVATION_INVALID
+            else:
+                code = _MACRO_BLOCKER_CODES.get(sv.state, CODE_MACRO_OBSERVATION_INVALID)
+            if classify_domain_issue(report_kind, "macro", code) == "advisory":
+                advisories.append(_blocker(
+                    "macro", sid, code,
+                    _advisory_detail_macro_step_rate(sv.state, sid, curr_start, sv.effective_date),
+                ))
+            else:
+                blockers.append(_blocker(
+                    "macro", sid, code,
+                    f"{sid} 在 {curr_start.isoformat()} 的 E 频阶梯值非法，不取值不补零",
+                ))
+
+    combined_items: dict[str, Any] = {}
+    comb_start = date(curr_start.year, 1, 1)
+    comb_end = month_window(curr_start).period_end
+    for sid in active_combined:
+        try:
+            cv = report.get_jan_feb_combined(sid, curr_start, as_of=cutoff)
+        except MonthlyError as exc:
+            err_state = ("ambiguous" if exc.code == "AVAILABLE_AT_AMBIGUOUS"
+                         else "invalid")
+            combined_items[sid] = {
+                "series_id": sid, "month": curr_start.isoformat(),
+                "period_start": comb_start.isoformat(), "period_end": comb_end.isoformat(),
+                "period_label": COMBINED_PERIOD_LABEL, "is_combined_period": True,
+                "as_of": cutoff.isoformat(), "state": err_state, "value": None,
+                "release_id": None, "available_at": None, "selection_basis": exc.message,
+            }
+            if classify_domain_issue(report_kind, "macro", exc.code) == "advisory":
+                advisories.append(_blocker(
+                    "macro", sid, exc.code,
+                    _advisory_detail_macro_combined(err_state, sid, comb_start, comb_end),
+                ))
+            else:
+                blockers.append(_blocker("macro", sid, exc.code, exc.message))
+            continue
+        entry = cv.to_json()
+        entry["value"] = _finite_or_none(entry.get("value"))
+        combined_items[sid] = entry
+        is_valid = (cv.state == STATE_VALUE and isinstance(cv.value, (int, float))
+                    and not isinstance(cv.value, bool) and math.isfinite(cv.value))
+        if not is_valid:
+            if cv.state == STATE_VALUE:
+                code = CODE_MACRO_OBSERVATION_INVALID
+            else:
+                code = _MACRO_BLOCKER_CODES.get(cv.state, CODE_MACRO_OBSERVATION_INVALID)
+            if classify_domain_issue(report_kind, "macro", code) == "advisory":
+                advisories.append(_blocker(
+                    "macro", sid, code,
+                    _advisory_detail_macro_combined(cv.state, sid, comb_start, comb_end),
+                ))
+            else:
+                blockers.append(_blocker(
+                    "macro", sid, code,
+                    f"{sid} 的 1–2 月合并期值非法，不取值不补零",
+                ))
+
     if blockers:
         status = STATUS_BLOCKED
     elif advisories:
         status = STATUS_ADVISORY
     else:
         status = "ok"
-    section = {
+    section: dict[str, Any] = {
         "status": status,
         "series_ids": list(macro_series),
         "items": items,
     }
+    if step_rate_series:
+        section["step_rates"] = {"series_ids": list(step_rate_series), "items": step_items}
+    if active_combined:
+        section["jan_feb_combined"] = {
+            "series_ids": list(active_combined), "items": combined_items,
+        }
     return section, blockers, advisories
 
 
@@ -798,12 +927,29 @@ def _validate_month(value: Any, code: str, label: str) -> date:
     return value
 
 
+def _validate_series_group(raw: Sequence[str] | None, label: str) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, (str, bytes, bytearray)) or not isinstance(raw, Sequence):
+        raise ViewError(CODE_SPEC_INVALID, f"{label} 必须为字符串序列（不得传裸字符串）")
+    out: list[str] = []
+    for sid in raw:
+        if not isinstance(sid, str) or not sid.strip() or sid != sid.strip():
+            raise ViewError(CODE_SPEC_INVALID, f"{label} 含非法序列 {sid!r}")
+        if sid not in out:
+            out.append(sid)
+    return tuple(out)
+
+
 def _validate_specs(fx_series: Sequence[str], safe_specs: Sequence[SafeMetricSpec],
                     macro_series: Sequence[str], macro_store: object,
                     *, validate_safe: bool = True,
                     validate_macro: bool = True,
-                    require_customer_conversion: bool = False) -> tuple[
-                        tuple[str, ...], tuple[SafeMetricSpec, ...], tuple[str, ...]]:
+                    require_customer_conversion: bool = False,
+                    macro_step_rate_series: Sequence[str] | None = (),
+                    macro_combined_jan_feb_series: Sequence[str] | None = ()
+                    ) -> tuple[tuple[str, ...], tuple[SafeMetricSpec, ...], tuple[str, ...],
+                               tuple[str, ...], tuple[str, ...]]:
     from src.domains.rmb_fx.fx_monthly import RULES
 
     fx_list: list[str] = []
@@ -854,10 +1000,26 @@ def _validate_specs(fx_series: Sequence[str], safe_specs: Sequence[SafeMetricSpe
             raise ViewError(CODE_SPEC_INVALID, f"macro_series 含非法序列 {sid!r}")
         if sid not in macro_list:
             macro_list.append(sid)
-    if validate_macro and macro_list and macro_store is None:
-        raise ViewError(CODE_SPEC_INVALID, "macro_series 非空时必须提供 macro_store")
+    step_list: tuple[str, ...] = ()
+    combined_list: tuple[str, ...] = ()
+    if validate_macro:
+        step_list = _validate_series_group(
+            macro_step_rate_series, "macro_step_rate_series")
+        combined_list = _validate_series_group(
+            macro_combined_jan_feb_series, "macro_combined_jan_feb_series")
+        for left, right in ((set(macro_list), set(step_list)),
+                            (set(macro_list), set(combined_list)),
+                            (set(step_list), set(combined_list))):
+            overlap = left & right
+            if overlap:
+                raise ViewError(
+                    CODE_SPEC_INVALID,
+                    f"宏观序列配置跨组重复：{sorted(overlap)}",
+                )
+        if (macro_list or step_list or combined_list) and macro_store is None:
+            raise ViewError(CODE_SPEC_INVALID, "宏观序列非空时必须提供 macro_store")
 
-    return tuple(fx_list), tuple(specs), tuple(macro_list)
+    return (tuple(fx_list), tuple(specs), tuple(macro_list), step_list, combined_list)
 
 
 def _sections_payload(fx_section: dict[str, Any], safe_section: dict[str, Any],
@@ -889,6 +1051,8 @@ def build_report_snapshot(
     safe_specs: Sequence[SafeMetricSpec] = DEFAULT_SAFE_SPECS,
     yield_spec: YieldSpreadSpec = DEFAULT_YIELD_SPEC,
     macro_series: Sequence[str] = (),
+    macro_step_rate_series: Sequence[str] = (),
+    macro_combined_jan_feb_series: Sequence[str] = (),
     policy_events: PolicyEventsManifest | None = None,
     strict: bool = False,
 ) -> BuiltSnapshot:
@@ -948,11 +1112,13 @@ def build_report_snapshot(
     if need_safe and safe_store is None:
         raise ViewError(CODE_SPEC_INVALID, "official 必须提供 SafeStore 实例")
 
-    fx_list, specs, macro_list = _validate_specs(
+    fx_list, specs, macro_list, step_rate_list, combined_list = _validate_specs(
         fx_series, safe_specs, macro_series, macro_store,
         validate_safe=need_safe,
         validate_macro=need_macro,
         require_customer_conversion=policy.require_customer_conversion,
+        macro_step_rate_series=macro_step_rate_series,
+        macro_combined_jan_feb_series=macro_combined_jan_feb_series,
     )
 
     validated_policy: PolicyEventsManifest | None = None
@@ -1018,11 +1184,12 @@ def build_report_snapshot(
 
     if need_macro:
         macro_section, macro_blockers, macro_advisories = _collect_macro(
-            report_kind, macro_store, macro_list, curr_start, cutoff
+            report_kind, macro_store, macro_list, curr_start, cutoff,
+            step_rate_series=step_rate_list, combined_jan_feb_series=combined_list,
         )
         blockers.extend(macro_blockers)
         advisories.extend(macro_advisories)
-        if macro_list:
+        if macro_list or step_rate_list or (combined_list and curr_start.month == 2):
             stores.append(macro_store)
     else:
         macro_section = {"status": STATUS_SKIPPED, "series_ids": [], "items": {}}
@@ -1273,6 +1440,94 @@ def _assert_inside(path: Path, resolved_dir: Path, label: str) -> Path:
     return path
 
 
+def _verify_macro_special_sections(payload: dict[str, Any],
+                                   pointer: dict[str, Any]) -> None:
+    """校验可选 macro 特例段（step_rates / jan_feb_combined）；缺省不启用。"""
+    sections = payload.get("sections")
+    if not isinstance(sections, dict):
+        return
+    macro = sections.get("macro")
+    if not isinstance(macro, dict):
+        return
+    has_step = "step_rates" in macro
+    has_comb = "jan_feb_combined" in macro
+    if not has_step and not has_comb:
+        return
+    if pointer.get("report_kind") != KIND_OFFICIAL:
+        raise ViewError(CODE_SNAPSHOT_INVALID, "flash 快照不得包含宏观特例段")
+    report_month = pointer.get("report_month")
+    regular = macro.get("series_ids")
+    if not isinstance(regular, list):
+        raise ViewError(CODE_SNAPSHOT_INVALID, "sections.macro.series_ids 必须为列表")
+    regular_set = set(regular)
+    try:
+        rm = date.fromisoformat(report_month)
+    except (TypeError, ValueError) as exc:
+        raise ViewError(CODE_SNAPSHOT_INVALID, "pointer.report_month 非法") from exc
+    if has_comb and rm.month != 2:
+        raise ViewError(CODE_SNAPSHOT_INVALID, "非 2 月快照不得包含 jan_feb_combined")
+    allowed_states = {STATE_VALUE, STATE_MISSING, STATE_WITHDRAWN,
+                      STATE_SUPPRESSED, "ambiguous", "invalid"}
+    groups: dict[str, set[str]] = {}
+    for name in ("step_rates", "jan_feb_combined"):
+        if name not in macro:
+            continue
+        block = macro.get(name)
+        if not isinstance(block, dict) or not isinstance(block.get("series_ids"), list) \
+                or not isinstance(block.get("items"), dict):
+            raise ViewError(CODE_SNAPSHOT_INVALID, f"sections.macro.{name} 结构非法")
+        sids = block["series_ids"]
+        if not sids or any(not isinstance(s, str) or not s.strip() or s != s.strip()
+                           for s in sids) or len(set(sids)) != len(sids):
+            raise ViewError(CODE_SNAPSHOT_INVALID, f"sections.macro.{name}.series_ids 非法")
+        items = block["items"]
+        if set(items) != set(sids):
+            raise ViewError(CODE_SNAPSHOT_INVALID, f"sections.macro.{name}.items 与 series_ids 不一致")
+        overlap = regular_set & set(sids)
+        if overlap:
+            raise ViewError(CODE_SNAPSHOT_INVALID, f"宏观序列跨组重复：{sorted(overlap)}")
+        groups[name] = set(sids)
+        for sid in sids:
+            item = items.get(sid)
+            if not isinstance(item, dict):
+                raise ViewError(CODE_SNAPSHOT_INVALID, f"{name}.{sid} 必须为对象")
+            if item.get("series_id") != sid or item.get("month") != report_month:
+                raise ViewError(CODE_SNAPSHOT_INVALID, f"{name}.{sid} 身份或月份不一致")
+            state = item.get("state")
+            if state not in allowed_states:
+                raise ViewError(CODE_SNAPSHOT_INVALID, f"{name}.{sid}.state 非法")
+            value = item.get("value")
+            if state == STATE_VALUE:
+                if (not isinstance(value, (int, float)) or isinstance(value, bool)
+                        or not math.isfinite(value)):
+                    raise ViewError(CODE_SNAPSHOT_INVALID, f"{name}.{sid}.value 必须为有限实数")
+            elif value is not None:
+                raise ViewError(CODE_SNAPSHOT_INVALID, f"{name}.{sid}.value 应为 null")
+            if name == "step_rates":
+                eff = item.get("effective_date")
+                if eff is not None:
+                    try:
+                        date.fromisoformat(eff)
+                    except (TypeError, ValueError) as exc:
+                        raise ViewError(CODE_SNAPSHOT_INVALID,
+                                        f"step_rates.{sid}.effective_date 非法") from exc
+                if state == STATE_VALUE and eff is None:
+                    raise ViewError(CODE_SNAPSHOT_INVALID,
+                                    f"step_rates.{sid} state=value 缺 effective_date")
+            else:
+                comb_start = date(rm.year, 1, 1)
+                comb_end = month_window(date(rm.year, 2, 1)).period_end
+                if (item.get("period_label") != COMBINED_PERIOD_LABEL
+                        or item.get("is_combined_period") is not True
+                        or item.get("period_start") != comb_start.isoformat()
+                        or item.get("period_end") != comb_end.isoformat()):
+                    raise ViewError(CODE_SNAPSHOT_INVALID,
+                                    f"jan_feb_combined.{sid} 期间标注/区间非法")
+    if "step_rates" in groups and "jan_feb_combined" in groups \
+            and groups["step_rates"] & groups["jan_feb_combined"]:
+        raise ViewError(CODE_SNAPSHOT_INVALID, "step_rates 与 jan_feb_combined 序列重复")
+
+
 def _verify_embedded_policy_events(payload: dict[str, Any],
                                    pointer: dict[str, Any]) -> None:
     sections = payload.get("sections")
@@ -1416,6 +1671,7 @@ def load_report_snapshot(
     if not isinstance(advisories, list):
         raise ViewError(CODE_SNAPSHOT_INVALID, "载荷 advisories 必须为列表")
     _verify_embedded_policy_events(payload, pointer)
+    _verify_macro_special_sections(payload, pointer)
     summary = payload.get("summary")
     if pointer["snapshot_status"] == STATUS_BLOCKED:
         if summary is not None or not blockers:
