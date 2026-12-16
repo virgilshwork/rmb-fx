@@ -753,7 +753,6 @@ def _build_world(root: Path) -> dict:
     safe_store.load([safe_pub.crossborder_manifest.path, safe_pub.conversion_manifest.path])
     return {
         "fx_store": fx_store, "safe_store": safe_store, "fx_pub": fx_pub, "safe_pub": safe_pub,
-        "safe_specs": None,
     }
 
 
@@ -864,3 +863,52 @@ def test_d6b_e2e_verifiable_source_official_v1_byte_for_byte_determinism(tmp_pat
     assert first["rendered"].markdown_bytes == second["rendered"].markdown_bytes
     assert first["rendered"].render_sha256 == second["rendered"].render_sha256
     assert first["written"].manifest_sha256 == second["written"].manifest_sha256
+
+
+# --------------------------------------------------------------------------- #
+# 9. D6b 复审建议 1 防御回归（Task D6c）
+# --------------------------------------------------------------------------- #
+def test_d6c_s1_safe_amount_to_mn_huge_int_overflow_maps_to_value_invalid():
+    ab = _mod("adapter_base")
+    fa = _mod("safe_adapter")
+    for huge in (10 ** 400, -(10 ** 400)):
+        with _expect(ab.CODE_ADAPTER_VALUE_INVALID):
+            fa.safe_amount_to_mn(huge, original_unit="亿元", currency="CNY")
+
+
+def test_d6c_s1_subitem_reconciliation_strips_parent_item():
+    fa = _mod("safe_adapter")
+    rows = [
+        _cb_row("goods", 2500000.0, 2050000.0),
+        _cb_row("services", 320000.0, 410000.0),
+        _cb_row("total", 2820000.0, 2460000.0),
+    ]
+    assert fa.check_safe_subitem_reconciliation(
+        rows, parent_item="  total  ", child_items=("goods", "services"), require_complete=True) is None
+    bad = list(rows[:-1]) + [_cb_row("total", 2820000.5, 2460000.0)]
+    with pytest.raises(Exception) as exc:
+        fa.check_safe_subitem_reconciliation(
+            bad, parent_item="  total  ", child_items=("goods", "services"))
+    assert exc.value.code == "ADAPTER_RECONCILIATION_MISMATCH"
+    with _expect("ADAPTER_VALUE_INVALID"):
+        fa.check_safe_subitem_reconciliation(rows, parent_item="total", child_items=(" total ",))
+
+
+def test_d6c_s1_reconciliation_rejects_non_finite_amounts():
+    fa = _mod("safe_adapter")
+    for bad_value in (float("nan"), float("inf")):
+        cb_rows = [
+            _cb_row("goods", 2500000.0, 2050000.0),
+            _cb_row("services", bad_value, 410000.0),
+            _cb_row("total", 2820000.0, 2460000.0),
+        ]
+        with _expect("ADAPTER_VALUE_INVALID"):
+            fa.check_safe_subitem_reconciliation(
+                cb_rows, child_items=("goods", "services"), require_complete=True)
+        cv_rows = [
+            _cv_row("total", 1450000.0, 1150000.0, scope="customer"),
+            _cv_row("total", bad_value, 296500.0, scope="bank_self"),
+            _cv_row("total", 1816200.0, 1446500.0, scope="all"),
+        ]
+        with _expect("ADAPTER_VALUE_INVALID"):
+            fa.check_safe_scope_reconciliation(cv_rows, require_complete=True)

@@ -130,7 +130,10 @@ def safe_amount_to_mn(
         except ValueError as exc:
             raise AdapterError(CODE_ADAPTER_VALUE_INVALID, f"SAFE 金额不是数值: {amount!r}") from exc
     elif isinstance(amount, (int, float)):
-        number = float(amount)
+        try:
+            number = float(amount)
+        except OverflowError as exc:
+            raise AdapterError(CODE_ADAPTER_VALUE_INVALID, f"SAFE 金额超出浮点范围: {amount!r}") from exc
     else:
         raise AdapterError(CODE_ADAPTER_VALUE_INVALID, f"SAFE 金额类型非法: {type(amount).__name__}")
     if not math.isfinite(number) or number < 0:
@@ -483,6 +486,18 @@ def _table_kind(rows: Sequence[Any], *, allow_crossborder: bool) -> str:
     raise AdapterError(CODE_ADAPTER_VALUE_INVALID, "rows 必须同属一张 SAFE 表且类型合法")
 
 
+def _as_finite_float(value: object, *, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise AdapterError(CODE_ADAPTER_VALUE_INVALID, f"{label} 金额非法: {value!r}")
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise AdapterError(CODE_ADAPTER_VALUE_INVALID, f"{label} 金额超出浮点范围: {value!r}") from exc
+    if not math.isfinite(number):
+        raise AdapterError(CODE_ADAPTER_VALUE_INVALID, f"{label} 金额必须为有限实数: {value!r}")
+    return number
+
+
 def check_safe_subitem_reconciliation(
     rows: Sequence[SafeCrossborderMonthly] | Sequence[SafeFxConversionMonthly],
     *,
@@ -497,6 +512,7 @@ def check_safe_subitem_reconciliation(
     kind = _table_kind(rows, allow_crossborder=True)
     if not isinstance(parent_item, str) or not parent_item.strip():
         raise AdapterError(CODE_ADAPTER_VALUE_INVALID, "parent_item 必须为非空字符串")
+    parent_item = parent_item.strip()
     if not _is_nonempty_sequence(child_items):
         raise AdapterError(CODE_ADAPTER_VALUE_INVALID, "child_items 必须为非空字符串序列")
     children: list[str] = []
@@ -542,10 +558,14 @@ def check_safe_subitem_reconciliation(
         for _label, attr in columns:
             parent_val = getattr(parent_row, attr)
             child_vals = [getattr(bucket[name], attr) for name in children]
-            if parent_val is None or any(v is None for v in child_vals):
-                raise AdapterError(CODE_ADAPTER_VALUE_INVALID, f"reported 行金额缺失 group={group_key} col={attr}")
-            total = sum(float(v) for v in child_vals)
-            diff = abs(total - float(parent_val))
+            parent_num = _as_finite_float(parent_val, label=f"{attr} parent")
+            child_nums = [_as_finite_float(v, label=f"{attr} child") for v in child_vals]
+            total = sum(child_nums)
+            if not math.isfinite(total):
+                raise AdapterError(CODE_ADAPTER_VALUE_INVALID, f"{attr} 分项合计非有限 group={group_key}")
+            diff = abs(total - parent_num)
+            if not math.isfinite(diff):
+                raise AdapterError(CODE_ADAPTER_VALUE_INVALID, f"{attr} 分项差值非有限 group={group_key}")
             if diff > tol:
                 raise AdapterError(
                     CODE_ADAPTER_RECONCILIATION_MISMATCH,
@@ -594,10 +614,17 @@ def check_safe_scope_reconciliation(
         all_row = bucket[Scope.ALL]
         for attr in ("settlement_mn", "sale_mn"):
             values = (getattr(customer, attr), getattr(bank_self, attr), getattr(all_row, attr))
-            if any(value is None for value in values):
-                raise AdapterError(CODE_ADAPTER_VALUE_INVALID, f"reported 三口径金额缺失 group={group_key} col={attr}")
-            total = float(values[0]) + float(values[1])
-            diff = abs(total - float(values[2]))
+            nums = [
+                _as_finite_float(values[0], label=f"{attr} customer"),
+                _as_finite_float(values[1], label=f"{attr} bank_self"),
+                _as_finite_float(values[2], label=f"{attr} all"),
+            ]
+            total = nums[0] + nums[1]
+            if not math.isfinite(total):
+                raise AdapterError(CODE_ADAPTER_VALUE_INVALID, f"{attr} 三口径合计非有限 group={group_key}")
+            diff = abs(total - nums[2])
+            if not math.isfinite(diff):
+                raise AdapterError(CODE_ADAPTER_VALUE_INVALID, f"{attr} 三口径差值非有限 group={group_key}")
             if diff > tol:
                 raise AdapterError(
                     CODE_ADAPTER_RECONCILIATION_MISMATCH,

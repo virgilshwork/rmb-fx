@@ -47,9 +47,9 @@
 | **只读分析 / 选版层** | 只读派生 | `view.py`、`fx_monthly.py`、`safe_view.py`、`yield_spread.py`、`monthly.py`、`versioning.py` | 严格只读已发布批次；不写 Canonical；同刻异载荷一律 Fail-Closed；`versioning.py` 为**共享选版内核（纯内存实现，不做任何持久化读写）** |
 | **独立报告与离线渲染层** | 冻结与出稿 | `policy_events.py`、`report_snapshot.py`、`renderer.py` | 只消费冻结快照与冻结人工事件清单；不联网、不重选版、不写 Canonical、不修改源快照 |
 
-**Phase 1b 离线解析适配器（纯离线，不含外网抓取）**：`adapter_base.py`、`fx_adapter.py`、`safe_adapter.py` —— Canonical 发布前置离线解析适配器：纯离线读取本地归档文件，经既有 `gates` / `parquet_batch` 发布标准 Parquet 批次，不发起任何外网 I/O。
+**Phase 1b 离线解析适配器（纯离线，不含外网抓取）**：`adapter_base.py`、`fx_adapter.py`、`safe_adapter.py`、`macro_adapter.py` —— Canonical 发布前置离线解析适配器：纯离线读取本地归档文件，经既有 `gates` / `parquet_batch` 发布标准 Parquet 批次，不发起任何外网 I/O。
 
-模块级用途与出处（17 个文件，含 Phase 1b 纯离线归档解析适配器 3 个）见附录 A「模块路径」类别。
+模块级用途与出处（18 个文件，含 Phase 1b 纯离线归档解析适配器 4 个）见附录 A「模块路径」类别。
 
 ### 2.2.1 四组落盘物理路径模板
 
@@ -67,7 +67,7 @@
 - 报告/渲染层可依赖只读层与契约；**只读层不得导入报告层**。
 - `policy_events.py` 只依赖标准库与 `contracts.Layer`，不导入 `report_snapshot` / `duckdb` / 任何 Store。
 - `renderer.py` 只做「读快照 → 出文本」，其入参白名单见第 7 章。
-- `adapter_base.py`、`fx_adapter.py` 与 `safe_adapter.py` 只依赖标准库与 Canonical 发布 / 只读口径契约，不导入报告层或渲染层，不执行任何外网 I/O。
+- `adapter_base.py`、`fx_adapter.py`、`safe_adapter.py` 与 `macro_adapter.py` 只依赖标准库与 Canonical 发布 / 只读口径契约，不导入报告层或渲染层，不执行任何外网 I/O。
 
 ---
 
@@ -256,11 +256,12 @@
 4. **只读 DuckDB 视图**：与外部工作区的只读对接（不写 Canonical）；
 5. **生产运维审批**：生产目录、镜像、定时调度与对外发送。
 
-### 8.3.1 Phase 1b 离线解析适配器进展（Task D6a–D6b，纯离线）
+### 8.3.1 Phase 1b 离线解析适配器进展（Task D6a–D6c，纯离线）
 
 - D6a 已落地 `adapter_base.py`（`read_raw_artifact`、`build_release_from_artifact`、`compute_content_signature`、`dedup_decision`）与 `fx_adapter.py`（`parse_cfets_index_announcement`、`parse_fx_bilateral_archive`、`parse_trading_calendar_archive`、`publish_fx_archive_batches`），均为纯离线归档解析（无外网抓取、无第三方依赖、经既有 `gates` / `parquet_batch` 校验发布）。
 - D6b 已落地 `safe_adapter.py`（`safe_amount_to_mn`、`parse_safe_crossborder_archive`、`parse_safe_conversion_archive`、`check_safe_subitem_reconciliation`、`check_safe_scope_reconciliation`、`publish_safe_archive_batches`）与 `adapter_base.py` 新增 `CODE_ADAPTER_RECONCILIATION_MISMATCH`：SAFE 涉外收付款 / 银行结售汇纯离线归档解析、受控单位换算、分项总分与三口径硬勾稽及标准 Parquet 批次发布。
-- 仍**未授权**：外网抓取 / 重试 / 调度、宏观与 10Y 利差适配器（D6c）、同刻在岸 / 离岸价差（D6d）、生产目录写入、镜像构建与定时任务。
+- D6c 已落地 `macro_adapter.py`（`parse_macro_series_archive`、`parse_macro_observation_archive`、`parse_yield_daily_archive`、`parse_yield_calendar_archive`、`publish_macro_archive_batches`），复用 `adapter_base.py` 既有 14 个受控错码：宏观序列元数据 / 宏观观测（M/Q/E/D 与 1–2 月合并期）/ 中美 10Y 日频收益率（严格三等式、仅接受 pct 恒等别名、不静默换算）与债市交易日历纯离线归档解析及标准 Parquet 批次发布。
+- 仍**未授权**：外网抓取 / 重试 / 调度、同刻在岸 / 离岸价差（D6d）、生产目录写入、镜像构建与定时任务。
 
 ---
 
@@ -578,13 +579,23 @@
 | 公式与门禁 | §8 | `def parse_trading_calendar_archive` | 交易日历离线归档解析（CSV/JSON、覆盖窗与 `require_verifiable` 占位拦截） | `src/domains/rmb_fx/fx_adapter.py:673` |
 | 公式与门禁 | §8 | `def publish_fx_archive_batches` | 串联 `publish_parquet_batch` 依次原子发布 `core.release`、`ref.trading_calendar`、`fx.price_month_end` | `src/domains/rmb_fx/fx_adapter.py:746` |
 | 模块路径 | §2 | `src/domains/rmb_fx/safe_adapter.py` | SAFE 涉外收付款与银行结售汇纯离线归档解析、受控单位换算、分项/口径硬勾稽及标准 Parquet 批次发布 | `src/domains/rmb_fx/safe_adapter.py:1` |
-| 对象与字段 | §3 | `PublishedSafeBatches`（5 字段） | `release_manifest`、`crossborder_manifest`、`conversion_manifest`、`batch_dirs`、`out_dir` | `src/domains/rmb_fx/safe_adapter.py:613-620` |
+| 对象与字段 | §3 | `PublishedSafeBatches`（5 字段） | `release_manifest`、`crossborder_manifest`、`conversion_manifest`、`batch_dirs`、`out_dir` | `src/domains/rmb_fx/safe_adapter.py:640-647` |
 | 枚举与常量 | §4 | `SAFE_UNIT_FACTORS` | SAFE 受控原始单位换算表（`MappingProxyType`，亿元/亿美元/百万元/百万美元 14 别名 → 百万单位） | `src/domains/rmb_fx/safe_adapter.py:56` |
 | 枚举与常量 | §3 | `ALLOWED_CROSSBORDER_SCOPES` | `customer`、`bank_self`、`all`（涉外收付款受控口径集合，与 `Scope` 对齐） | `src/domains/rmb_fx/safe_adapter.py:73` |
 | 错码 | §7 | `CODE_ADAPTER_RECONCILIATION_MISMATCH` | `ADAPTER_RECONCILIATION_MISMATCH`（受控错码常量） | `src/domains/rmb_fx/adapter_base.py:45` |
 | 公式与门禁 | §8 | `def safe_amount_to_mn` | SAFE 原始单位受控换算至百万单位（币种一致性、非负有限性、`-0.0` 归零与 `conversion_basis` 留痕） | `src/domains/rmb_fx/safe_adapter.py:108` |
-| 公式与门禁 | §8 | `def parse_safe_crossborder_archive` | SAFE 涉外收付款离线归档解析（CSV 物理行号/JSON 逐条必填键、不落盘净额、经 `gates.check_safe_crossborder_row` 复核） | `src/domains/rmb_fx/safe_adapter.py:319` |
-| 公式与门禁 | §8 | `def parse_safe_conversion_archive` | SAFE 银行结售汇离线归档解析（`Scope` 枚举映射、双金额状态一致性、经 `gates.check_safe_conversion_row` 复核） | `src/domains/rmb_fx/safe_adapter.py:389` |
-| 公式与门禁 | §8 | `def check_safe_subitem_reconciliation` | SAFE 分项总分硬勾稽（按 `(period_month, scope, currency)` 分组；齐备全 `reported` 硬校验，缺项默认跳过、`require_complete=True` 阻断） | `src/domains/rmb_fx/safe_adapter.py:486` |
-| 公式与门禁 | §8 | `def check_safe_scope_reconciliation` | SAFE 银行结售汇三口径加总硬勾稽（`customer + bank_self == all` 双列校验；缺口径默认跳过、`require_complete=True` 阻断） | `src/domains/rmb_fx/safe_adapter.py:557` |
-| 公式与门禁 | §8 | `def publish_safe_archive_batches` | 串联 `publish_parquet_batch` 发布 `core.release` 及非空 `safe.crossborder_monthly` / `safe.fx_conversion_monthly` 批次 | `src/domains/rmb_fx/safe_adapter.py:623` |
+| 公式与门禁 | §8 | `def parse_safe_crossborder_archive` | SAFE 涉外收付款离线归档解析（CSV 物理行号/JSON 逐条必填键、不落盘净额、经 `gates.check_safe_crossborder_row` 复核） | `src/domains/rmb_fx/safe_adapter.py:322` |
+| 公式与门禁 | §8 | `def parse_safe_conversion_archive` | SAFE 银行结售汇离线归档解析（`Scope` 枚举映射、双金额状态一致性、经 `gates.check_safe_conversion_row` 复核） | `src/domains/rmb_fx/safe_adapter.py:392` |
+| 公式与门禁 | §8 | `def check_safe_subitem_reconciliation` | SAFE 分项总分硬勾稽（按 `(period_month, scope, currency)` 分组；齐备全 `reported` 硬校验，缺项默认跳过、`require_complete=True` 阻断） | `src/domains/rmb_fx/safe_adapter.py:501` |
+| 公式与门禁 | §8 | `def check_safe_scope_reconciliation` | SAFE 银行结售汇三口径加总硬勾稽（`customer + bank_self == all` 双列校验；缺口径默认跳过、`require_complete=True` 阻断） | `src/domains/rmb_fx/safe_adapter.py:577` |
+| 公式与门禁 | §8 | `def publish_safe_archive_batches` | 串联 `publish_parquet_batch` 发布 `core.release` 及非空 `safe.crossborder_monthly` / `safe.fx_conversion_monthly` 批次 | `src/domains/rmb_fx/safe_adapter.py:650` |
+| 模块路径 | §2 | `src/domains/rmb_fx/macro_adapter.py` | 宏观序列元数据、宏观观测、中美 10Y 日频收益率与债市交易日历纯离线归档解析及标准 Parquet 批次发布 | `src/domains/rmb_fx/macro_adapter.py:1` |
+| 对象与字段 | §3 | `PublishedMacroBatches`（6 字段） | `release_manifest`、`series_manifest`、`calendar_manifest`、`observation_manifest`、`batch_dirs`、`out_dir` | `src/domains/rmb_fx/macro_adapter.py:595-603` |
+| 枚举与常量 | §3 | `DEFAULT_YIELD_SERIES` | `yield.cn_10y`、`yield.us_10y`（中美 10Y 收益率默认序列白名单） | `src/domains/rmb_fx/macro_adapter.py:59` |
+| 枚举与常量 | §4 | `YIELD_PCT_UNIT_ALIASES` | `pct`、`%`、`percent`、`percentage`（收益率纯百分数恒等别名，拒绝 `bp` 与小数静默换算） | `src/domains/rmb_fx/macro_adapter.py:61` |
+| 枚举与常量 | §4 | `MACRO_UNIT_ALIASES` | 宏观观测受控恒等单位映射表（`MappingProxyType`，仅同名映射到 `Unit`，不做数量级换算） | `src/domains/rmb_fx/macro_adapter.py:68` |
+| 公式与门禁 | §8 | `def parse_macro_series_archive` | `macro.series` 元数据离线归档解析（CSV/JSON、四枚举校验、经 `gates.check_macro_series_row` 复核） | `src/domains/rmb_fx/macro_adapter.py:274` |
+| 公式与门禁 | §8 | `def parse_macro_observation_archive` | `macro.observation` 离线归档解析（支持 `M`/`Q`/`E`/`D` 与 1–2 月合并期、频率×期间对齐、不落派生列、经 `gates.check_macro_observation_row` 复核） | `src/domains/rmb_fx/macro_adapter.py:369` |
+| 公式与门禁 | §8 | `def parse_yield_daily_archive` | 中美 10Y 国债日频收益率离线归档解析（严格三等式 `period_start == period_end == observation_date`、仅接受 `YIELD_PCT_UNIT_ALIASES` 不静默换算、不落利差列） | `src/domains/rmb_fx/macro_adapter.py:466` |
+| 公式与门禁 | §8 | `def parse_yield_calendar_archive` | 债市交易日历离线归档解析（CSV/JSON、覆盖窗校验、`require_verifiable` 占位拦截、经 `gates.check_calendar_row` 复核） | `src/domains/rmb_fx/macro_adapter.py:543` |
+| 公式与门禁 | §8 | `def publish_macro_archive_batches` | 串联 `publish_parquet_batch` 按 `core.release` → `macro.series` → `ref.trading_calendar` → `macro.observation` 顺序发布标准 Parquet 批次 | `src/domains/rmb_fx/macro_adapter.py:610` |
