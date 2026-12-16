@@ -140,3 +140,14 @@ tests/test_rmb_fx_workspace_views.py
 - 待回填：PR 编号/URL、impl+report head SHA、Actions run 编号与 `test` job 结果（预期 `400 passed` / `425 passed`）。
 - 评审：待 `agy` 独立评审给出 `PASS`。
 - 合并：待用户明确授权后以 **merge commit** 合并（禁止 squash）。
+
+---
+
+## 7. 云端 CI 回填（append-only，2026-12-16）
+
+- **PR**：#21（`feat/rmb-fx-readonly-views-and-rolling-net` → `main`）
+- **提交**：impl `4bb55ed311c2d3900657e7faf625fe78c2709982`；report `1f200592f0a7efd7edcba8068990aa7b2f9fcf9f`（本轮 CI 取证 head）
+- **GitHub Actions run**：`49737618331`（event `pull_request`）→ **completed / success**
+- **job**：`test` — `success`，steps `10 / 10`
+- **日志取证**：`400 passed in 271.93s (0:04:31)`（Run rmb_fx tests）；`425 passed in 251.13s (0:04:11)`（Run full test suite）
+- 本地十一组隔离结果与云端一致；CI 双绿第一段（本地隔离）已在 §3 记录，第二段（Actions 同 SHA）由本节回填。后续仅在本节之后继续 append-only 追加评审/合并记录，不改写正文表格。
