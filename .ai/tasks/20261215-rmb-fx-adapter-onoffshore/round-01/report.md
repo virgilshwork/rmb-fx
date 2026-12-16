@@ -104,7 +104,7 @@
 | AC-11 | 2026-10 e2e 端到端 | PASS | T-12：8 行归档解析→去重→发布→视图：`list_common_instants` 精确 3 点，`spreads_in_window` 精确 `+65.0 / -80.0 / 0.0`，含 10-30 错位对排除；`quote_direction`/`unit`/`formula` 恒定 |
 | AC-12 | 确定性与报告层零干扰 | PASS | T-13：两次重跑 parquet 字节、manifest 字节、价差序列逐字节/逐值一致；AST 确认适配器导入仅 stdlib+域契约无 `report_snapshot`/`renderer`；`RELEASE_GATE_TABLE_V1` 为只读映射且三键与 `official` required/optional 域不变 |
 | AC-13 | RawArtifact 安全与端到端可用 | PASS | T-14：符号链接逃逸 `SYMLINK_ESCAPE`、哈希不符 `RAW_HASH_MISMATCH`、私有绝对路径 URI `RAW_URI_INVALID`；失败时未创建批次目录；合法样例可解析→发布→派生 `+65.0 pips` |
-| AC-14 | 本地隔离全组、规范与 CI | 本地 PASS，CI 待回填 | 十一组全绿（见 §6）；附录 `345`（19/30/40/209/47）`ERRS []` `SUGG 0`；`test_rmb_fx_spec_traceability.py` 零改动 `12 passed`；负向对照 A/B/C/D 见 §3；GitHub Actions 双绿与回填待推送后执行 |
+| AC-14 | 本地隔离全组、规范与 CI | PASS | 十一组全绿（见 §6）；附录 `345`（19/30/40/209/47）`ERRS []` `SUGG 0`；`test_rmb_fx_spec_traceability.py` 零改动 `12 passed`；负向对照 A/B/C/D 见 §3；GitHub Actions run `49708658824`（pull_request，head `ea2838bf`）success：job `test` 10/10，日志 **`381 passed in 209.08s`** / **`406 passed in 210.06s`** |
 
 ### 5.1 待回填
 
@@ -129,3 +129,7 @@ G11: 406 passed in 433.36s (0:07:13)
 ```
 
 （G1–G11 全部 EXIT=0、0 skipped、0 errors；G5 为 `test_rmb_fx_spec_traceability.py` 零改动 12 条。）
+
+### 5.2 回填（append-only，2026-12-16）
+
+- PR #20（`feat/rmb-fx-adapter-onoffshore` → `main`），report 提交 `ea2838bf4c3150c00b78572cb9819d85144ed682`，GitHub Actions run **`49708658824`**（event=pull_request）**success**：job `test` steps 10/10、日志 **`381 passed in 209.08s`** / **`406 passed in 210.06s`**；本地十一组 `7 / 20 / 39 / 71 / 12 / 19 / 19 / 18 / 14 / 381 / 406` 与云端完全一致。
