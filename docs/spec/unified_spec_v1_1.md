@@ -2,7 +2,7 @@
 
 > **本文件是本项目唯一权威实施规范（SSOT）。** 此前分散存在的基础版、宏观扩展版、DuckDB 表设计草案与 v1.0 基线，均以本文件为准；旧文档与旧 DDL 仅作历史参考。
 >
-> 版本：`v1.1`　｜　适用范围：`src/domains/rmb_fx/`　｜　状态：Phase 1a 机制已收官（离线）
+> 版本：`v1.1`　｜　适用范围：`src/domains/rmb_fx/`　｜　状态：Phase 1a + Phase 1b 离线开发已全部收官（D8–D10 仍未授权）
 >
 > 一致性约定：本文所有字段名、枚举、错码、公式、路径均以仓库源码为唯一真相，逐条出处见 **附录 A：源码事实核对表（Code Truth Traceability Matrix）**。
 
@@ -56,9 +56,9 @@
 | 对象 | 路径模板 | 出处 |
 |---|---|---|
 | Canonical Parquet 批次 | `{root}/{dataset}/{batch_id}/` | `parquet_batch.py:512` |
-| `report.snapshot`（含 `correction_notice`） | `{out_dir}/report.snapshot/{report_kind}/{YYYY-MM}/v{N}/` | `report_snapshot.py:1143-1144` |
+| `report.snapshot`（含 `correction_notice`） | `{out_dir}/report.snapshot/{report_kind}/{YYYY-MM}/v{N}/` | `report_snapshot.py:1310-1311` |
 | `report.policy_events` | `{out_dir}/report.policy_events/{YYYY-MM}/policy_events.json` | `policy_events.py:362-364` |
-| `report.render` | `{out_dir}/report.render/{report_kind}/{YYYY-MM}/v{N}/` | `renderer.py:826-828` |
+| `report.render` | `{out_dir}/report.render/{report_kind}/{YYYY-MM}/v{N}/` | `renderer.py:918-921` |
 
 - 版本目录已存在一律拒绝覆盖（报告层不可变）；暂存目录统一前缀 `.staging-`，读侧拒读该前缀。
 - `workspace_views.py` 仅在内存 DuckDB 注册只读 SQL 视图（不写盘），输入只接受显式已发布 Parquet 批次目录/`BatchRef`，拒绝 `.staging-*` 与报告层目录及产物，且不扫描父目录。
@@ -102,6 +102,7 @@
 - 政策事件清单 5 字段清单（`report_month`、`events`、`schema_version`、`object_name`、`manifest_sha256`）与 `PolicyEvent` 7 字段（`event_id`、`economy`、`event_type`、`announced_date`、`effective_date`、`summary`、`raw_source`）见附录 A。
 - `correction_notice` 顶层 15 键 = 14 个公共键（`schema_version`、`object_name`、`report_month`、`report_kind`、`report_version`、`as_of`、`cutoff_source`、`rules_version`、`snapshot_status`、`ready_for_render`、`input_batches`、`blockers`、`advisories`、`summary`）+ `correction`；**无** `base_month` 与 `sections`。
 - `sections` 在 `official` 下含 `fx` / `safe` / `yield_spread` / `macro`，可选 `policy_events`；`flash` 按分级门禁跳过 `macro` 并**拒绝**被注入 `sections.policy_events`（`SNAPSHOT_INVALID`）。
+- `sections.macro` 在 D7b 可选扩展：仅当 `official` 传入非空 `macro_step_rate_series` 时出现 `"step_rates": {"series_ids": [...], "items": {...}}`（E 频两段式阶梯，状态/生效日/原始值）；仅当 `official` 且报告月为 2 月传入非空 `macro_combined_jan_feb_series` 时出现 `"jan_feb_combined"`（`period_label="1–2 月"`、`is_combined_period=True`、精确 01-01~02-28/29）。两者缺省/Flash/非 2 月绝不出现，`summary["macro"]` 仍维持单一常规序列映射，`load_report_snapshot` 对存在段落强校验（`flash` / 非 2 月 / 字段或跨组重叠异常一律 `SNAPSHOT_INVALID`）。
 - 更正通告 `correction` 为 7 键：`target_report_month`、`target_report_kind`、`target_report_version`、`target_manifest_sha256`、`reason_code`、`reason_detail`、`affected_sections`；`reason_code` 取值见 `CORRECTION_REASON_CODES`。
 
 ### 3.3 枚举与常量清单
@@ -134,6 +135,8 @@
 
 ### 4.2 单位与展示
 
+- 1–2 月合并期固定声明常量为 `COMBINED_PERIOD_DISCLAIMER`（`合并累计期，不替代 2 月单月值。`），由离线渲染器第四章 4.2 仅当冻结快照含 `jan_feb_combined` 时输出。
+
 - **入库**：金额统一**百万单位**（`cny_mn` / `usd_mn`），Canonical 只存**原始双金额列**（收入/支出、结汇/售汇），净额与变动一律**下游派生**。
 - **Markdown 展示**：
   - 双边汇率点位 4 位；指数点位 2 位；百分比 2 位带显式符号；勾稽差值 4 位 `pp`；
@@ -144,7 +147,7 @@
 - **FX 表格精确表头（D5 U-2 收口后）**：
   - 表 1.1 双边汇率（9 列）：`序列 | 报价方向 | 取价口径 | 基期点位 | 期末点位 | 原始报价变动率 | 人民币升贬值 | 方向 | 升贬值公式`
   - 表 1.2 汇率指数（6 列）：`序列 | 基期点位 | 期末点位 | 官方公告环比 | 点位重算环比 | 勾稽差值`
-  - `取价口径` 读快照顶层 `summary["fx"][series]["time_basis"]`（由 `sections["fx"]["items"][series]["time_basis"]` 汇总而来，`report_snapshot.py:707-719`）；指数 `time_basis` 恒为 `None`，故不再设该列。
+  - `取价口径` 读快照顶层 `summary["fx"][series]["time_basis"]`（由 `sections["fx"]["items"][series]["time_basis"]` 汇总而来，`report_snapshot.py:834-848`）；指数 `time_basis` 恒为 `None`，故不再设该列。
 - **无墙钟约束**：`report.md` 与 `checklist.json` 不输出 `generated_at` / 渲染时刻；墙钟时刻仅 `pointer.json` 携带（`snapshot_generated_at` 由快照 `pointer.json` 传入 `checklist.json`，不写入 Markdown）。
 
 ---
@@ -171,11 +174,13 @@
 - 只取 `period_start == period_end` 的生效日节点（整月区间行与合并期行天然排除）。
 - **第一段**：按生效日分组，筛 `available_at <= cutoff`，同生效日多载荷判歧义；最新版本 `withdrawn` 则整点剔除该生效日。
 - **第二段**：取 `period_start`（生效日）最大的节点；`suppressed` **保留状态不回退**到更早生效日；`reported` 校验有限后返回 `effective_date`；无节点返回 `STATE_MISSING`。
+- **报告层接入（D7b）**：`official` 的 `macro_step_rate_series` 逐序列调用 `get_step_rate(sid, curr_start, as_of=cutoff)`；`STATE_VALUE` 写入 `step_rates`，`missing/withdrawn/suppressed` 入宏观 `advisories` 不阻断（`suppressed` 保留生效日不回退），`AVAILABLE_AT_AMBIGUOUS` 与非有限值 `Fail-Closed` 入 `blockers` 并清洗为 `None`；`flash` 跳过且不校验。
 
 ### 5.4 1–2 月合并期
 
 - 单月位隔离：`2 月` 单月读取**只**匹配 `[02-01, 02-28/29]`，合并期行绝不进入。
 - 显式读取 `get_jan_feb_combined`：仅接受 2 月入参（否则 `INVALID_COMBINED_MONTH`），精确匹配 `[01-01, 02-28/29]`（平年/闰年自适应），四态均带 `period_label = "1–2 月"` 与 `is_combined_period = True`。
+- **报告层接入（D7b）**：`official` 且 `curr_start.month == 2` 时逐序列调用 `get_jan_feb_combined(sid, curr_start, as_of=cutoff)`；非 2 月或 `flash` 安全跳过不调用、不写入、不报错（同一份配置可全年复用）；缺/撤/屏入 `advisories`，同刻歧义/非有限入 `blockers` 且值清洗为 `None`；仅在真实读取 `macro_store` 时登记其批次输入。
 
 ### 5.5 宏观展示态与上期参考
 
@@ -219,6 +224,7 @@
 | **`correction_notice`** | 目标已冻结快照引用 + `reason_code` + `reason_detail` + `affected_sections` | — | 独立不可变目录；**绝不**修改/覆盖原快照；`allow_build_snapshot = False`（只能经 `build_correction_notice` 构建）；渲染不得伪造 1–4 节数据表 |
 
 归属判定：`classify_domain_issue(report_kind, section, code)` → `blocker` / `advisory`；未列入 `advisories` 白名单的异常码一律 Fail-Closed 归 `blockers`。
+- `build_report_snapshot` 新增两个默认为 `()` 的可选关键字参数 `macro_step_rate_series` 与 `macro_combined_jan_feb_series`：仅在 `official` 启用，序列名须为非空字符串且组内去重保序，三组宏观配置（常规/阶梯/合并期）跨组任何交集、以及非空特例参数缺 `macro_store` 均以 `SPEC_INVALID` 早失败；`flash` 完全不校验不读取。`report_snapshot.py` 错码维持 37 个、`RELEASE_GATE_TABLE_V1` 逐字不变、默认空参数下 16 键/14 键/4 键与字节哈希同基线。
 
 报告层附加约束：
 
@@ -274,7 +280,9 @@
 - D7a 已落地 `SafeStore.rolling_net_3m`（`safe_view.py`，复用既有 `CODE_SAFE_OBSERVATION_*` / `CODE_SAFE_PAIR_INCOMPLETE`，`safe_view.py` 错码维持 15 个）：统一 `as_of` 截面的连续 3 个月滚动净额与均值，跨年自然月窗口，任一月非 `ok` 即阻断且不输出 1–2 月残缺加总。
 - D7a 已落地只读分析视图层 `workspace_views.py`（`WorkspaceViews`、`VIEW_MACRO_OBSERVATIONS="macro_observations"`、`VIEW_RMB_FX_MONTHLY="rmb_fx_monthly"`、`MACRO_OBSERVATIONS_COLUMNS` 26 列、`RMB_FX_MONTHLY_COLUMNS` 31 列、`build_macro_observations`、`query_macro_observations_as_of`、`build_rmb_fx_monthly`）：复用 `ViewError` 并定义 11 个 `CODE_WORKSPACE_*` 顶层常量；`query_macro_observations_as_of` 调用共享内核 `versioning.select_as_of`（同刻异载荷抛 `VERSION_ORDER_UNVERIFIED`、`withdrawn` 保留 `value=None` 绝不复活旧值）；宽视图每月独立或统一 `as_of` 截面求值（默认无前视），`yield_batches=None` 时 `yield_status="omitted"`、`safe_batches=None` 时 `safe_status="omitted"`，不设「净收款减净结汇」列；拒绝 `.staging-*`、报告层目录/产物与父目录自动发现，对源批次零写入。
 - D7a 完成 D6d 复审 3 条 Suggestion 收口：`gates.py` DST 回拨换取价偏移判定（`astimezone(tz)`）、`onoffshore_adapter.py` `OnOffshoreSpreadStore.load` 单次 `load_batch` 读取并原子替换状态与 `registry`、`parquet_batch.py` `REQUIRES_RELEASE` 注释同步为「五类」。
-- 仍**未授权**：外网抓取 / 重试 / 调度、生产目录写入、镜像构建与定时任务；13 个月全量回填与五主线快照/渲染接入留给 D7b。
+- D7b 已完成 **Phase 1b 离线开发全部收官**：`build_report_snapshot` / `renderer.py` 可选接入 E 频阶梯与 1–2 月合并期（默认不启用时逐字节零回归；第四章 4.2 条件渲染「政策利率阶梯（E 频，按生效日）」与「1–2 月合并累计指标」并保留 `checklist["metrics"]` 精确原始值；`correction_notice` 仍不含 1–4 节数据表），`tests/test_rmb_fx_13m_replay.py` 经真实 D6a–D6c 适配器完成 2025-10..2026-10 连续 13 个月回填与五主线总验收。
+- 阶段闭环口径：**D6a–D6d（解析适配器）+ D7a–D7b（只读视图/报告层特例/13 月回填总验收）= Phase 1b 离线开发全部完成**。
+- 仍**未授权**：D8 真实原件实盘校准、D9 外网采集与生产落地、D10 定时调度与生产目录/镜像变更；所有生产动作均须另行立项明确授权。
 
 ---
 
@@ -324,7 +332,7 @@
 | 对象与字段 | §3 | `SCHEMAS["macro.series"]["v1"]`（12 列） | `series_id`:VARCHAR、`label_zh`:VARCHAR、`economy`:VARCHAR、`theme`:VARCHAR、`frequency`:VARCHAR、`measure`:VARCHAR、`unit`:VARCHAR、`seasonal_adjustment`:VARCHAR、`provider`:VARCHAR、`definition`:VARCHAR、`tenor`:VARCHAR、`source_series_code`:VARCHAR | `src/domains/rmb_fx/parquet_batch.py:133-148` |
 | 对象与字段 | §3 | `SCHEMAS["ref.trading_calendar"]["v1"]`（7 列） | `calendar_version`:VARCHAR、`series_id`:VARCHAR、`calendar_date`:DATE、`expected_value`:BOOLEAN、`basis`:VARCHAR、`coverage_start`:DATE、`coverage_end`:DATE | `src/domains/rmb_fx/parquet_batch.py:149-159` |
 | 对象与字段 | §3 | `REQUIRES_RELEASE` | `macro.observation`、`safe.fx_conversion_monthly`、`safe.crossborder_monthly`、`fx.price_month_end`、`fx.price_intraday`（**不含** `macro.series` 与 `ref.trading_calendar`） | `src/domains/rmb_fx/parquet_batch.py:194-202` |
-| 对象与字段 | §3 | `checklist.json`（16 键） | `schema_version`、`object_name`、`report_month`、`report_kind`、`report_version`、`as_of`、`snapshot_generated_at`、`rules_version`、`snapshot_manifest_sha256`、`policy_events_sha256`、`markdown_sha256`、`snapshot_status`、`advisories`、`inputs`、`metrics`、`disclaimer` | `src/domains/rmb_fx/renderer.py:749-766` |
+| 对象与字段 | §3 | `checklist.json`（16 键） | `schema_version`、`object_name`、`report_month`、`report_kind`、`report_version`、`as_of`、`snapshot_generated_at`、`rules_version`、`snapshot_manifest_sha256`、`policy_events_sha256`、`markdown_sha256`、`snapshot_status`、`advisories`、`inputs`、`metrics`、`disclaimer` | `src/domains/rmb_fx/renderer.py:842-859` |
 | 对象与字段 | §3 | `render_manifest.json`（13 键） | `schema_version`、`object_name`、`report_month`、`report_kind`、`report_version`、`as_of`、`snapshot_generated_at`、`rules_version`、`snapshot_manifest_sha256`、`policy_events_sha256`、`markdown_sha256`、`checklist_sha256`、`render_sha256` | `src/domains/rmb_fx/renderer.py:74-79` |
 | 枚举与常量 | §3 | `ALLOWED_REPORT_KINDS` | `flash`、`official`、`correction_notice` | `src/domains/rmb_fx/report_snapshot.py:111` |
 | 枚举与常量 | §3 | `CORRECTION_REASON_CODES` | `DATA_WITHDRAWN`、`DATA_REVISED`、`CALENDAR_CORRECTED`、`METHODOLOGY_CORRECTED`、`ERRATA` | `src/domains/rmb_fx/report_snapshot.py:129-135` |
@@ -442,12 +450,12 @@
 | 公式与门禁 | §6 | `period_label="1–2 月"` | 1–2 月合并期显式读取（`period_label="1–2 月"`） | `src/domains/rmb_fx/monthly.py:450` |
 | 公式与门禁 | §6 | `pending_release` | 展示态与上期参考（仅 `pending_release` 附带 7 键 `prior_reference`） | `src/domains/rmb_fx/monthly.py:626` |
 | 公式与门禁 | §7 | `def classify_domain_issue` | 按固定门禁表判定 blocker / advisory 归属 | `src/domains/rmb_fx/report_snapshot.py:206` |
-| 公式与门禁 | §7 | `def verify_snapshot_inputs` | 上游批次复验（`dataset/batch_id@manifest_sha256`） | `src/domains/rmb_fx/report_snapshot.py:1657` |
-| 公式与门禁 | §7 | `def build_correction_notice` | 不可变更正通告构建（不修改原快照） | `src/domains/rmb_fx/report_snapshot.py:1517` |
+| 公式与门禁 | §7 | `def verify_snapshot_inputs` | 上游批次复验（`dataset/batch_id@manifest_sha256`） | `src/domains/rmb_fx/report_snapshot.py:1913` |
+| 公式与门禁 | §7 | `def build_correction_notice` | 不可变更正通告构建（不修改原快照） | `src/domains/rmb_fx/report_snapshot.py:1773` |
 | 公式与门禁 | §3.1 | `def check_macro_series_row` | `macro.series` 行级门禁（必填非空 + 四枚举） | `src/domains/rmb_fx/gates.py:346` |
-| 公式与门禁 | §7 | `def render_report` | 只读离线渲染入口（拒绝 Store / 非快照入参） | `src/domains/rmb_fx/renderer.py:674` |
-| 公式与门禁 | §7 | `def write_rendered_report` | 渲染产物原子落盘（三文件） | `src/domains/rmb_fx/renderer.py:831` |
-| 公式与门禁 | §7 | `def verify_rendered_report` | 渲染产物防篡改校验（三哈希 + 清单自洽 + 源快照联检） | `src/domains/rmb_fx/renderer.py:946` |
+| 公式与门禁 | §7 | `def render_report` | 只读离线渲染入口（拒绝 Store / 非快照入参） | `src/domains/rmb_fx/renderer.py:767` |
+| 公式与门禁 | §7 | `def write_rendered_report` | 渲染产物原子落盘（三文件） | `src/domains/rmb_fx/renderer.py:924` |
+| 公式与门禁 | §7 | `def verify_rendered_report` | 渲染产物防篡改校验（三哈希 + 清单自洽 + 源快照联检） | `src/domains/rmb_fx/renderer.py:1039` |
 | 公式与门禁 | §7 | `def build_policy_events_manifest` | 政策事件清单构建（确定性排序 + 哈希） | `src/domains/rmb_fx/policy_events.py:206` |
 | 公式与门禁 | §7 | `def write_policy_events_manifest` | 政策事件清单原子落盘（拒绝覆盖） | `src/domains/rmb_fx/policy_events.py:352` |
 | 错码 | §7 | `BATCH_SET_EMPTY` | `BATCH_SET_EMPTY`（字面量抛错） | `src/domains/rmb_fx/fx_monthly.py:165` |
@@ -558,7 +566,7 @@
 | 错码 | §7 | `OBSERVATION_MISSING` | `OBSERVATION_MISSING`（`PpChangeValue.blocker_code` 字典映射） | `src/domains/rmb_fx/monthly.py:581` |
 | 错码 | §7 | `OBSERVATION_WITHDRAWN` | `OBSERVATION_WITHDRAWN`（`PpChangeValue.blocker_code` 字典映射） | `src/domains/rmb_fx/monthly.py:570` |
 | 错码 | §7 | `OBSERVATION_SUPPRESSED` | `OBSERVATION_SUPPRESSED`（`PpChangeValue.blocker_code` 字典映射） | `src/domains/rmb_fx/monthly.py:571` |
-| 对象与字段 | §3 | `snapshot.json`（flash / official）16 顶层键（含 `base_month`） | `schema_version`、`object_name`、`report_month`、`base_month`、`report_kind`、`report_version`、`as_of`、`cutoff_source`、`rules_version`、`snapshot_status`、`ready_for_render`、`input_batches`、`blockers`、`advisories`、`sections`、`summary` | `src/domains/rmb_fx/report_snapshot.py:1041-1059` |
+| 对象与字段 | §3 | `snapshot.json`（flash / official）16 顶层键（含 `base_month`） | `schema_version`、`object_name`、`report_month`、`base_month`、`report_kind`、`report_version`、`as_of`、`cutoff_source`、`rules_version`、`snapshot_status`、`ready_for_render`、`input_batches`、`blockers`、`advisories`、`sections`、`summary` | `src/domains/rmb_fx/report_snapshot.py:1208-1226` |
 | 对象与字段 | §3 | `pointer.json` 14 键 | 见该元组字面量 | `src/domains/rmb_fx/report_snapshot.py:99-103` |
 | 对象与字段 | §3 | `PolicyEvent`（7 字段） | `event_id`、`economy`、`event_type`、`announced_date`、`effective_date`、`summary`、`raw_source` | `src/domains/rmb_fx/policy_events.py:71-83` |
 | 对象与字段 | §3 | `PolicyEventsManifest`（5 字段） | `report_month`、`events`、`schema_version`、`object_name`、`manifest_sha256` | `src/domains/rmb_fx/policy_events.py:99-109` |
@@ -649,3 +657,5 @@
 | 公式与门禁 | §8 | `WorkspaceViews.build_macro_observations` | 只读加载 `macro.observation`/`core.release`/可选 `macro.series` 并注册 26 列 `macro_observations` 视图 | `src/domains/rmb_fx/workspace_views.py:395-569` |
 | 公式与门禁 | §8 | `WorkspaceViews.query_macro_observations_as_of` | 复用 `versioning.select_as_of` 按 `as_of` 选版（撤回不复活、同刻异载荷抛 `VERSION_ORDER_UNVERIFIED`） | `src/domains/rmb_fx/workspace_views.py:571-618` |
 | 公式与门禁 | §8 | `WorkspaceViews.build_rmb_fx_monthly` | 串联 FX/SAFE/YIELD 只读链路注册 31 列 `rmb_fx_monthly` 宽视图（无前视默认截面、同刻冲突 Fail-Closed） | `src/domains/rmb_fx/workspace_views.py:647-725` |
+| 枚举与常量 | §4 | `COMBINED_PERIOD_DISCLAIMER` | `合并累计期，不替代 2 月单月值。` | `src/domains/rmb_fx/renderer.py:83` |
+| 公式与门禁 | §7 | `def build_report_snapshot` | 同截面总装：按固定 v1 分级门禁采集四域及可选 E 频阶梯/1–2 月合并期并冻结快照 | `src/domains/rmb_fx/report_snapshot.py:1037` |
