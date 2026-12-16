@@ -409,9 +409,49 @@ REPORT_OBJECTS: tuple[str, ...] = tuple(
 )
 
 
+PHASE1B_OBJECT_LAYERS: dict[str, Layer] = {
+    "fx.price_intraday": Layer.CANONICAL,
+}
+
+
+@dataclass(frozen=True)
+class FxPriceIntraday:
+    """fx.price_intraday —— 同刻在岸/离岸双边汇率单侧原始报价（不含派生价差）。"""
+
+    series_id: str
+    sampled_at_utc: datetime
+    release_id: str
+    quote_timestamp: datetime
+    quote_timezone: str
+    quote_direction: QuoteDirection
+    value: float | None
+    status: ObservationStatus
+    source_locator: str
+    venue: str | None = None
+
+    layer = Layer.CANONICAL
+    object_name = "fx.price_intraday"
+
+    def business_key(self) -> tuple[str, datetime, str]:
+        return (self.series_id, self.sampled_at_utc, self.release_id)
+
+    def logical_key(self) -> tuple[str, datetime]:
+        return (self.series_id, self.sampled_at_utc)
+
+    def content_signature(self) -> tuple:
+        return (
+            self.value,
+            self.status.value if self.status else None,
+            self.quote_direction.value if self.quote_direction else None,
+            self.quote_timezone,
+            self.venue,
+        )
+
+
 def object_layer(obj: Any) -> Layer:
     """按实例反查所属层；不在契约内的类型直接拒绝。"""
     name = getattr(obj, "object_name", None)
-    if name not in OBJECT_LAYERS:
+    layer = OBJECT_LAYERS.get(name) or PHASE1B_OBJECT_LAYERS.get(name)
+    if layer is None:
         raise ValueError(f"未登记的逻辑对象: {name!r}")
-    return OBJECT_LAYERS[name]
+    return layer

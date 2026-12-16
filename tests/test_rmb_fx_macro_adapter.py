@@ -903,6 +903,39 @@ def _release_ts(ab, contracts, root, name, *, url, available_at, text=None):
         source_timezone="Asia/Shanghai", published_at=available_at, fetched_at=available_at)
 
 
+def _parse_world_series(ab, ma, root):
+    series_text = _series_csv([
+        ("cn_cpi_yoy", "居民消费价格同比", "CN", "price", "M", "yoy_pct", "pct", "NSA", "NBS", "e2e 样式", "", ""),
+        ("cn_pmi", "制造业 PMI", "CN", "activity", "M", "level", "index_pt", "SA", "NBS", "e2e 样式", "", ""),
+        ("cn_ppi_yoy", "工业生产者出厂价格同比", "CN", "price", "M", "yoy_pct", "pct", "NSA", "NBS", "e2e 样式", "", ""),
+        ("cn_m2_yoy", "M2 余额同比", "CN", "money", "M", "yoy_pct", "pct", "NSA", "PBoC", "e2e 样式", "", ""),
+    ])
+    path = _write(root / "archives" / "macro_series.csv", series_text)
+    art = ab.read_raw_artifact(path, raw_uri="archive://rmb-fx/2026-10/e2e/macro_series.csv",
+                               media_type="text/csv")
+    return ma.parse_macro_series_archive(art)
+
+
+def _parse_world_yield_obs(ab, ma, root, name, rows, release_id):
+    lines = ["series_id,observation_date,value,unit,status\n"]
+    for series_id, obs_date, value, status in rows:
+        lines.append(f"{series_id},{obs_date.isoformat()},{value},pct,{status}\n")
+    path = _write(root / "archives" / f"yield_obs_{name}.csv", "".join(lines))
+    art = ab.read_raw_artifact(path, raw_uri=f"archive://rmb-fx/2026-10/e2e/yield_obs_{name}.csv",
+                               media_type="text/csv")
+    return ma.parse_yield_daily_archive(art, release_id=release_id)
+
+
+def _parse_world_macro_obs(ab, ma, root, name, rows, release_id, catalog):
+    lines = ["series_id,period_start,period_end,value,status\n"]
+    for series_id, ps, pe, value, status in rows:
+        lines.append(f"{series_id},{ps.isoformat()},{pe.isoformat()},{value},{status}\n")
+    path = _write(root / "archives" / f"macro_obs_{name}.csv", "".join(lines))
+    art = ab.read_raw_artifact(path, raw_uri=f"archive://rmb-fx/2026-10/e2e/macro_obs_{name}.csv",
+                               media_type="text/csv")
+    return ma.parse_macro_observation_archive(art, release_id=release_id, series_catalog=catalog)
+
+
 def _build_world(root: Path, *, yield_mode: str = "normal", macro_mode: str = "normal") -> dict:
     ab = _mod("adapter_base")
     fa = _mod("fx_adapter")
@@ -913,7 +946,7 @@ def _build_world(root: Path, *, yield_mode: str = "normal", macro_mode: str = "n
     arch.mkdir(parents=True, exist_ok=True)
     fx_store, safe_store, fx_pub, safe_pub = _fx_safe_base(root, ab, fa, sa, contracts, arch)
 
-    # ---- yield calendar / observations ----
+    # ---- yield calendar / observations（全部经归档解析入口）----
     cal_csv = ("calendar_version,series_id,calendar_date,expected_value,basis,coverage_start,coverage_end\n"
                f"cal-cn-bond-2026,yield.cn_10y,2026-09-29,true,{BOND_BASIS},2026-09-01,2026-09-30\n"
                f"cal-cn-bond-2026,yield.cn_10y,2026-09-30,true,{BOND_BASIS},2026-09-01,2026-09-30\n"
@@ -934,34 +967,38 @@ def _build_world(root: Path, *, yield_mode: str = "normal", macro_mode: str = "n
     y_rel_oct = _release_ts(ab, contracts, root, "yield-oct", url=US10Y_URL,
                             available_at=datetime(2026, 10, 30, 20, 0, tzinfo=TZ8))
     y_releases = [y_rel_sep, y_rel_oct]
-    y_obs = [
-        _obs("yield.cn_10y", date(2026, 9, 30), date(2026, 9, 30), 2.1000, rid="yield-sep",
-             observation_date=date(2026, 9, 30)),
-        _obs("yield.us_10y", date(2026, 9, 30), date(2026, 9, 30), 4.0500, rid="yield-sep",
-             observation_date=date(2026, 9, 30)),
-        _obs("yield.cn_10y", date(2026, 10, 29), date(2026, 10, 29), 2.1500, rid="yield-oct",
-             observation_date=date(2026, 10, 29)),
-        _obs("yield.cn_10y", date(2026, 10, 30), date(2026, 10, 30), 2.2000, rid="yield-oct",
-             observation_date=date(2026, 10, 30)),
+
+    sep_spec = [
+        ("yield.cn_10y", date(2026, 9, 30), "2.1000", "reported"),
+        ("yield.us_10y", date(2026, 9, 30), "4.0500", "reported"),
     ]
-    us_oct_status = "reported"
-    us_oct_value = 4.2800
     if yield_mode == "missing_sep":
-        y_obs = [r for r in y_obs if not (r.series_id == "yield.cn_10y" and r.period_end == date(2026, 9, 30))]
+        sep_spec = [r for r in sep_spec if r[0] != "yield.cn_10y"]
+    y_obs = list(_parse_world_yield_obs(ab, ma, root, "sep", sep_spec, "yield-sep"))
+    oct_spec = [
+        ("yield.cn_10y", date(2026, 10, 29), "2.1500", "reported"),
+        ("yield.cn_10y", date(2026, 10, 30), "2.2000", "reported"),
+    ]
+    us_oct_status, us_oct_value = "reported", "4.2800"
     if yield_mode == "suppressed":
-        us_oct_status, us_oct_value = "suppressed", None
-    if yield_mode == "withdrawn":
-        us_oct_status, us_oct_value = "withdrawn", None
+        us_oct_status, us_oct_value = "suppressed", ""
     if yield_mode != "missing_oct":
-        y_obs.append(_obs("yield.us_10y", date(2026, 10, 29), date(2026, 10, 29), us_oct_value,
-                          rid="yield-oct", status=us_oct_status,
-                          observation_date=date(2026, 10, 29)))
+        oct_spec.append(("yield.us_10y", date(2026, 10, 29), us_oct_value, us_oct_status))
+    y_obs += list(_parse_world_yield_obs(ab, ma, root, "oct", oct_spec, "yield-oct"))
+    if yield_mode == "withdrawn":
+        y_rel_oct_wd = _release_ts(ab, contracts, root, "yield-oct-wd", url=US10Y_URL,
+                                   available_at=datetime(2026, 10, 31, 10, 0, tzinfo=TZ8))
+        y_releases.append(y_rel_oct_wd)
+        y_obs += list(_parse_world_yield_obs(
+            ab, ma, root, "oct_wd",
+            [("yield.us_10y", date(2026, 10, 29), "", "withdrawn")], "yield-oct-wd"))
     if yield_mode == "ambiguous":
         y_rel_oct_b = _release_ts(ab, contracts, root, "yield-oct-b", url=US10Y_URL,
                                   available_at=datetime(2026, 10, 30, 20, 0, tzinfo=TZ8))
         y_releases.append(y_rel_oct_b)
-        y_obs.append(_obs("yield.us_10y", date(2026, 10, 29), date(2026, 10, 29), 4.2900,
-                          rid="yield-oct-b", observation_date=date(2026, 10, 29)))
+        y_obs += list(_parse_world_yield_obs(
+            ab, ma, root, "oct_b",
+            [("yield.us_10y", date(2026, 10, 29), "4.2900", "reported")], "yield-oct-b"))
     y_pub = ma.publish_macro_archive_batches(
         root / "yield_batches", batch_prefix="d6c-e2e-yield", releases=y_releases,
         calendar_entries=cal_entries, observations=y_obs,
@@ -970,28 +1007,23 @@ def _build_world(root: Path, *, yield_mode: str = "normal", macro_mode: str = "n
     yield_store = yield_spread.YieldSpreadStore()
     yield_store.load([y_pub.calendar_manifest.path, y_pub.observation_manifest.path])
 
-    # ---- macro ----
-    series_rows = [
-        _series_row("cn_cpi_yoy", frequency="M", measure="yoy_pct", unit="pct", sa="NSA"),
-        _series_row("cn_pmi", frequency="M", measure="level", unit="index_pt", sa="SA"),
-        _series_row("cn_ppi_yoy", frequency="M", measure="yoy_pct", unit="pct", sa="NSA"),
-        _series_row("cn_m2_yoy", frequency="M", measure="yoy_pct", unit="pct", sa="NSA"),
-    ]
+    # ---- macro（序列与观测均经归档解析入口）----
+    series_rows = list(_parse_world_series(ab, ma, root))
     m_rel_sep = _release_ts(ab, contracts, root, "macro-sep", url=NBS_URL,
                             available_at=datetime(2026, 10, 10, 10, 0, tzinfo=TZ8))
     m_rel_oct = _release_ts(ab, contracts, root, "macro-oct", url=NBS_URL,
                             available_at=datetime(2026, 11, 9, 20, 0, tzinfo=TZ8))
     m_releases = [m_rel_sep, m_rel_oct]
-    m_obs = [
-        _monthly_obs("cn_cpi_yoy", SEP, 0.60, rid="macro-sep"),
-        _monthly_obs("cn_cpi_yoy", OCT, 0.40, rid="macro-oct"),
-    ]
     macro_series_ids = ("cn_cpi_yoy", "cn_pmi")
     if macro_mode == "normal":
-        m_obs += [
-            _monthly_obs("cn_pmi", SEP, 49.50, rid="macro-sep"),
-            _monthly_obs("cn_pmi", OCT, 50.10, rid="macro-oct"),
-        ]
+        m_obs = list(_parse_world_macro_obs(ab, ma, root, "sep", [
+            ("cn_cpi_yoy", SEP, date(2026, 9, 30), "0.60", "reported"),
+            ("cn_pmi", SEP, date(2026, 9, 30), "49.50", "reported"),
+        ], "macro-sep", series_rows))
+        m_obs += list(_parse_world_macro_obs(ab, ma, root, "oct", [
+            ("cn_cpi_yoy", OCT, date(2026, 10, 31), "0.40", "reported"),
+            ("cn_pmi", OCT, date(2026, 10, 31), "50.10", "reported"),
+        ], "macro-oct", series_rows))
     elif macro_mode == "advisory":
         macro_series_ids = ("cn_cpi_yoy", "cn_pmi", "cn_ppi_yoy", "cn_m2_yoy")
         m_rel_ppi_wd = _release_ts(ab, contracts, root, "macro-ppi-wd", url=NBS_URL,
@@ -999,25 +1031,37 @@ def _build_world(root: Path, *, yield_mode: str = "normal", macro_mode: str = "n
         m_rel_m2 = _release_ts(ab, contracts, root, "macro-m2", url=NBS_URL,
                                available_at=datetime(2026, 11, 11, 10, 0, tzinfo=TZ8))
         m_releases += [m_rel_ppi_wd, m_rel_m2]
-        m_obs += [
-            _monthly_obs("cn_pmi", SEP, 49.50, rid="macro-sep"),
-            _monthly_obs("cn_ppi_yoy", OCT, -2.50, rid="macro-oct"),
-            _monthly_obs("cn_ppi_yoy", OCT, None, rid="macro-ppi-wd", status="withdrawn"),
-            _monthly_obs("cn_m2_yoy", OCT, None, rid="macro-m2", status="suppressed"),
-        ]
-    elif macro_mode == "ambiguous":
+        m_obs = list(_parse_world_macro_obs(ab, ma, root, "sep", [
+            ("cn_cpi_yoy", SEP, date(2026, 9, 30), "0.60", "reported"),
+            ("cn_pmi", SEP, date(2026, 9, 30), "49.50", "reported"),
+        ], "macro-sep", series_rows))
+        m_obs += list(_parse_world_macro_obs(ab, ma, root, "oct", [
+            ("cn_cpi_yoy", OCT, date(2026, 10, 31), "0.40", "reported"),
+            ("cn_ppi_yoy", OCT, date(2026, 10, 31), "-2.50", "reported"),
+        ], "macro-oct", series_rows))
+        m_obs += list(_parse_world_macro_obs(ab, ma, root, "ppi_wd", [
+            ("cn_ppi_yoy", OCT, date(2026, 10, 31), "", "withdrawn"),
+        ], "macro-ppi-wd", series_rows))
+        m_obs += list(_parse_world_macro_obs(ab, ma, root, "m2", [
+            ("cn_m2_yoy", OCT, date(2026, 10, 31), "", "suppressed"),
+        ], "macro-m2", series_rows))
+    else:  # ambiguous
         m_rel_amb1 = _release_ts(ab, contracts, root, "macro-amb1", url=NBS_URL,
                                  available_at=datetime(2026, 11, 9, 20, 0, tzinfo=TZ8))
         m_rel_amb2 = _release_ts(ab, contracts, root, "macro-amb2", url=NBS_URL,
                                  available_at=datetime(2026, 11, 9, 20, 0, tzinfo=TZ8))
         m_releases = [m_rel_sep, m_rel_amb1, m_rel_amb2]
-        m_obs = [
-            _monthly_obs("cn_cpi_yoy", SEP, 0.60, rid="macro-sep"),
-            _monthly_obs("cn_cpi_yoy", OCT, 0.45, rid="macro-amb1"),
-            _monthly_obs("cn_cpi_yoy", OCT, 0.46, rid="macro-amb2"),
-            _monthly_obs("cn_pmi", SEP, 49.50, rid="macro-sep"),
-            _monthly_obs("cn_pmi", OCT, 50.10, rid="macro-amb2"),
-        ]
+        m_obs = list(_parse_world_macro_obs(ab, ma, root, "sep", [
+            ("cn_cpi_yoy", SEP, date(2026, 9, 30), "0.60", "reported"),
+            ("cn_pmi", SEP, date(2026, 9, 30), "49.50", "reported"),
+        ], "macro-sep", series_rows))
+        m_obs += list(_parse_world_macro_obs(ab, ma, root, "amb1", [
+            ("cn_cpi_yoy", OCT, date(2026, 10, 31), "0.45", "reported"),
+        ], "macro-amb1", series_rows))
+        m_obs += list(_parse_world_macro_obs(ab, ma, root, "amb2", [
+            ("cn_cpi_yoy", OCT, date(2026, 10, 31), "0.46", "reported"),
+            ("cn_pmi", OCT, date(2026, 10, 31), "50.10", "reported"),
+        ], "macro-amb2", series_rows))
     m_pub = ma.publish_macro_archive_batches(
         root / "macro_batches", batch_prefix="d6c-e2e-macro", releases=m_releases,
         series_rows=series_rows, observations=m_obs,
@@ -1208,3 +1252,50 @@ def test_d6c_e2e_official_v1_chapter4_byte_for_byte_determinism(tmp_path):
     assert first["rendered"].checklist_bytes == second["rendered"].checklist_bytes
     assert first["rendered"].render_sha256 == second["rendered"].render_sha256
     assert first["written"].manifest_sha256 == second["written"].manifest_sha256
+
+
+# --------------------------------------------------------------------------- #
+# 7. D6c 复审建议 2 回归（Task D6d）
+# --------------------------------------------------------------------------- #
+def test_d6d_s2_e2e_world_parses_all_macro_and_yield_archives_via_adapter(tmp_path):
+    ab = _mod("adapter_base")
+    pb = _mod("parquet_batch")
+    world = _build_world(tmp_path / "w")
+    arch = tmp_path / "w" / "archives"
+    for name in ("macro_series.csv", "yield_obs_sep.csv", "yield_obs_oct.csv",
+                 "macro_obs_sep.csv", "macro_obs_oct.csv"):
+        assert (arch / name).is_file(), name
+    ok = True
+    for manifest in (world["y_pub"].observation_manifest, world["m_pub"].observation_manifest):
+        for row in pb.load_batch(manifest.path).rows:
+            ok = ok and isinstance(row.get("source_locator"), str) \
+                and row["source_locator"].startswith("csv:row=")
+    assert ok
+    assert world["y_pub"].observation_manifest.row_count == 5
+    assert world["m_pub"].observation_manifest.row_count == 4
+    assert world["m_pub"].series_manifest.row_count == 4
+    # 归档落盘内容经解析器复核：series 均以 csv:row 页码生成
+    series_rows = pb.read_macro_series(world["m_pub"].series_manifest.path)
+    assert {r.series_id for r in series_rows} == {
+        "cn_cpi_yoy", "cn_pmi", "cn_ppi_yoy", "cn_m2_yoy"}
+
+
+def test_d6d_s2_yield_withdrawn_supersedes_earlier_reported_without_resurrection(tmp_path):
+    rs = _mod("report_snapshot")
+    pb = _mod("parquet_batch")
+    root = tmp_path / "w"
+    world = _build_world(root, yield_mode="withdrawn")
+    rows = [
+        row for row in pb.load_batch(world["y_pub"].observation_manifest.path).rows
+        if row["series_id"] == "yield.us_10y" and row["period_start"] == date(2026, 10, 29)
+    ]
+    assert {(row["release_id"], row["status"]) for row in rows} == {
+        ("yield-oct", "reported"), ("yield-oct-wd", "withdrawn")}
+    built = _build_official(rs, world)
+    assert built.snapshot_status == "ready" and built.blockers == ()
+    section = built.payload["sections"]["yield_spread"]
+    assert section["status"] == "advisory"
+    assert section["monthly_spread"]["blocker_code"] == "OBSERVATION_WITHDRAWN"
+    assert section["monthly_spread"]["spread_bp"] is None
+    assert any(item["code"] == "OBSERVATION_WITHDRAWN"
+               for item in built.advisories if item["section"] == "yield_spread")
