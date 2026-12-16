@@ -606,6 +606,7 @@ class OnOffshoreSpreadStore:
         rows: dict[tuple[str, datetime, str], FxPriceIntraday] = {}
         releases: dict[str, Release] = {}
         release_sigs: dict[str, tuple] = {}
+        new_registry: list[BatchRef] = []
         for path in paths:
             loaded = load_batch(path)
             if loaded.object_name != INTRADAY_OBJECT:
@@ -613,6 +614,13 @@ class OnOffshoreSpreadStore:
                     CODE_ADAPTER_BASIS_MISMATCH,
                     f"{path}: object_name={loaded.object_name!r}，只接受 {INTRADAY_OBJECT!r}",
                 )
+            new_registry.append(
+                BatchRef(
+                    dataset=loaded.manifest.dataset,
+                    batch_id=loaded.manifest.batch_id,
+                    manifest_sha256=_manifest_sha(path),
+                )
+            )
             for release in loaded.releases.values():
                 sig = _release_signature(release)
                 seen = release_sigs.get(release.release_id)
@@ -638,14 +646,7 @@ class OnOffshoreSpreadStore:
                 rows[key] = row
         self._rows = rows
         self._releases = releases
-        self._registry = tuple(
-            BatchRef(
-                dataset=INTRADAY_OBJECT,
-                batch_id=load_batch(path).manifest.batch_id,
-                manifest_sha256=_manifest_sha(path),
-            )
-            for path in paths
-        )
+        self._registry = tuple(new_registry)
         return len(rows)
 
     def _visible_side(self, series_id: str, target_utc: datetime, as_of: datetime) -> FxPriceIntraday:

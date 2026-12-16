@@ -374,7 +374,7 @@ def check_fx_intraday_row(row: FxPriceIntraday) -> FxPriceIntraday:
             "FIELD_INVALID",
             f"quote_timestamp={quote_ts.isoformat()} 与 sampled_at_utc={sampled.isoformat()} 不同瞬时",
         )
-    if quote_ts.utcoffset() != tz.utcoffset(quote_ts):
+    if quote_ts.utcoffset() != quote_ts.astimezone(tz).utcoffset():
         raise GateError(
             "FIELD_INVALID",
             f"quote_timestamp 偏移与 quote_timezone={row.quote_timezone!r} 不一致",

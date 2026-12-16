@@ -866,3 +866,97 @@ def test_d6d_raw_artifact_security_symlink_escape_and_private_uri_rejected(tmp_p
     result = store.spread_at(datetime(2026, 10, 15, 8, 30, tzinfo=UTC),
                              as_of=datetime(2026, 11, 1, 0, 0, tzinfo=TZ8))
     assert result.spread_pips == pytest.approx(65.0)
+
+
+# --------------------------------------------------------------------------- #
+# D7a · D6d 复审收口（DST 回拨 + 单次 load_batch）
+# --------------------------------------------------------------------------- #
+def test_d7a_check_fx_intraday_row_accepts_dst_fallback_both_offsets_and_rejects_invalid_offset(tmp_path):
+    ab = _mod("adapter_base")
+    contracts = _mod("contracts")
+    gates = _mod("gates")
+    oa = _mod("onoffshore_adapter")
+    instant = datetime(2026, 11, 1, 6, 30, tzinfo=UTC)
+    rows = []
+    for offset_hours, series_id, value in (( -5, "fx.usd_cny", 7.1200), (-4, "fx.usd_cnh", 7.1265)):
+        ts = datetime(2026, 11, 1, 1, 30, tzinfo=timezone(timedelta(hours=offset_hours)))
+        row = contracts.FxPriceIntraday(
+            series_id=series_id, sampled_at_utc=ts.astimezone(UTC), release_id="rel-dst",
+            quote_timestamp=ts, quote_timezone="America/New_York",
+            quote_direction=contracts.QuoteDirection.CNY_PER_USD, value=value,
+            status=contracts.ObservationStatus.REPORTED, source_locator="unit:1")
+        if offset_hours == -4:
+            row = dataclasses.replace(
+                row, sampled_at_utc=datetime(2026, 11, 1, 5, 30, tzinfo=UTC))
+        assert gates.check_fx_intraday_row(row) is row
+        rows.append(row)
+    bad_ts = datetime(2026, 11, 1, 1, 30, tzinfo=timezone(timedelta(hours=-3)))
+    bad = dataclasses.replace(
+        rows[0], quote_timestamp=bad_ts, sampled_at_utc=bad_ts.astimezone(UTC))
+    with pytest.raises(gates.GateError) as exc:
+        gates.check_fx_intraday_row(bad)
+    assert exc.value.code == "FIELD_INVALID"
+
+    # 走通归档解析与发布路径（两个偏移作为同一序列两个不同瞬时）
+    csv_text = (QUOTE_COLS +
+                "fx.usd_cny,2026-11-01T01:30:00-05:00,America/New_York,cny_per_usd,7.1200,cny_per_usd,reported,CFETS\n"
+                "fx.usd_cny,2026-11-01T01:30:00-04:00,America/New_York,cny_per_usd,7.1300,cny_per_usd,reported,CFETS\n")
+    art = _artifact(ab, csv_text, media_type="text/csv")
+    parsed = oa.parse_onoffshore_quote_archive(art, release_id="rel-dst")
+    assert len(parsed) == 2
+    rel = _release_for(ab, contracts, tmp_path, "rel-dst",
+                       available_at=datetime(2026, 11, 2, 9, 0, tzinfo=TZ8))
+    pub = oa.publish_onoffshore_archive_batches(
+        tmp_path / "b", batch_prefix="d7a-dst", releases=[rel],
+        quote_rows=[dataclasses.replace(r, release_id="rel-dst") for r in parsed],
+        published_at=datetime(2026, 11, 3, 9, 0, tzinfo=TZ8))
+    store = oa.OnOffshoreSpreadStore()
+    assert store.load([pub.intraday_manifest.path]) == 2
+    assert store.count() == {"quotes": 2, "releases": 1}
+
+
+def test_d7a_onoffshore_store_load_reads_each_batch_once_and_swaps_atomically(tmp_path, monkeypatch):
+    ab = _mod("adapter_base")
+    contracts = _mod("contracts")
+    oa = _mod("onoffshore_adapter")
+    pub_at = datetime(2026, 11, 1, 8, 0, tzinfo=TZ8)
+    on = _q(contracts, "fx.usd_cny", datetime(2026, 10, 15, 16, 30, tzinfo=TZ8),
+            "Asia/Shanghai", 7.1200, venue="CFETS")
+    off = _q(contracts, "fx.usd_cnh", datetime(2026, 10, 15, 16, 30, tzinfo=TZ8),
+             "Asia/Hong_Kong", 7.1265, venue="HK")
+    rel_a = _release_for(ab, contracts, tmp_path / "r1", "rel-a",
+                         available_at=datetime(2026, 10, 30, 20, 0, tzinfo=TZ8))
+    rel_b = _release_for(ab, contracts, tmp_path / "r2", "rel-b",
+                         available_at=datetime(2026, 10, 30, 20, 0, tzinfo=TZ8))
+    pub_a = oa.publish_onoffshore_archive_batches(
+        tmp_path / "a", batch_prefix="d7a-a1", releases=[rel_a],
+        quote_rows=[dataclasses.replace(on, release_id="rel-a")],
+        published_at=pub_at)
+    # 第二批提供 offshore 报价
+    pub_b = oa.publish_onoffshore_archive_batches(
+        tmp_path / "b", batch_prefix="d7a-b1", releases=[rel_b],
+        quote_rows=[dataclasses.replace(off, release_id="rel-b")],
+        published_at=pub_at)
+    real_load = oa.load_batch
+    calls = {"n": 0}
+
+    def counting(path):
+        calls["n"] += 1
+        return real_load(path)
+
+    monkeypatch.setattr(oa, "load_batch", counting)
+    store = oa.OnOffshoreSpreadStore()
+    assert store.load([pub_a.intraday_manifest.path, pub_b.intraday_manifest.path]) == 2
+    assert calls["n"] == 2
+    before_registry = store.registry
+    before_count = store.count()
+    assert before_count == {"quotes": 2, "releases": 2}
+    # 失败加载不污染旧状态与 registry
+    calls["n"] = 0
+    with _expect("ADAPTER_BASIS_MISMATCH"):
+        store.load([pub_a.intraday_manifest.path, pub_a.release_manifest.path])
+    assert calls["n"] == 2
+    assert store.registry == before_registry
+    assert store.count() == before_count
+    assert store.spread_at(datetime(2026, 10, 15, 8, 30, tzinfo=UTC),
+                           as_of=datetime(2026, 11, 1, 0, 0, tzinfo=TZ8)).spread_pips == pytest.approx(65.0)
