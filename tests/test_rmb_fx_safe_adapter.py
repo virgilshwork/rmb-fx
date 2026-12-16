@@ -912,3 +912,17 @@ def test_d6c_s1_reconciliation_rejects_non_finite_amounts():
         ]
         with _expect("ADAPTER_VALUE_INVALID"):
             fa.check_safe_scope_reconciliation(cv_rows, require_complete=True)
+
+
+# --------------------------------------------------------------------------- #
+# 10. D6c 复审建议 1 回归（Task D6d）
+# --------------------------------------------------------------------------- #
+def test_d6d_s1_safe_section_has_top_level_status_and_fx_uses_flash_status(tmp_path):
+    rs = _mod("report_snapshot")
+    world = _build_world(tmp_path / "w")
+    built = _build_official(rs, world, as_of=datetime(2026, 11, 17, 0, 0, tzinfo=TZ8))
+    assert built.snapshot_status == "ready" and built.blockers == ()
+    sections = built.payload["sections"]
+    assert "status" not in sections["fx"] and "flash_status" in sections["fx"]
+    assert sections["safe"]["status"] == "ok"
+    assert isinstance(sections["safe"]["metrics"], dict) and sections["safe"]["metrics"]

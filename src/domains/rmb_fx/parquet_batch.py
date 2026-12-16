@@ -157,6 +157,20 @@ SCHEMAS: Mapping[str, Mapping[str, Mapping[str, str]]] = {
             "coverage_end": "DATE",
         },
     },
+    "fx.price_intraday": {
+        "v1": {
+            "series_id": "VARCHAR",
+            "sampled_at_utc": "VARCHAR",
+            "release_id": "VARCHAR",
+            "quote_timestamp": "VARCHAR",
+            "quote_timezone": "VARCHAR",
+            "quote_direction": "VARCHAR",
+            "value": "DOUBLE",
+            "status": "VARCHAR",
+            "source_locator": "VARCHAR",
+            "venue": "VARCHAR",
+        },
+    },
 }
 
 MANIFEST_REQUIRED: Mapping[str, type] = {
@@ -183,6 +197,7 @@ REQUIRES_RELEASE: frozenset[str] = frozenset(
         "safe.fx_conversion_monthly",
         "safe.crossborder_monthly",
         "fx.price_month_end",
+        "fx.price_intraday",
     }
 )
 

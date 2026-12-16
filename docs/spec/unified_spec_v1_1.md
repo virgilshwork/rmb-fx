@@ -47,15 +47,15 @@
 | **只读分析 / 选版层** | 只读派生 | `view.py`、`fx_monthly.py`、`safe_view.py`、`yield_spread.py`、`monthly.py`、`versioning.py` | 严格只读已发布批次；不写 Canonical；同刻异载荷一律 Fail-Closed；`versioning.py` 为**共享选版内核（纯内存实现，不做任何持久化读写）** |
 | **独立报告与离线渲染层** | 冻结与出稿 | `policy_events.py`、`report_snapshot.py`、`renderer.py` | 只消费冻结快照与冻结人工事件清单；不联网、不重选版、不写 Canonical、不修改源快照 |
 
-**Phase 1b 离线解析适配器（纯离线，不含外网抓取）**：`adapter_base.py`、`fx_adapter.py`、`safe_adapter.py`、`macro_adapter.py` —— Canonical 发布前置离线解析适配器：纯离线读取本地归档文件，经既有 `gates` / `parquet_batch` 发布标准 Parquet 批次，不发起任何外网 I/O。
+**Phase 1b 离线解析适配器（纯离线，不含外网抓取）**：`adapter_base.py`、`fx_adapter.py`、`safe_adapter.py`、`macro_adapter.py`、`onoffshore_adapter.py` —— Canonical 发布前置离线解析适配器：纯离线读取本地归档文件，经既有 `gates` / `parquet_batch` 发布标准 Parquet 批次，不发起任何外网 I/O。
 
-模块级用途与出处（18 个文件，含 Phase 1b 纯离线归档解析适配器 4 个）见附录 A「模块路径」类别。
+模块级用途与出处（19 个文件，含 Phase 1b 纯离线归档解析适配器 5 个）见附录 A「模块路径」类别。
 
 ### 2.2.1 四组落盘物理路径模板
 
 | 对象 | 路径模板 | 出处 |
 |---|---|---|
-| Canonical Parquet 批次 | `{root}/{dataset}/{batch_id}/` | `parquet_batch.py:497` |
+| Canonical Parquet 批次 | `{root}/{dataset}/{batch_id}/` | `parquet_batch.py:512` |
 | `report.snapshot`（含 `correction_notice`） | `{out_dir}/report.snapshot/{report_kind}/{YYYY-MM}/v{N}/` | `report_snapshot.py:1143-1144` |
 | `report.policy_events` | `{out_dir}/report.policy_events/{YYYY-MM}/policy_events.json` | `policy_events.py:362-364` |
 | `report.render` | `{out_dir}/report.render/{report_kind}/{YYYY-MM}/v{N}/` | `renderer.py:826-828` |
@@ -67,7 +67,7 @@
 - 报告/渲染层可依赖只读层与契约；**只读层不得导入报告层**。
 - `policy_events.py` 只依赖标准库与 `contracts.Layer`，不导入 `report_snapshot` / `duckdb` / 任何 Store。
 - `renderer.py` 只做「读快照 → 出文本」，其入参白名单见第 7 章。
-- `adapter_base.py`、`fx_adapter.py`、`safe_adapter.py` 与 `macro_adapter.py` 只依赖标准库与 Canonical 发布 / 只读口径契约，不导入报告层或渲染层，不执行任何外网 I/O。
+- `adapter_base.py`、`fx_adapter.py`、`safe_adapter.py`、`macro_adapter.py` 与 `onoffshore_adapter.py` 只依赖标准库与 Canonical 发布 / 只读口径契约，不导入报告层或渲染层，不执行任何外网 I/O。
 
 ---
 
@@ -86,6 +86,7 @@
 | `macro.observation` | 8 列：`series_id`、`period_start`、`period_end`、`release_id`、`status`、`source_locator`、`value`、`observation_date` | **是** |
 
 - 行级门禁 `check_macro_series_row` 校验：必填文本非空（`series_id`、`label_zh`、`economy`、`theme`、`provider`、`definition`）+ 四个枚举合法（`frequency`、`measure`、`unit`、`seasonal_adjustment`）+ 可选文本非空串。
+- **Phase 1b 扩展对象**：`fx.price_intraday`（10 列，属 `REQUIRES_RELEASE`，行级门禁 `check_fx_intraday_row`，`sampled_at_utc` 与 `quote_timestamp` 以带偏移量 ISO-8601 `VARCHAR` 落盘，不落派生价差列；由 `PHASE1B_OBJECT_LAYERS` 登记，Phase 1a `OBJECT_LAYERS` 8 项基线保持不变）。
 
 ### 3.2 报告层 3 对象
 
@@ -256,12 +257,13 @@
 4. **只读 DuckDB 视图**：与外部工作区的只读对接（不写 Canonical）；
 5. **生产运维审批**：生产目录、镜像、定时调度与对外发送。
 
-### 8.3.1 Phase 1b 离线解析适配器进展（Task D6a–D6c，纯离线）
+### 8.3.1 Phase 1b 离线解析适配器进展（Task D6a–D6d，纯离线）
 
 - D6a 已落地 `adapter_base.py`（`read_raw_artifact`、`build_release_from_artifact`、`compute_content_signature`、`dedup_decision`）与 `fx_adapter.py`（`parse_cfets_index_announcement`、`parse_fx_bilateral_archive`、`parse_trading_calendar_archive`、`publish_fx_archive_batches`），均为纯离线归档解析（无外网抓取、无第三方依赖、经既有 `gates` / `parquet_batch` 校验发布）。
 - D6b 已落地 `safe_adapter.py`（`safe_amount_to_mn`、`parse_safe_crossborder_archive`、`parse_safe_conversion_archive`、`check_safe_subitem_reconciliation`、`check_safe_scope_reconciliation`、`publish_safe_archive_batches`）与 `adapter_base.py` 新增 `CODE_ADAPTER_RECONCILIATION_MISMATCH`：SAFE 涉外收付款 / 银行结售汇纯离线归档解析、受控单位换算、分项总分与三口径硬勾稽及标准 Parquet 批次发布。
 - D6c 已落地 `macro_adapter.py`（`parse_macro_series_archive`、`parse_macro_observation_archive`、`parse_yield_daily_archive`、`parse_yield_calendar_archive`、`publish_macro_archive_batches`），复用 `adapter_base.py` 既有 14 个受控错码：宏观序列元数据 / 宏观观测（M/Q/E/D 与 1–2 月合并期）/ 中美 10Y 日频收益率（严格三等式、仅接受 pct 恒等别名、不静默换算）与债市交易日历纯离线归档解析及标准 Parquet 批次发布。
-- 仍**未授权**：外网抓取 / 重试 / 调度、同刻在岸 / 离岸价差（D6d）、生产目录写入、镜像构建与定时任务。
+- D6d 已落地 `onoffshore_adapter.py`（`parse_onoffshore_quote_archive`、`compute_onoffshore_spread`、`publish_onoffshore_archive_batches`、`OnOffshoreSpreadStore`、`OnOffshoreSpreadStore.spread_at`、`OnOffshoreSpreadStore.spreads_in_window`）与 `fx.price_intraday` 新 Canonical 对象（`FxPriceIntraday`，10 字段/10 列，`PHASE1B_OBJECT_LAYERS` 登记，`OBJECT_LAYERS`/`CANONICAL_OBJECTS` Phase 1a 基线不变）：复用 `adapter_base.py` 既有 14 个受控错码、零新增错码；只落单侧原始报价、不落派生价差列；同刻语义为显式偏移 `quote_timestamp` 与 IANA `quote_timezone` 偏移一致并归一 UTC `sampled_at_utc`；只读价差固定 `usd_cnh - usd_cny`（`pips`，1 pip = 0.0001，不做百分比），两侧 `sampled_at_utc` 严格相等、同 `available_at` 异载荷 Fail-Closed、撤回/屏蔽不复活；`RELEASE_GATE_TABLE_V1` 保持冻结不变，不接入报告层。
+- 仍**未授权**：外网抓取 / 重试 / 调度、生产目录写入、镜像构建与定时任务。
 
 ---
 
@@ -310,7 +312,7 @@
 | 对象与字段 | §3 | `SCHEMAS["fx.price_month_end"]["v1"]`（11 列） | `series_id`:VARCHAR、`report_month`:DATE、`release_id`:VARCHAR、`instrument_kind`:VARCHAR、`observed_date`:DATE、`value`:DOUBLE、`status`:VARCHAR、`source_locator`:VARCHAR、`quote_direction`:VARCHAR、`time_basis`:VARCHAR、`official_mom_pct`:DOUBLE | `src/domains/rmb_fx/parquet_batch.py:118-132` |
 | 对象与字段 | §3 | `SCHEMAS["macro.series"]["v1"]`（12 列） | `series_id`:VARCHAR、`label_zh`:VARCHAR、`economy`:VARCHAR、`theme`:VARCHAR、`frequency`:VARCHAR、`measure`:VARCHAR、`unit`:VARCHAR、`seasonal_adjustment`:VARCHAR、`provider`:VARCHAR、`definition`:VARCHAR、`tenor`:VARCHAR、`source_series_code`:VARCHAR | `src/domains/rmb_fx/parquet_batch.py:133-148` |
 | 对象与字段 | §3 | `SCHEMAS["ref.trading_calendar"]["v1"]`（7 列） | `calendar_version`:VARCHAR、`series_id`:VARCHAR、`calendar_date`:DATE、`expected_value`:BOOLEAN、`basis`:VARCHAR、`coverage_start`:DATE、`coverage_end`:DATE | `src/domains/rmb_fx/parquet_batch.py:149-159` |
-| 对象与字段 | §3 | `REQUIRES_RELEASE` | `macro.observation`、`safe.fx_conversion_monthly`、`safe.crossborder_monthly`、`fx.price_month_end`（**不含** `macro.series` 与 `ref.trading_calendar`） | `src/domains/rmb_fx/parquet_batch.py:180-187` |
+| 对象与字段 | §3 | `REQUIRES_RELEASE` | `macro.observation`、`safe.fx_conversion_monthly`、`safe.crossborder_monthly`、`fx.price_month_end`、`fx.price_intraday`（**不含** `macro.series` 与 `ref.trading_calendar`） | `src/domains/rmb_fx/parquet_batch.py:194-202` |
 | 对象与字段 | §3 | `checklist.json`（16 键） | `schema_version`、`object_name`、`report_month`、`report_kind`、`report_version`、`as_of`、`snapshot_generated_at`、`rules_version`、`snapshot_manifest_sha256`、`policy_events_sha256`、`markdown_sha256`、`snapshot_status`、`advisories`、`inputs`、`metrics`、`disclaimer` | `src/domains/rmb_fx/renderer.py:749-766` |
 | 对象与字段 | §3 | `render_manifest.json`（13 键） | `schema_version`、`object_name`、`report_month`、`report_kind`、`report_version`、`as_of`、`snapshot_generated_at`、`rules_version`、`snapshot_manifest_sha256`、`policy_events_sha256`、`markdown_sha256`、`checklist_sha256`、`render_sha256` | `src/domains/rmb_fx/renderer.py:74-79` |
 | 枚举与常量 | §3 | `ALLOWED_REPORT_KINDS` | `flash`、`official`、`correction_notice` | `src/domains/rmb_fx/report_snapshot.py:111` |
@@ -431,7 +433,7 @@
 | 公式与门禁 | §7 | `def classify_domain_issue` | 按固定门禁表判定 blocker / advisory 归属 | `src/domains/rmb_fx/report_snapshot.py:206` |
 | 公式与门禁 | §7 | `def verify_snapshot_inputs` | 上游批次复验（`dataset/batch_id@manifest_sha256`） | `src/domains/rmb_fx/report_snapshot.py:1657` |
 | 公式与门禁 | §7 | `def build_correction_notice` | 不可变更正通告构建（不修改原快照） | `src/domains/rmb_fx/report_snapshot.py:1517` |
-| 公式与门禁 | §3.1 | `def check_macro_series_row` | `macro.series` 行级门禁（必填非空 + 四枚举） | `src/domains/rmb_fx/gates.py:345` |
+| 公式与门禁 | §3.1 | `def check_macro_series_row` | `macro.series` 行级门禁（必填非空 + 四枚举） | `src/domains/rmb_fx/gates.py:346` |
 | 公式与门禁 | §7 | `def render_report` | 只读离线渲染入口（拒绝 Store / 非快照入参） | `src/domains/rmb_fx/renderer.py:674` |
 | 公式与门禁 | §7 | `def write_rendered_report` | 渲染产物原子落盘（三文件） | `src/domains/rmb_fx/renderer.py:831` |
 | 公式与门禁 | §7 | `def verify_rendered_report` | 渲染产物防篡改校验（三哈希 + 清单自洽 + 源快照联检） | `src/domains/rmb_fx/renderer.py:946` |
@@ -473,43 +475,43 @@
 | 错码 | §7 | `NOT_A_CONTRACT_OBJECT` | `NOT_A_CONTRACT_OBJECT`（字面量抛错） | `src/domains/rmb_fx/gates.py:299` |
 | 错码 | §7 | `DUPLICATE_BUSINESS_KEY` | `DUPLICATE_BUSINESS_KEY`（字面量抛错） | `src/domains/rmb_fx/gates.py:303` |
 | 错码 | §7 | `REFERENCE_INVALID` | `REFERENCE_INVALID`（字面量抛错） | `src/domains/rmb_fx/gates.py:327` |
-| 错码 | §7 | `LAYER_MISMATCH` | `LAYER_MISMATCH`（字面量抛错） | `src/domains/rmb_fx/gates.py:341` |
+| 错码 | §7 | `LAYER_MISMATCH` | `LAYER_MISMATCH`（字面量抛错） | `src/domains/rmb_fx/gates.py:342` |
 | 错码 | §7 | `AS_OF_NAIVE` | `AS_OF_NAIVE`（字面量抛错） | `src/domains/rmb_fx/monthly.py:284` |
 | 错码 | §7 | `AVAILABLE_AT_AMBIGUOUS` | `AVAILABLE_AT_AMBIGUOUS`（字面量抛错） | `src/domains/rmb_fx/monthly.py:320` |
 | 错码 | §7 | `OBSERVATION_INVALID` | `OBSERVATION_INVALID`（字面量抛错） | `src/domains/rmb_fx/monthly.py:430` |
 | 错码 | §7 | `INVALID_COMBINED_MONTH` | `INVALID_COMBINED_MONTH`（字面量抛错） | `src/domains/rmb_fx/monthly.py:456` |
 | 错码 | §7 | `BASE_MONTH_INVALID` | `BASE_MONTH_INVALID`（字面量抛错） | `src/domains/rmb_fx/monthly.py:553` |
 | 错码 | §7 | `LOOKBACK_INVALID` | `LOOKBACK_INVALID`（字面量抛错） | `src/domains/rmb_fx/monthly.py:634` |
-| 错码 | §7 | `EMPTY_BATCH` | `EMPTY_BATCH`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:318` |
-| 错码 | §7 | `UNSUPPORTED_OBJECT` | `UNSUPPORTED_OBJECT`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:323` |
-| 错码 | §7 | `UNKNOWN_SCHEMA_VERSION` | `UNKNOWN_SCHEMA_VERSION`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:325` |
-| 错码 | §7 | `OBJECT_MISMATCH` | `OBJECT_MISMATCH`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:340` |
-| 错码 | §7 | `DUPLICATE_BUSINESS_KEY` | `DUPLICATE_BUSINESS_KEY`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:353` |
-| 错码 | §7 | `SCHEMA_MISMATCH` | `SCHEMA_MISMATCH`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:374` |
-| 错码 | §7 | `BATCH_EXISTS` | `BATCH_EXISTS`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:386` |
-| 错码 | §7 | `PUBLISHED_AT_NAIVE` | `PUBLISHED_AT_NAIVE`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:390` |
-| 错码 | §7 | `ROW_COUNT_MISMATCH` | `ROW_COUNT_MISMATCH`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:400` |
-| 错码 | §7 | `RELEASE_REF_MISSING` | `RELEASE_REF_MISSING`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:564` |
-| 错码 | §7 | `RELEASE_COVERAGE_MISSING` | `RELEASE_COVERAGE_MISSING`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:571` |
-| 错码 | §7 | `MANIFEST_FORMAT_MISMATCH` | `MANIFEST_FORMAT_MISMATCH`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:672` |
-| 错码 | §7 | `MANIFEST_INVALID` | `MANIFEST_INVALID`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:678` |
-| 错码 | §7 | `DATA_FILE_MISSING` | `DATA_FILE_MISSING`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:682` |
-| 错码 | §7 | `BATCH_NOT_COMMITTED` | `BATCH_NOT_COMMITTED`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:692` |
-| 错码 | §7 | `DATA_SHA_MISMATCH` | `DATA_SHA_MISMATCH`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:697` |
-| 错码 | §7 | `SCHEMA_COLUMN_MISMATCH` | `SCHEMA_COLUMN_MISMATCH`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:711` |
-| 错码 | §7 | `SCHEMA_TYPE_MISMATCH` | `SCHEMA_TYPE_MISMATCH`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:716` |
-| 错码 | §7 | `TIMESTAMP_INVALID` | `TIMESTAMP_INVALID`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:827` |
-| 错码 | §7 | `TIMESTAMP_NO_OFFSET` | `TIMESTAMP_NO_OFFSET`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:832` |
-| 错码 | §7 | `TIMESTAMP_MISSING` | `TIMESTAMP_MISSING`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:841` |
-| 错码 | §7 | `RELEASE_REF_MISMATCH` | `RELEASE_REF_MISMATCH`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:895` |
-| 错码 | §7 | `RELEASE_REF_DIRECTORY_MISMATCH` | `RELEASE_REF_DIRECTORY_MISMATCH`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:906` |
-| 错码 | §7 | `RELEASE_CONFLICT` | `RELEASE_CONFLICT`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:915` |
-| 错码 | §7 | `UNSUPPORTED_OBJECT` | `UNSUPPORTED_OBJECT`（字面量抛错） | `src/domains/rmb_fx/publish.py:90` |
-| 错码 | §7 | `NOT_A_CONTRACT_OBJECT` | `NOT_A_CONTRACT_OBJECT`（字面量抛错） | `src/domains/rmb_fx/publish.py:108` |
-| 错码 | §7 | `EMPTY_BATCH` | `EMPTY_BATCH`（字面量抛错） | `src/domains/rmb_fx/publish.py:116` |
-| 错码 | §7 | `OBJECT_MISMATCH` | `OBJECT_MISMATCH`（字面量抛错） | `src/domains/rmb_fx/publish.py:126` |
-| 错码 | §7 | `BATCH_EXISTS` | `BATCH_EXISTS`（字面量抛错） | `src/domains/rmb_fx/publish.py:139` |
-| 错码 | §7 | `MANIFEST_MISSING` | `MANIFEST_MISSING`（字面量抛错） | `src/domains/rmb_fx/publish.py:194` |
+| 错码 | §7 | `EMPTY_BATCH` | `EMPTY_BATCH`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:333` |
+| 错码 | §7 | `UNSUPPORTED_OBJECT` | `UNSUPPORTED_OBJECT`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:338` |
+| 错码 | §7 | `UNKNOWN_SCHEMA_VERSION` | `UNKNOWN_SCHEMA_VERSION`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:340` |
+| 错码 | §7 | `OBJECT_MISMATCH` | `OBJECT_MISMATCH`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:355` |
+| 错码 | §7 | `DUPLICATE_BUSINESS_KEY` | `DUPLICATE_BUSINESS_KEY`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:368` |
+| 错码 | §7 | `SCHEMA_MISMATCH` | `SCHEMA_MISMATCH`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:389` |
+| 错码 | §7 | `BATCH_EXISTS` | `BATCH_EXISTS`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:401` |
+| 错码 | §7 | `PUBLISHED_AT_NAIVE` | `PUBLISHED_AT_NAIVE`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:405` |
+| 错码 | §7 | `ROW_COUNT_MISMATCH` | `ROW_COUNT_MISMATCH`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:415` |
+| 错码 | §7 | `RELEASE_REF_MISSING` | `RELEASE_REF_MISSING`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:579` |
+| 错码 | §7 | `RELEASE_COVERAGE_MISSING` | `RELEASE_COVERAGE_MISSING`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:586` |
+| 错码 | §7 | `MANIFEST_FORMAT_MISMATCH` | `MANIFEST_FORMAT_MISMATCH`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:687` |
+| 错码 | §7 | `MANIFEST_INVALID` | `MANIFEST_INVALID`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:606` |
+| 错码 | §7 | `DATA_FILE_MISSING` | `DATA_FILE_MISSING`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:697` |
+| 错码 | §7 | `BATCH_NOT_COMMITTED` | `BATCH_NOT_COMMITTED`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:597` |
+| 错码 | §7 | `DATA_SHA_MISMATCH` | `DATA_SHA_MISMATCH`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:712` |
+| 错码 | §7 | `SCHEMA_COLUMN_MISMATCH` | `SCHEMA_COLUMN_MISMATCH`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:726` |
+| 错码 | §7 | `SCHEMA_TYPE_MISMATCH` | `SCHEMA_TYPE_MISMATCH`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:731` |
+| 错码 | §7 | `TIMESTAMP_INVALID` | `TIMESTAMP_INVALID`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:842` |
+| 错码 | §7 | `TIMESTAMP_NO_OFFSET` | `TIMESTAMP_NO_OFFSET`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:847` |
+| 错码 | §7 | `TIMESTAMP_MISSING` | `TIMESTAMP_MISSING`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:856` |
+| 错码 | §7 | `RELEASE_REF_MISMATCH` | `RELEASE_REF_MISMATCH`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:546` |
+| 错码 | §7 | `RELEASE_REF_DIRECTORY_MISMATCH` | `RELEASE_REF_DIRECTORY_MISMATCH`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:479` |
+| 错码 | §7 | `RELEASE_CONFLICT` | `RELEASE_CONFLICT`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:559` |
+| 错码 | §7 | `UNSUPPORTED_OBJECT` | `UNSUPPORTED_OBJECT`（字面量抛错） | `src/domains/rmb_fx/publish.py:92` |
+| 错码 | §7 | `NOT_A_CONTRACT_OBJECT` | `NOT_A_CONTRACT_OBJECT`（字面量抛错） | `src/domains/rmb_fx/publish.py:110` |
+| 错码 | §7 | `EMPTY_BATCH` | `EMPTY_BATCH`（字面量抛错） | `src/domains/rmb_fx/publish.py:118` |
+| 错码 | §7 | `OBJECT_MISMATCH` | `OBJECT_MISMATCH`（字面量抛错） | `src/domains/rmb_fx/publish.py:128` |
+| 错码 | §7 | `BATCH_EXISTS` | `BATCH_EXISTS`（字面量抛错） | `src/domains/rmb_fx/publish.py:141` |
+| 错码 | §7 | `MANIFEST_MISSING` | `MANIFEST_MISSING`（字面量抛错） | `src/domains/rmb_fx/publish.py:196` |
 | 错码 | §7 | `BATCH_SET_EMPTY` | `BATCH_SET_EMPTY`（字面量抛错） | `src/domains/rmb_fx/safe_view.py:81` |
 | 错码 | §7 | `BATCH_SET_INVALID` | `BATCH_SET_INVALID`（字面量抛错） | `src/domains/rmb_fx/safe_view.py:124` |
 | 错码 | §7 | `REGISTRY_IDENTITY_MISMATCH` | `REGISTRY_IDENTITY_MISMATCH`（字面量抛错） | `src/domains/rmb_fx/safe_view.py:129` |
@@ -537,10 +539,10 @@
 | 错码 | §7 | `RELEASE_CONFLICT` | `RELEASE_CONFLICT`（字面量抛错） | `src/domains/rmb_fx/yield_spread.py:233` |
 | 错码 | §7 | `CALENDAR_CONFLICT` | `CALENDAR_CONFLICT`（字面量抛错） | `src/domains/rmb_fx/yield_spread.py:254` |
 | 错码 | §7 | `OBSERVATION_CONFLICT` | `OBSERVATION_CONFLICT`（字面量抛错） | `src/domains/rmb_fx/yield_spread.py:275` |
-| 错码 | §7 | `RELEASE_REF_NOT_SAME_ROOT` | `RELEASE_REF_NOT_SAME_ROOT`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:519` |
+| 错码 | §7 | `RELEASE_REF_NOT_SAME_ROOT` | `RELEASE_REF_NOT_SAME_ROOT`（字面量抛错） | `src/domains/rmb_fx/parquet_batch.py:534` |
 | 错码 | §7 | `VERSION_ORDER_UNVERIFIED` | `VERSION_ORDER_UNVERIFIED`（异常类属性 `code`） | `src/domains/rmb_fx/versioning.py:26` |
-| 错码 | §7 | `MANIFEST_MISSING` | `MANIFEST_MISSING`（`raise_as` 动态异常抛错） | `src/domains/rmb_fx/parquet_batch.py:586` |
-| 错码 | §7 | `MANIFEST_TIMESTAMP_INVALID` | `MANIFEST_TIMESTAMP_INVALID`（`raise_as` 动态异常抛错） | `src/domains/rmb_fx/parquet_batch.py:627-630` |
+| 错码 | §7 | `MANIFEST_MISSING` | `MANIFEST_MISSING`（`raise_as` 动态异常抛错） | `src/domains/rmb_fx/parquet_batch.py:601` |
+| 错码 | §7 | `MANIFEST_TIMESTAMP_INVALID` | `MANIFEST_TIMESTAMP_INVALID`（`raise_as` 动态异常抛错） | `src/domains/rmb_fx/parquet_batch.py:642` |
 | 错码 | §7 | `BASE_OBSERVATION_MISSING` | `BASE_OBSERVATION_MISSING`（`PpChangeValue.blocker_code` 字典映射） | `src/domains/rmb_fx/monthly.py:569` |
 | 错码 | §7 | `OBSERVATION_MISSING` | `OBSERVATION_MISSING`（`PpChangeValue.blocker_code` 字典映射） | `src/domains/rmb_fx/monthly.py:581` |
 | 错码 | §7 | `OBSERVATION_WITHDRAWN` | `OBSERVATION_WITHDRAWN`（`PpChangeValue.blocker_code` 字典映射） | `src/domains/rmb_fx/monthly.py:570` |
@@ -599,3 +601,20 @@
 | 公式与门禁 | §8 | `def parse_yield_daily_archive` | 中美 10Y 国债日频收益率离线归档解析（严格三等式 `period_start == period_end == observation_date`、仅接受 `YIELD_PCT_UNIT_ALIASES` 不静默换算、不落利差列） | `src/domains/rmb_fx/macro_adapter.py:466` |
 | 公式与门禁 | §8 | `def parse_yield_calendar_archive` | 债市交易日历离线归档解析（CSV/JSON、覆盖窗校验、`require_verifiable` 占位拦截、经 `gates.check_calendar_row` 复核） | `src/domains/rmb_fx/macro_adapter.py:543` |
 | 公式与门禁 | §8 | `def publish_macro_archive_batches` | 串联 `publish_parquet_batch` 按 `core.release` → `macro.series` → `ref.trading_calendar` → `macro.observation` 顺序发布标准 Parquet 批次 | `src/domains/rmb_fx/macro_adapter.py:610` |
+| 模块路径 | §2 | `src/domains/rmb_fx/onoffshore_adapter.py` | 路透/CFETS 同刻在岸/离岸汇率纯离线归档解析、标准 Parquet 批次发布与只读同刻价差派生 | `src/domains/rmb_fx/onoffshore_adapter.py:1` |
+| 对象与字段 | §3 | `FxPriceIntraday`（10 字段） | `series_id`、`sampled_at_utc`、`release_id`、`quote_timestamp`、`quote_timezone`、`quote_direction`、`value`、`status`、`source_locator`、`venue` | `src/domains/rmb_fx/contracts.py:418-448` |
+| 对象与字段 | §3 | `SCHEMAS["fx.price_intraday"]["v1"]`（10 列） | `series_id`:VARCHAR、`sampled_at_utc`:VARCHAR、`release_id`:VARCHAR、`quote_timestamp`:VARCHAR、`quote_timezone`:VARCHAR、`quote_direction`:VARCHAR、`value`:DOUBLE、`status`:VARCHAR、`source_locator`:VARCHAR、`venue`:VARCHAR | `src/domains/rmb_fx/parquet_batch.py:160-173` |
+| 对象与字段 | §3 | `OnOffshoreSpread`（16 字段） | `sampled_at_utc`、`onshore_series_id`、`offshore_series_id`、`onshore_quote_timestamp`、`offshore_quote_timestamp`、`onshore_quote_timezone`、`offshore_quote_timezone`、`onshore_value`、`offshore_value`、`onshore_release_id`、`offshore_release_id`、`quote_direction`、`spread_rate`、`spread_pips`、`unit`、`formula` | `src/domains/rmb_fx/onoffshore_adapter.py:406-424` |
+| 对象与字段 | §3 | `PublishedOnOffshoreBatches`（4 字段） | `release_manifest`、`intraday_manifest`、`batch_dirs`、`out_dir` | `src/domains/rmb_fx/onoffshore_adapter.py:347-353` |
+| 枚举与常量 | §3 | `PHASE1B_OBJECT_LAYERS` | `fx.price_intraday`（Phase 1b 扩展 Canonical 层映射，保持 Phase 1a `OBJECT_LAYERS` 8 项冻结不变） | `src/domains/rmb_fx/contracts.py:412` |
+| 枚举与常量 | §3 | `INTRADAY_OBJECT` | `fx.price_intraday` | `src/domains/rmb_fx/onoffshore_adapter.py:57` |
+| 枚举与常量 | §3 | `DEFAULT_ONOFFSHORE_SERIES` | `fx.usd_cny`、`fx.usd_cnh`（同刻在岸/离岸默认序列白名单） | `src/domains/rmb_fx/onoffshore_adapter.py:60` |
+| 枚举与常量 | §4 | `ONOFFSHORE_QUOTE_UNIT_ALIASES` | `cny_per_usd`、`rate`、`spot_rate`（同刻报价可选单位白名单，拒 `bp`/`pips`/`pct` 静默换算） | `src/domains/rmb_fx/onoffshore_adapter.py:61` |
+| 枚举与常量 | §6 | `ONOFFSHORE_SPREAD_FORMULA` | `usd_cnh - usd_cny`（固定方向，不做百分比） | `src/domains/rmb_fx/onoffshore_adapter.py:66` |
+| 枚举与常量 | §6 | `ONOFFSHORE_SPREAD_UNIT` | `pips`（1 pip = 0.0001 CNY/USD，即差值乘 10000） | `src/domains/rmb_fx/onoffshore_adapter.py:67` |
+| 公式与门禁 | §3.1 | `def check_fx_intraday_row` | `fx.price_intraday` 行级门禁（UTC 瞬时、IANA 时区偏移一致、报价方向与状态-正值校验） | `src/domains/rmb_fx/gates.py:361` |
+| 公式与门禁 | §8 | `def parse_onoffshore_quote_archive` | 同刻在岸/离岸报价离线归档解析（CSV/JSON、时区归一、不落派生列、经 `gates.check_fx_intraday_row` 复核） | `src/domains/rmb_fx/onoffshore_adapter.py:260` |
+| 公式与门禁 | §8 | `def compute_onoffshore_spread` | 同刻在岸/离岸纯函数只读价差派生（`sampled_at_utc` 严格相等、`cny_per_usd`、`usd_cnh - usd_cny` 转 `pips`） | `src/domains/rmb_fx/onoffshore_adapter.py:451` |
+| 公式与门禁 | §8 | `def publish_onoffshore_archive_batches` | 串联 `publish_parquet_batch` 按 `core.release` → `fx.price_intraday` 顺序原子发布标准 Parquet 批次 | `src/domains/rmb_fx/onoffshore_adapter.py:360` |
+| 公式与门禁 | §8 | `OnOffshoreSpreadStore.spread_at` | 只读视图按 `as_of` 选版并在精确 `sampled_at_utc` 上派生同刻价差（同刻异载荷 Fail-Closed、撤回不复活、绝不跨时点拼接） | `src/domains/rmb_fx/onoffshore_adapter.py:696-707` |
+| 公式与门禁 | §8 | `OnOffshoreSpreadStore.spreads_in_window` | 只读视图在指定 UTC 窗口内枚举两侧共同瞬时并逐点派生 `OnOffshoreSpread` | `src/domains/rmb_fx/onoffshore_adapter.py:709-717` |

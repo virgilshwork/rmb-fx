@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from src.domains.rmb_fx.contracts import (
     AvailabilityBasis,
     Frequency,
-    FxPriceMonthEnd,
+    FxPriceIntraday, FxPriceMonthEnd,
     InstrumentKind,
     Layer,
     MacroObservation,
@@ -25,7 +25,7 @@ from src.domains.rmb_fx.contracts import (
     Measure,
     SeasonalAdjustment,
     Unit,
-    OBJECT_LAYERS,
+    OBJECT_LAYERS, PHASE1B_OBJECT_LAYERS,
     ObservationStatus,
     QuoteDirection,
     Release,
@@ -333,9 +333,10 @@ def check_references(
 def check_object_layer(obj: object, expected: Layer) -> None:
     """确认对象落在预期层：Canonical 事实表与报告层不得混发布。"""
     name = getattr(obj, "object_name", None)
-    if name not in OBJECT_LAYERS:
+    layer = OBJECT_LAYERS.get(name) or PHASE1B_OBJECT_LAYERS.get(name)
+    if layer is None:
         raise GateError("NOT_A_CONTRACT_OBJECT", f"未登记对象 {name!r}")
-    actual = OBJECT_LAYERS[name]
+    actual = layer
     if actual is not expected:
         raise GateError(
             "LAYER_MISMATCH", f"{name} 属 {actual.value} 层，不应出现在 {expected.value} 层"
@@ -357,6 +358,35 @@ def check_macro_series_row(row: MacroSeries) -> MacroSeries:
     return row
 
 
+def check_fx_intraday_row(row: FxPriceIntraday) -> FxPriceIntraday:
+    """fx.price_intraday 行：UTC 瞬时、IANA 时区偏移一致、方向与状态-正值校验。"""
+    for field in ("series_id", "release_id", "source_locator", "quote_timezone"):
+        _require_text(getattr(row, field), field)
+    if row.venue is not None:
+        _require_text(row.venue, "venue")
+    tz = _tz(row.quote_timezone)
+    sampled = _require_aware(row.sampled_at_utc, "sampled_at_utc")
+    if sampled.utcoffset() != timedelta(0):
+        raise GateError("FIELD_INVALID", f"sampled_at_utc 必须为 UTC 瞬时: {row.sampled_at_utc!r}")
+    quote_ts = _require_aware(row.quote_timestamp, "quote_timestamp")
+    if quote_ts != sampled:
+        raise GateError(
+            "FIELD_INVALID",
+            f"quote_timestamp={quote_ts.isoformat()} 与 sampled_at_utc={sampled.isoformat()} 不同瞬时",
+        )
+    if quote_ts.utcoffset() != tz.utcoffset(quote_ts):
+        raise GateError(
+            "FIELD_INVALID",
+            f"quote_timestamp 偏移与 quote_timezone={row.quote_timezone!r} 不一致",
+        )
+    check_enum(row.quote_direction, QuoteDirection, "quote_direction")
+    status = check_enum(row.status, ObservationStatus, "status")
+    check_status_value_consistency(status, row.value)
+    if status is ObservationStatus.REPORTED and float(row.value) <= 0.0:
+        raise GateError("AMOUNT_INVALID", "双边汇率报价必须为正数")
+    return row
+
+
 __all__ = [
     "GateError",
     "check_enum",
@@ -370,6 +400,7 @@ __all__ = [
     "check_safe_conversion_row",
     "check_calendar_row",
     "check_fx_price_row",
+    "check_fx_intraday_row",
     "check_macro_observation_row",
     "check_macro_series_row",
     "check_business_key_unique",
