@@ -1164,10 +1164,26 @@ def test_d5_s4_verified_date_only_real_gate_boundary_2026_11_16(tmp_path):
 # --------------------------------------------------------------------------- #
 # D7b · 特例宏观子表渲染与 checklist 条件键
 # --------------------------------------------------------------------------- #
+def _d7b_render_special_store(tmp_path):
+    out = tmp_path / "special_macro_render"
+    rows = [
+        ("us_fed_funds_upper", date(2025, 12, 18), date(2025, 12, 18), 4.50,
+         date(2025, 12, 18), ObservationStatus.REPORTED),
+        ("us_fed_funds_upper", date(2026, 9, 17), date(2026, 9, 17), 4.00,
+         date(2026, 9, 17), ObservationStatus.REPORTED),
+        ("us_fed_supp", date(2026, 9, 17), date(2026, 9, 17), None,
+         date(2026, 9, 17), ObservationStatus.SUPPRESSED),
+    ]
+    store = ViewStore()
+    store.load([rs.publish_macro(out, rid="d7b-special", at=datetime(2026, 10, 31, 18, 0, tzinfo=TZ8),
+                                 rows=rows)])
+    return store
+
+
 def _d7b_render_step_snapshot(tmp_path):
     rsmod = rs._mod()
     rd = _mod()
-    store = rs._d7b_special_store(tmp_path)
+    store = _d7b_render_special_store(tmp_path)
     stores = rs.world(tmp_path / "w", macro=store)
     built = rs.build(rsmod, stores, macro_step_rate_series=("us_fed_funds_upper", "us_fed_supp"))
     written = rsmod.write_report_snapshot(built, tmp_path / "snap")
