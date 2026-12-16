@@ -190,7 +190,7 @@ def declared_schema(object_name: str, schema_version: str) -> Mapping[str, str] 
     return SCHEMAS.get(object_name, {}).get(schema_version)
 
 
-# 这四类对象是"观测"，提交前必须带有 release 引用，且每行 release_id 都要有记录
+# 这五类对象是"观测"，提交前必须带有 release 引用，且每行 release_id 都要有记录
 REQUIRES_RELEASE: frozenset[str] = frozenset(
     {
         "macro.observation",

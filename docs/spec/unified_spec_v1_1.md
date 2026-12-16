@@ -44,12 +44,12 @@
 | 层 | 职责 | 代表模块 | 硬约束 |
 |---|---|---|---|
 | **Canonical 发布层** | 唯一写入方 | `contracts.py`、`gates.py`、`publish.py`、`parquet_batch.py` | 只走「暂存 → 回读校验 → 原子改名」；不读取未提交的 `.staging-*`；批次清单含 SHA-256 |
-| **只读分析 / 选版层** | 只读派生 | `view.py`、`fx_monthly.py`、`safe_view.py`、`yield_spread.py`、`monthly.py`、`versioning.py` | 严格只读已发布批次；不写 Canonical；同刻异载荷一律 Fail-Closed；`versioning.py` 为**共享选版内核（纯内存实现，不做任何持久化读写）** |
+| **只读分析 / 选版层** | 只读派生 | `view.py`、`fx_monthly.py`、`safe_view.py`、`yield_spread.py`、`monthly.py`、`versioning.py`、`workspace_views.py` | 严格只读已发布批次；不写 Canonical；同刻异载荷一律 Fail-Closed；`versioning.py` 为**共享选版内核（纯内存实现，不做任何持久化读写）** |
 | **独立报告与离线渲染层** | 冻结与出稿 | `policy_events.py`、`report_snapshot.py`、`renderer.py` | 只消费冻结快照与冻结人工事件清单；不联网、不重选版、不写 Canonical、不修改源快照 |
 
 **Phase 1b 离线解析适配器（纯离线，不含外网抓取）**：`adapter_base.py`、`fx_adapter.py`、`safe_adapter.py`、`macro_adapter.py`、`onoffshore_adapter.py` —— Canonical 发布前置离线解析适配器：纯离线读取本地归档文件，经既有 `gates` / `parquet_batch` 发布标准 Parquet 批次，不发起任何外网 I/O。
 
-模块级用途与出处（19 个文件，含 Phase 1b 纯离线归档解析适配器 5 个）见附录 A「模块路径」类别。
+模块级用途与出处（20 个文件，含 Phase 1b 纯离线归档解析适配器 5 个、只读分析视图层 1 个）见附录 A「模块路径」类别。
 
 ### 2.2.1 四组落盘物理路径模板
 
@@ -61,6 +61,7 @@
 | `report.render` | `{out_dir}/report.render/{report_kind}/{YYYY-MM}/v{N}/` | `renderer.py:826-828` |
 
 - 版本目录已存在一律拒绝覆盖（报告层不可变）；暂存目录统一前缀 `.staging-`，读侧拒读该前缀。
+- `workspace_views.py` 仅在内存 DuckDB 注册只读 SQL 视图（不写盘），输入只接受显式已发布 Parquet 批次目录/`BatchRef`，拒绝 `.staging-*` 与报告层目录及产物，且不扫描父目录。
 
 ### 2.3 依赖方向（禁止反向）
 
@@ -68,6 +69,7 @@
 - `policy_events.py` 只依赖标准库与 `contracts.Layer`，不导入 `report_snapshot` / `duckdb` / 任何 Store。
 - `renderer.py` 只做「读快照 → 出文本」，其入参白名单见第 7 章。
 - `adapter_base.py`、`fx_adapter.py`、`safe_adapter.py`、`macro_adapter.py` 与 `onoffshore_adapter.py` 只依赖标准库与 Canonical 发布 / 只读口径契约，不导入报告层或渲染层，不执行任何外网 I/O。
+- `workspace_views.py` 属只读分析/选版层：仅依赖标准库、`duckdb` 与既有只读/契约模块（`contracts`/`parquet_batch`/`versioning`/`view`/`fx_monthly`/`safe_view`/`yield_spread`/`monthly`），禁止导入 `report_snapshot` / `renderer` / `policy_events` 或网络库，禁止调用已废弃的按发布号排序择真只读接口；仅接受显式批次目录或 `BatchRef`，不扫描父目录、不读取 `.staging-*`、不加载报告层目录与产物，对源批次目录零写入。
 
 ---
 
@@ -199,6 +201,8 @@
 
 补充：
 
+- `SafeStore.rolling_net_3m`（只读派生）：连续三个月窗口 `[M-2, M-1, M]` 在同一 `as_of` 截面下取值，任一月 `missing`/`withdrawn`/`suppressed`/单边缺失即 `rolling_status="blocked"` 并置空滚动合计与均值（绝不拼凑 1–2 月残缺加总）；`workspace_views.py` 的 `rmb_fx_monthly` 宽视图严格分离代客结售汇 / 全口径结售汇 / 代客涉外收付款三路列，不含「净收款减净结汇」列，并在 `yield_status="omitted"` / `safe_status="omitted"` 时对应列全为 `NULL`。
+
 - **溯源两档**：`verifiable_source`（`verified_timestamp` / `verified_date_only`，来源 URL 非占位、`raw_uri` 非 fixture、`raw_sha256` 非空、日历口径写明真实出处）与 `synthetic_fixture`（占位来源 / 通用日历口径 / `file://fixture/`）。渲染时**两栏严格分列**，含合成条目时顶部必须保留警示。
 - **勾稽差值方向**：`self - official`；正负号原样保留，不取绝对值。
 
@@ -264,6 +268,13 @@
 - D6c 已落地 `macro_adapter.py`（`parse_macro_series_archive`、`parse_macro_observation_archive`、`parse_yield_daily_archive`、`parse_yield_calendar_archive`、`publish_macro_archive_batches`），复用 `adapter_base.py` 既有 14 个受控错码：宏观序列元数据 / 宏观观测（M/Q/E/D 与 1–2 月合并期）/ 中美 10Y 日频收益率（严格三等式、仅接受 pct 恒等别名、不静默换算）与债市交易日历纯离线归档解析及标准 Parquet 批次发布。
 - D6d 已落地 `onoffshore_adapter.py`（`parse_onoffshore_quote_archive`、`compute_onoffshore_spread`、`publish_onoffshore_archive_batches`、`OnOffshoreSpreadStore`、`OnOffshoreSpreadStore.spread_at`、`OnOffshoreSpreadStore.spreads_in_window`）与 `fx.price_intraday` 新 Canonical 对象（`FxPriceIntraday`，10 字段/10 列，`PHASE1B_OBJECT_LAYERS` 登记，`OBJECT_LAYERS`/`CANONICAL_OBJECTS` Phase 1a 基线不变）：复用 `adapter_base.py` 既有 14 个受控错码、零新增错码；只落单侧原始报价、不落派生价差列；同刻语义为显式偏移 `quote_timestamp` 与 IANA `quote_timezone` 偏移一致并归一 UTC `sampled_at_utc`；只读价差固定 `usd_cnh - usd_cny`（`pips`，1 pip = 0.0001，不做百分比），两侧 `sampled_at_utc` 严格相等、同 `available_at` 异载荷 Fail-Closed、撤回/屏蔽不复活；`RELEASE_GATE_TABLE_V1` 保持冻结不变，不接入报告层。
 - 仍**未授权**：外网抓取 / 重试 / 调度、生产目录写入、镜像构建与定时任务。
+
+### 8.3.2 Phase 1b 只读 DuckDB 分析视图与 SAFE 滚动三个月净额进展（Task D7a，纯离线）
+
+- D7a 已落地 `SafeStore.rolling_net_3m`（`safe_view.py`，复用既有 `CODE_SAFE_OBSERVATION_*` / `CODE_SAFE_PAIR_INCOMPLETE`，`safe_view.py` 错码维持 15 个）：统一 `as_of` 截面的连续 3 个月滚动净额与均值，跨年自然月窗口，任一月非 `ok` 即阻断且不输出 1–2 月残缺加总。
+- D7a 已落地只读分析视图层 `workspace_views.py`（`WorkspaceViews`、`VIEW_MACRO_OBSERVATIONS="macro_observations"`、`VIEW_RMB_FX_MONTHLY="rmb_fx_monthly"`、`MACRO_OBSERVATIONS_COLUMNS` 26 列、`RMB_FX_MONTHLY_COLUMNS` 31 列、`build_macro_observations`、`query_macro_observations_as_of`、`build_rmb_fx_monthly`）：复用 `ViewError` 并定义 11 个 `CODE_WORKSPACE_*` 顶层常量；`query_macro_observations_as_of` 调用共享内核 `versioning.select_as_of`（同刻异载荷抛 `VERSION_ORDER_UNVERIFIED`、`withdrawn` 保留 `value=None` 绝不复活旧值）；宽视图每月独立或统一 `as_of` 截面求值（默认无前视），`yield_batches=None` 时 `yield_status="omitted"`、`safe_batches=None` 时 `safe_status="omitted"`，不设「净收款减净结汇」列；拒绝 `.staging-*`、报告层目录/产物与父目录自动发现，对源批次零写入。
+- D7a 完成 D6d 复审 3 条 Suggestion 收口：`gates.py` DST 回拨换取价偏移判定（`astimezone(tz)`）、`onoffshore_adapter.py` `OnOffshoreSpreadStore.load` 单次 `load_batch` 读取并原子替换状态与 `registry`、`parquet_batch.py` `REQUIRES_RELEASE` 注释同步为「五类」。
+- 仍**未授权**：外网抓取 / 重试 / 调度、生产目录写入、镜像构建与定时任务；13 个月全量回填与五主线快照/渲染接入留给 D7b。
 
 ---
 
@@ -616,5 +627,25 @@
 | 公式与门禁 | §8 | `def parse_onoffshore_quote_archive` | 同刻在岸/离岸报价离线归档解析（CSV/JSON、时区归一、不落派生列、经 `gates.check_fx_intraday_row` 复核） | `src/domains/rmb_fx/onoffshore_adapter.py:260` |
 | 公式与门禁 | §8 | `def compute_onoffshore_spread` | 同刻在岸/离岸纯函数只读价差派生（`sampled_at_utc` 严格相等、`cny_per_usd`、`usd_cnh - usd_cny` 转 `pips`） | `src/domains/rmb_fx/onoffshore_adapter.py:451` |
 | 公式与门禁 | §8 | `def publish_onoffshore_archive_batches` | 串联 `publish_parquet_batch` 按 `core.release` → `fx.price_intraday` 顺序原子发布标准 Parquet 批次 | `src/domains/rmb_fx/onoffshore_adapter.py:360` |
-| 公式与门禁 | §8 | `OnOffshoreSpreadStore.spread_at` | 只读视图按 `as_of` 选版并在精确 `sampled_at_utc` 上派生同刻价差（同刻异载荷 Fail-Closed、撤回不复活、绝不跨时点拼接） | `src/domains/rmb_fx/onoffshore_adapter.py:696-707` |
-| 公式与门禁 | §8 | `OnOffshoreSpreadStore.spreads_in_window` | 只读视图在指定 UTC 窗口内枚举两侧共同瞬时并逐点派生 `OnOffshoreSpread` | `src/domains/rmb_fx/onoffshore_adapter.py:709-717` |
+| 公式与门禁 | §8 | `OnOffshoreSpreadStore.spread_at` | 只读视图按 `as_of` 选版并在精确 `sampled_at_utc` 上派生同刻价差（同刻异载荷 Fail-Closed、撤回不复活、绝不跨时点拼接） | `src/domains/rmb_fx/onoffshore_adapter.py:697-708` |
+| 公式与门禁 | §8 | `OnOffshoreSpreadStore.spreads_in_window` | 只读视图在指定 UTC 窗口内枚举两侧共同瞬时并逐点派生 `OnOffshoreSpread` | `src/domains/rmb_fx/onoffshore_adapter.py:710-718` |
+| 模块路径 | §2 | `src/domains/rmb_fx/workspace_views.py` | 面向工作区的纯离线只读 DuckDB 分析视图层（`macro_observations` 长视图与 `rmb_fx_monthly` 宽视图） | `src/domains/rmb_fx/workspace_views.py:1` |
+| 对象与字段 | §2 | `MACRO_OBSERVATIONS_COLUMNS`（26 列） | `series_id`:VARCHAR、`period_start`:DATE、`period_end`:DATE、`observation_date`:DATE、`value`:DOUBLE、`status`:VARCHAR、`source_locator`:VARCHAR、`release_id`:VARCHAR、`label_zh`:VARCHAR、`economy`:VARCHAR、`theme`:VARCHAR、`frequency`:VARCHAR、`measure`:VARCHAR、`unit`:VARCHAR、`seasonal_adjustment`:VARCHAR、`provider`:VARCHAR、`tenor`:VARCHAR、`available_at`:VARCHAR、`availability_basis`:VARCHAR、`published_date`:DATE、`published_at`:VARCHAR、`first_seen_at`:VARCHAR、`source_vintage`:VARCHAR、`source_url`:VARCHAR、`raw_uri`:VARCHAR、`raw_sha256`:VARCHAR | `src/domains/rmb_fx/workspace_views.py:61-88` |
+| 对象与字段 | §2 | `RMB_FX_MONTHLY_COLUMNS`（31 列） | `report_month`:DATE、`base_month`:DATE、`as_of`:VARCHAR、`fx_status`:VARCHAR、`safe_status`:VARCHAR、`yield_status`:VARCHAR、`usd_cny_level`:DOUBLE、`usd_cny_rmb_appreciation_pct`:DOUBLE、`usd_cny_self_mom_pct`:DOUBLE、`usd_cnh_level`:DOUBLE、`usd_cnh_rmb_appreciation_pct`:DOUBLE、`usd_cnh_self_mom_pct`:DOUBLE、`cfets_level`:DOUBLE、`cfets_official_mom_pct`:DOUBLE、`cfets_self_mom_pct`:DOUBLE、`cfets_reconciliation_diff_pp`:DOUBLE、`safe_conv_customer_net_mn`:DOUBLE、`safe_conv_customer_net_change_mn`:DOUBLE、`safe_conv_customer_rolling_3m_mn`:DOUBLE、`safe_conv_all_net_mn`:DOUBLE、`safe_conv_all_net_change_mn`:DOUBLE、`safe_conv_all_rolling_3m_mn`:DOUBLE、`safe_cb_customer_net_mn`:DOUBLE、`safe_cb_customer_net_change_mn`:DOUBLE、`safe_cb_customer_rolling_3m_mn`:DOUBLE、`yield_common_date`:DATE、`cn_10y_pct`:DOUBLE、`us_10y_pct`:DOUBLE、`cn_us_10y_spread_bp`:DOUBLE、`cn_us_10y_spread_change_bp`:DOUBLE、`yield_blocker_code`:VARCHAR | `src/domains/rmb_fx/workspace_views.py:90-122` |
+| 枚举与常量 | §2 | `VIEW_MACRO_OBSERVATIONS` | `macro_observations`（宏观观测全版本只读长视图名） | `src/domains/rmb_fx/workspace_views.py:46` |
+| 枚举与常量 | §2 | `VIEW_RMB_FX_MONTHLY` | `rmb_fx_monthly`（人民币汇率与供求月报只读宽视图名） | `src/domains/rmb_fx/workspace_views.py:47` |
+| 错码 | §7 | `CODE_WORKSPACE_BATCH_SET_INVALID` | `WORKSPACE_BATCH_SET_INVALID`（受控错码常量） | `src/domains/rmb_fx/workspace_views.py:49` |
+| 错码 | §7 | `CODE_WORKSPACE_BATCH_NOT_COMMITTED` | `WORKSPACE_BATCH_NOT_COMMITTED`（受控错码常量） | `src/domains/rmb_fx/workspace_views.py:50` |
+| 错码 | §7 | `CODE_WORKSPACE_REPORT_LAYER_FORBIDDEN` | `WORKSPACE_REPORT_LAYER_FORBIDDEN`（受控错码常量） | `src/domains/rmb_fx/workspace_views.py:51` |
+| 错码 | §7 | `CODE_WORKSPACE_REGISTRY_MISMATCH` | `WORKSPACE_REGISTRY_MISMATCH`（受控错码常量） | `src/domains/rmb_fx/workspace_views.py:52` |
+| 错码 | §7 | `CODE_WORKSPACE_SCOPE_UNSUPPORTED` | `WORKSPACE_SCOPE_UNSUPPORTED`（受控错码常量） | `src/domains/rmb_fx/workspace_views.py:53` |
+| 错码 | §7 | `CODE_WORKSPACE_DATA_CONFLICT` | `WORKSPACE_DATA_CONFLICT`（受控错码常量） | `src/domains/rmb_fx/workspace_views.py:54` |
+| 错码 | §7 | `CODE_WORKSPACE_MONTHS_INVALID` | `WORKSPACE_MONTHS_INVALID`（受控错码常量） | `src/domains/rmb_fx/workspace_views.py:55` |
+| 错码 | §7 | `CODE_WORKSPACE_AS_OF_NAIVE` | `WORKSPACE_AS_OF_NAIVE`（受控错码常量） | `src/domains/rmb_fx/workspace_views.py:56` |
+| 错码 | §7 | `CODE_WORKSPACE_VIEW_NOT_BUILT` | `WORKSPACE_VIEW_NOT_BUILT`（受控错码常量） | `src/domains/rmb_fx/workspace_views.py:57` |
+| 错码 | §7 | `CODE_WORKSPACE_NON_FINITE` | `WORKSPACE_NON_FINITE`（受控错码常量） | `src/domains/rmb_fx/workspace_views.py:58` |
+| 错码 | §7 | `CODE_WORKSPACE_CLOSED` | `WORKSPACE_CLOSED`（受控错码常量） | `src/domains/rmb_fx/workspace_views.py:59` |
+| 公式与门禁 | §6 | `SafeStore.rolling_net_3m` | SAFE 连续 3 个月滚动净额与均值派生（统一 `as_of` 截面、Fail-Closed 绝不拼凑残缺加总） | `src/domains/rmb_fx/safe_view.py:406-508` |
+| 公式与门禁 | §8 | `WorkspaceViews.build_macro_observations` | 只读加载 `macro.observation`/`core.release`/可选 `macro.series` 并注册 26 列 `macro_observations` 视图 | `src/domains/rmb_fx/workspace_views.py:395-569` |
+| 公式与门禁 | §8 | `WorkspaceViews.query_macro_observations_as_of` | 复用 `versioning.select_as_of` 按 `as_of` 选版（撤回不复活、同刻异载荷抛 `VERSION_ORDER_UNVERIFIED`） | `src/domains/rmb_fx/workspace_views.py:571-618` |
+| 公式与门禁 | §8 | `WorkspaceViews.build_rmb_fx_monthly` | 串联 FX/SAFE/YIELD 只读链路注册 31 列 `rmb_fx_monthly` 宽视图（无前视默认截面、同刻冲突 Fail-Closed） | `src/domains/rmb_fx/workspace_views.py:647-725` |

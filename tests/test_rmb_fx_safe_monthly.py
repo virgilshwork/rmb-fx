@@ -556,3 +556,192 @@ def test_compute_net_change_rejects_invalid_base_month_and_naive_as_of(tmp_path)
         store.compute_net_change("macro.observation", OCT, item="guard", scope="customer",
                                  currency="CNY")
     assert exc4.value.code == "SAFE_SCOPE_UNSUPPORTED"
+
+
+# --------------------------------------------------------------------------- #
+# D7a · SafeStore.rolling_net_3m
+# --------------------------------------------------------------------------- #
+def test_d7a_rolling_net_3m_cross_year_sign_flip_and_zero_normalization(tmp_path):
+    store = make_store([
+        publish_crossborder(tmp_path / "cb", rid="rb_3m",
+                            available_at=datetime(2026, 2, 5, 9, 0, tzinfo=CST),
+                            rows=[
+                                (date(2025, 11, 1), "total", "CNY", "customer", 600.0, 500.0),
+                                (date(2025, 12, 1), "total", "CNY", "customer", 250.0, 500.0),
+                                (date(2026, 1, 1), "total", "CNY", "customer", 650.0, 500.0),
+                            ]),
+        publish_conversion(tmp_path / "fx", rid="rc_3m",
+                           available_at=datetime(2026, 2, 5, 9, 0, tzinfo=CST),
+                           rows=[
+                               (date(2025, 11, 1), "total", Scope.CUSTOMER, "CNY", 530.0, 500.0),
+                               (date(2025, 12, 1), "total", Scope.CUSTOMER, "CNY", 560.0, 500.0),
+                               (date(2026, 1, 1), "total", Scope.CUSTOMER, "CNY", 590.0, 500.0),
+                           ]),
+    ])
+    res = store.rolling_net_3m(CROSSBORDER, date(2026, 1, 20), item="total", scope="customer",
+                               currency="CNY", as_of=datetime(2026, 2, 10, 9, 0, tzinfo=CST))
+    assert res["rolling_status"] == "ok" and res["blocker_code"] is None
+    assert res["window_months"] == ["2025-11-01", "2025-12-01", "2026-01-01"]
+    assert res["monthly_nets"] == {"2025-11-01": 100.0, "2025-12-01": -250.0, "2026-01-01": 150.0}
+    assert res["monthly_states"] == {"2025-11-01": "value", "2025-12-01": "value", "2026-01-01": "value"}
+    assert res["rolling_net_3m_mn"] == 0.0
+    assert res["rolling_avg_3m_mn"] == 0.0
+    assert str(res["rolling_net_3m_mn"]) == "0.0"
+    assert res["rolling_source"] == "computed_3m:safe.crossborder_monthly"
+    assert res["metric_name"] == "net_crossborder_mn" and res["report_month"] == "2026-01-01"
+    assert res["group"] == {"item": "total", "scope": "customer", "currency": "CNY"}
+    assert len(res) == 15
+    conv = store.rolling_net_3m(CONVERSION, date(2026, 1, 1), item="total", scope="customer",
+                                currency="CNY", as_of=datetime(2026, 2, 10, 9, 0, tzinfo=CST))
+    assert conv["rolling_net_3m_mn"] == 180.0
+    assert conv["rolling_avg_3m_mn"] == 60.0
+    assert conv["rolling_source"] == "computed_3m:safe.fx_conversion_monthly"
+
+
+def test_d7a_rolling_net_3m_unified_as_of_cutoff_and_revision_isolation(tmp_path):
+    store = make_store([
+        publish_crossborder(tmp_path / "b", rid="r_upd0",
+                            available_at=datetime(2026, 1, 5, 9, 0, tzinfo=CST),
+                            rows=[
+                                (date(2025, 11, 1), "total", "CNY", "customer", 600.0, 500.0),
+                                (date(2025, 12, 1), "total", "CNY", "customer", 700.0, 500.0),
+                                (date(2026, 1, 1), "total", "CNY", "customer", 800.0, 500.0),
+                            ]),
+        publish_crossborder(tmp_path / "b", rid="r_upd1",
+                            available_at=datetime(2026, 2, 1, 9, 0, tzinfo=CST),
+                            rows=[(date(2025, 12, 1), "total", "CNY", "customer", 750.0, 500.0)]),
+    ])
+    early = store.rolling_net_3m(CROSSBORDER, date(2026, 1, 1), item="total", scope="customer",
+                                 currency="CNY", as_of=datetime(2026, 1, 20, 9, 0, tzinfo=CST))
+    assert early["rolling_net_3m_mn"] == 600.0 and early["rolling_avg_3m_mn"] == 200.0
+    assert early["cutoff_source"] == "explicit as_of"
+    late = store.rolling_net_3m(CROSSBORDER, date(2026, 1, 1), item="total", scope="customer",
+                                currency="CNY", as_of=datetime(2026, 2, 2, 9, 0, tzinfo=CST))
+    assert late["rolling_net_3m_mn"] == 650.0
+    assert late["rolling_avg_3m_mn"] == 650.0 / 3.0
+    default = store.rolling_net_3m(CROSSBORDER, date(2026, 1, 1), item="total", scope="customer",
+                                   currency="CNY")
+    assert default["cutoff_source"] == "month_window default"
+    assert default["rolling_net_3m_mn"] == 600.0  # 2 月修订晚于 1 月 cutoff，无前视
+
+
+def test_d7a_rolling_net_3m_blocks_missing_withdrawn_suppressed_and_pair_incomplete(tmp_path):
+    months = [date(2025, 11, 1), date(2025, 12, 1), date(2026, 1, 1)]
+    base_rows = [(m, "total", "CNY", "customer", 600.0, 500.0) for m in months]
+
+    def build(case: str):
+        d = tmp_path / case
+        batches = []
+        for m in months:
+            if case == "missing" and m == months[2]:
+                continue
+            if case == "withdrawn" and m == months[1]:
+                batches.append(_publish_cb_status(
+                    d, rid=f"r_{case}_{m.isoformat()}", available_at=datetime(2026, 2, 5, 9, 0, tzinfo=CST),
+                    rows=[(m, "total", "CNY", "customer", None, None)], status=ObservationStatus.WITHDRAWN))
+            elif case == "suppressed" and m == months[2]:
+                batches.append(_publish_cb_status(
+                    d, rid=f"r_{case}_{m.isoformat()}", available_at=datetime(2026, 2, 5, 9, 0, tzinfo=CST),
+                    rows=[(m, "total", "CNY", "customer", None, None)], status=ObservationStatus.SUPPRESSED))
+            else:
+                batches.append(publish_crossborder(
+                    d, rid=f"r_{case}_{m.isoformat()}", available_at=datetime(2026, 2, 5, 9, 0, tzinfo=CST),
+                    rows=[(m, "total", "CNY", "customer", 600.0, 500.0)]))
+        for rel in batches:
+            pass
+        return make_store(batches)
+
+    expected = {
+        "missing": ("2026-01-01", "SAFE_OBSERVATION_MISSING"),
+        "withdrawn": ("2025-12-01", "SAFE_OBSERVATION_WITHDRAWN"),
+        "suppressed": ("2026-01-01", "SAFE_OBSERVATION_SUPPRESSED"),
+    }
+    for case, (blocked_month, code) in expected.items():
+        store = build(case)
+        res = store.rolling_net_3m(CROSSBORDER, date(2026, 1, 1), item="total", scope="customer",
+                                   currency="CNY", as_of=datetime(2026, 2, 10, 9, 0, tzinfo=CST))
+        assert res["rolling_status"] == "blocked"
+        assert res["rolling_net_3m_mn"] is None and res["rolling_avg_3m_mn"] is None
+        assert res["rolling_source"] is None
+        assert res["blocker_code"] == code
+        assert blocked_month in res["blocker_detail"]
+        assert res["monthly_nets"][blocked_month] is None
+        assert sum(1 for v in res["monthly_nets"].values() if v is not None) <= 2
+        with pytest.raises(ViewError) as exc:
+            store.rolling_net_3m(CROSSBORDER, date(2026, 1, 1), item="total", scope="customer",
+                                 currency="CNY", as_of=datetime(2026, 2, 10, 9, 0, tzinfo=CST),
+                                 strict=True)
+        assert exc.value.code == code
+
+    # 单边缺失（SAFE_PAIR_INCOMPLETE）在滚动窗口内阻断：用数据层残留的缺侧行验证
+    orig = make_store([
+        publish_crossborder(tmp_path / "okpair", rid="r_okp",
+                            available_at=datetime(2026, 2, 5, 9, 0, tzinfo=CST),
+                            rows=[(m, "total", "CNY", "customer", 600.0, 500.0) for m in months]),
+    ])
+    orig_monthly = orig.monthly_net
+
+    def fake_monthly_net(obj, month, **kw):
+        res = orig_monthly(obj, month, **kw)
+        if month == months[1]:
+            res = dict(res)
+            res.update({"net_status": "blocked", "net_mn": None,
+                        "blocker_code": "SAFE_PAIR_INCOMPLETE",
+                        "blocker_detail": "单边缺失"})
+        return res
+
+    orig.monthly_net = fake_monthly_net
+    pair_res = orig.rolling_net_3m(CROSSBORDER, date(2026, 1, 1), item="total", scope="customer",
+                                   currency="CNY", as_of=datetime(2026, 2, 10, 9, 0, tzinfo=CST))
+    assert pair_res["rolling_status"] == "blocked"
+    assert pair_res["blocker_code"] == "SAFE_PAIR_INCOMPLETE"
+    assert pair_res["rolling_net_3m_mn"] is None
+
+
+def test_d7a_rolling_net_3m_strict_mode_and_earliest_blocker_selection(tmp_path):
+    store = make_store([
+        _publish_cb_status(tmp_path / "b", rid="r_sep_ok",
+                           available_at=datetime(2026, 2, 5, 9, 0, tzinfo=CST),
+                           rows=[(date(2025, 11, 1), "total", "CNY", "customer", 600.0, 500.0)]),
+        _publish_cb_status(tmp_path / "b", rid="r_dec_wd",
+                           available_at=datetime(2026, 2, 5, 9, 0, tzinfo=CST),
+                           rows=[(date(2025, 12, 1), "total", "CNY", "customer", None, None)],
+                           status=ObservationStatus.WITHDRAWN),
+    ])
+    res = store.rolling_net_3m(CROSSBORDER, date(2026, 1, 1), item="total", scope="customer",
+                               currency="CNY", as_of=datetime(2026, 2, 10, 9, 0, tzinfo=CST))
+    assert res["rolling_status"] == "blocked"
+    # 按时间最早的非 ok 月份：2025-12-01 withdrawn（2026-01 也缺，但 12 月更早）
+    assert res["monthly_states"]["2025-12-01"] == "withdrawn"
+    assert res["monthly_states"]["2026-01-01"] == "missing"
+    assert res["blocker_code"] == "SAFE_OBSERVATION_WITHDRAWN"
+    assert "2025-12-01" in res["blocker_detail"]
+    assert res["monthly_nets"]["2025-11-01"] == 100.0
+    with pytest.raises(ViewError) as exc:
+        store.rolling_net_3m(CROSSBORDER, date(2026, 1, 1), item="total", scope="customer",
+                             currency="CNY", as_of=datetime(2026, 2, 10, 9, 0, tzinfo=CST),
+                             strict=True)
+    assert exc.value.code == "SAFE_OBSERVATION_WITHDRAWN"
+
+
+def test_d7a_rolling_net_3m_same_instant_ambiguous_naive_as_of_and_scope_guard(tmp_path):
+    at = datetime(2026, 2, 5, 9, 0, tzinfo=CST)
+    store = make_store([
+        publish_crossborder(tmp_path / "a", rid="r_amb1", available_at=at,
+                            rows=[(date(2025, 11, 1), "total", "CNY", "customer", 600.0, 500.0)]),
+        publish_crossborder(tmp_path / "a", rid="r_amb2", available_at=at,
+                            rows=[(date(2025, 11, 1), "total", "CNY", "customer", 650.0, 500.0)]),
+    ])
+    with pytest.raises(ViewError) as exc:
+        store.rolling_net_3m(CROSSBORDER, date(2026, 1, 1), item="total", scope="customer",
+                             currency="CNY", as_of=datetime(2026, 2, 10, 9, 0, tzinfo=CST),
+                             strict=False)
+    assert exc.value.code == "SAFE_AVAILABLE_AT_AMBIGUOUS"
+    with pytest.raises(ViewError) as exc2:
+        store.rolling_net_3m(CROSSBORDER, date(2026, 1, 1), item="total", scope="customer",
+                             currency="CNY", as_of=datetime(2026, 2, 10, 9, 0))
+    assert exc2.value.code == "AS_OF_NAIVE"
+    with pytest.raises(ViewError) as exc3:
+        store.rolling_net_3m("macro.observation", date(2026, 1, 1), item="total", scope="customer",
+                             currency="CNY")
+    assert exc3.value.code == "SAFE_SCOPE_UNSUPPORTED"

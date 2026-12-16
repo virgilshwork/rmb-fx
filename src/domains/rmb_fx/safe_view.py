@@ -403,11 +403,125 @@ class SafeStore:
             "blocker_detail": None,
         }
 
+    def rolling_net_3m(
+        self,
+        object_name: str,
+        month: date,
+        *,
+        item: str,
+        scope: str,
+        currency: str,
+        as_of: datetime | None = None,
+        strict: bool = False,
+    ) -> dict:
+        """连续三个月滚动净额：统一 as_of 截面，缺任一月绝不拼凑 1–2 月残缺加总。"""
+        if object_name not in SAFE_OBJECTS:
+            raise ViewError(
+                "SAFE_SCOPE_UNSUPPORTED", f"object_name={object_name!r} 不在 SAFE 范围"
+            )
+        curr_window = month_window(month)
+        m2 = curr_window.period_start
+        m0 = _shift_month(m2, -2)
+        m1 = _shift_month(m2, -1)
+        months = (m0, m1, m2)
+        cutoff = curr_window.cutoff if as_of is None else as_of
+        if cutoff.tzinfo is None or cutoff.tzinfo.utcoffset(cutoff) is None:
+            raise ViewError("AS_OF_NAIVE", "显式 as_of 必须带时区")
+        cutoff_source = "explicit as_of" if as_of is not None else "month_window default"
+
+        results = [
+            self.monthly_net(
+                object_name, m, item=item, scope=scope, currency=currency,
+                as_of=cutoff, strict=False,
+            )
+            for m in months
+        ]
+        window_months = [m.isoformat() for m in months]
+        monthly_states = {
+            m.isoformat(): res["state"] for m, res in zip(months, results)
+        }
+        monthly_nets = {
+            m.isoformat(): (
+                _normalize_zero(float(res["net_mn"]))
+                if res["net_status"] == "ok"
+                and res["net_mn"] is not None
+                and not isinstance(res["net_mn"], bool)
+                and math.isfinite(res["net_mn"])
+                else None
+            )
+            for m, res in zip(months, results)
+        }
+        base = {
+            "object_name": object_name,
+            "metric_name": results[0]["metric_name"],
+            "report_month": m2.isoformat(),
+            "window_months": window_months,
+            "as_of": cutoff.isoformat(),
+            "cutoff_source": cutoff_source,
+            "group": {"item": item, "scope": scope, "currency": currency},
+            "monthly_states": monthly_states,
+            "monthly_nets": monthly_nets,
+        }
+
+        blocker_code = None
+        blocker_detail = None
+        for m, res in zip(months, results):
+            net_mn = res["net_mn"]
+            if (
+                res["net_status"] != "ok"
+                or net_mn is None
+                or isinstance(net_mn, bool)
+                or not math.isfinite(net_mn)
+            ):
+                blocker_code = res["blocker_code"] or CODE_SAFE_PAIR_INCOMPLETE
+                blocker_detail = (
+                    f"滚动3月窗口首个阻断月份 {m.isoformat()}: {res['blocker_detail']}"
+                )
+                break
+
+        if blocker_code is None:
+            total = sum(float(res["net_mn"]) for res in results)
+            avg = total / 3.0
+            if not (math.isfinite(total) and math.isfinite(avg)):
+                blocker_code = CODE_SAFE_PAIR_INCOMPLETE
+                blocker_detail = "滚动3月窗口合计或均值非有限"
+        if blocker_code is not None:
+            if strict:
+                raise ViewError(blocker_code, blocker_detail)
+            return {
+                **base,
+                "rolling_net_3m_mn": None,
+                "rolling_avg_3m_mn": None,
+                "rolling_source": None,
+                "rolling_status": "blocked",
+                "blocker_code": blocker_code,
+                "blocker_detail": blocker_detail,
+            }
+        return {
+            **base,
+            "rolling_net_3m_mn": _normalize_zero(total),
+            "rolling_avg_3m_mn": _normalize_zero(avg),
+            "rolling_source": f"computed_3m:{object_name}",
+            "rolling_status": "ok",
+            "blocker_code": None,
+            "blocker_detail": None,
+        }
+
     def count(self) -> dict[str, int]:
         return {
             "safe_obs": self._conn.execute("SELECT count(*) FROM safe_obs").fetchone()[0],
             "release": self._conn.execute("SELECT count(*) FROM release").fetchone()[0],
         }
+
+
+def _shift_month(first: date, delta_months: int) -> date:
+    total = first.year * 12 + (first.month - 1) + delta_months
+    year, month_idx = divmod(total, 12)
+    return date(year, month_idx + 1, 1)
+
+
+def _normalize_zero(value: float) -> float:
+    return 0.0 if value == 0.0 else float(value)
 
 
 __all__ = [
