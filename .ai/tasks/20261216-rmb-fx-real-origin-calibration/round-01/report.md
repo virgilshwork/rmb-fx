@@ -102,3 +102,11 @@
 - `safe_crossborder`/`safe_conversion` 的 `subitem_rules` 现真实调用 `check_safe_subitem_reconciliation(..., tolerance_mn=0.01)`（异常目前被吸收，双层金额判定未细化）。
 - 仍有未关闭项：五族临时 Parquet 发布、只读 Store 回放与 `classify_provenance` 未接；`_headline_check` 仍只支持 `row_count`/`available_rows`；测试 #1 未覆盖 10 子族及临时批次；MF-8 全量 15 组、A1/B1/B2/B3 独立 CLI、最新 head CI 均未执行/取证。**仍不可宣称收口或送审。**
 - 本轮仅实测新增测试 `10 passed in 0.50s`；AC-2 / AC-5 / AC-6 维持 BLOCKED / 未验证。
+
+
+## 10. Round-02 最终实测与勘误（append-only）
+
+- 代码/测试已提交 `7209c72891f144772698af4c4bff7d4b14723e20`。测试 #1 覆盖 10 子族及五族 `tmp_batches` 的 `manifest.json`/`rows.parquet`，断言 10 条 PASS、FX `verifiable_source`、hash 零改动；新增测试实测 `10 passed in 3.38s`。
+- 15 组本地冻结镜像：G1 7 / G2 24 / G3 39 / G4 71 / G5 12 / G6 19 / G7 19 / G8 18 / G9 16 / SPEC1 20 / SPEC2 12 / SPEC3 14 / NEW 10；全量 `test_rmb_fx_*.py` **428 passed in 579.70s**，全量 `tests/` **453 passed in 577.93s**，均 EXIT=0。
+- 独立 CLI 负向：A1 删脚本 **EXIT=1，10 failed**；B1 缺目录 **EXIT=2，CALIB_INPUT_DIR_MISSING**（摘要已刷新）；B2 哈希篡改 + 0 字节 + 伪 PDF + 大小不符 **EXIT=2**，命中 `CALIB_RAW_HASH_MISMATCH` / `CALIB_RAW_EMPTY` / `CALIB_UNSUPPORTED_BINARY_FORMAT` / `CALIB_BYTE_SIZE_MISMATCH`；B3 SAFE 负金额 **EXIT=1，overall_status=FAIL，blocked_records=[]**，失败码 `ADAPTER_VALUE_INVALID`。
+- 对 §3 的旧表述以本节为准：B2/B3 已独立 CLI 实跑、测试 #1 已覆盖 10 子族；AC-2 / AC-5 / AC-6 仍为 **BLOCKED / 未验证**。
