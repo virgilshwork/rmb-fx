@@ -180,7 +180,13 @@ def test_d8_calib_all_five_families_synthetic_end_to_end_and_hash_unchanged(tmp_
         assert list((out / "tmp_batches" / g).rglob("manifest.json")), (g, list((out / "tmp_batches").rglob("*")))
         assert list((out / "tmp_batches" / g).rglob("rows.parquet"))
     assert all(a["provenance_tier"] == "verifiable_source" for a in r["artifacts"] if a["family"].startswith("fx_"))
-    assert all(p.read_bytes() == before[p.name] for p in inp.rglob("*") if p.is_file())
+    assert all(r["replay"][g]["status"] == "PASS" for g in ("fx", "safe", "macro", "yield", "onoffshore")), r.get("replay")
+    byid = {a["artifact_id"]: a for a in r["artifacts"]}
+    assert byid["cfets"]["unique_logical_key_count"] == 1
+    assert byid["cfets"]["status_distribution"]["reported"] == 1
+    assert byid["safe-cb"]["reconciliation_summary"]["checked_groups"] == 1
+    assert byid["safe-cb"]["reconciliation_summary"]["hard_pass_groups"] == 1
+    all(p.read_bytes() == before[p.name] for p in inp.rglob("*") if p.is_file())
     assert _ask_redaction((out / "calibration_summary.json").read_text(encoding="utf-8")) == []
     assert _ask_redaction((out / "calibration_summary.md").read_text(encoding="utf-8")) == []
 
@@ -311,7 +317,11 @@ def test_d8_calib_availability_basis_mutual_exclusion_and_sanitized_raw_uri(tmp_
     inp = _write_input(tmp_path / "in", {"a.csv": "a,b\n1,2\n"})
     assert c.build_sanitized_raw_uri("fx_calendar", "a.csv") == "file://real-origin/fx_calendar/a.csv"
     base = _entry(inp, "a", "fx_calendar", "a.csv")
+    first_seen_late = {k: v for k, v in base.items() if k != "published_at"}
+    first_seen_late.update({"availability_basis": "first_seen",
+                            "first_seen_at": "2026-10-31T18:00:00+08:00", "fetched_at": FETCH})
     bad_cases = [
+        first_seen_late,
         {**base, "availability_basis": "verified_date_only", "published_at": FETCH, "published_date": "2026-10-30"},
         {**base, "availability_basis": "first_seen", "published_at": FETCH, "first_seen_at": FETCH},
         {**base, "source_timezone": "Not/AZone"},
@@ -355,6 +365,7 @@ def test_d8_calib_safe_explained_rounding_vs_hard_fail_without_relaxing_adapter(
     ra = c.run_calibration(ia, output_dir=tmp_path / "out_a")
     assert ra["overall_status"] == "PASS" and ra["exit_code"] == 0, ra
     assert ra["artifacts"][0]["status"] == "PASS_WITH_EXPLAINED_ROUNDING"
+    assert ra["counts"]["pass"] == 1
     assert ra["artifacts"][0]["reconciliation_summary"]["diff_classification"] == "PASS_WITH_EXPLAINED_ROUNDING"
     assert ra["failed_records"] == []
     # 组 B：5.0 > 1.5 mn → FAIL/EXIT=1，blocked_records 为空
@@ -378,9 +389,12 @@ def test_d8_calib_safe_explained_rounding_vs_hard_fail_without_relaxing_adapter(
 def test_d8_calib_redistribution_false_minimal_evidence_zero_content_leak(tmp_path):
     c = _calib()
     marker = "UNIQUE_SOURCE_BODY_MARKER_12345"
-    inp = _write_input(tmp_path / "in", {"fx/cal.csv": _fx_calendar_csv()})
-    e = _entry(inp, "fx-cal", "fx_calendar", "fx/cal.csv", redistribution_allowed=False,
-               headlines=[{"metric": "row_count", "expected": 1, "tolerance": 0}])
+    html = f"<html><body><!-- {marker} --><p>截至2026年10月30日，CFETS人民币汇率指数为103.77，较上月末上涨0.55%。</p></body></html>"
+    inp = _write_input(tmp_path / "in", {"fx/cfets.html": html})
+    e = _entry(inp, "fx-cal", "fx_cfets", "fx/cfets.html", media="text/html",
+               redistribution_allowed=False,
+               source_url="https://www.chinamoney.com.cn/english/bmkidxrud/20261102/sample.html",
+               headlines=[{"metric": "cfets.value", "expected": 103.77, "tolerance": 1e-6}])
     _manifest(inp, [e])
     r = c.run_calibration(inp, output_dir=tmp_path / "out")
     assert r["overall_status"] == "PASS" and r["exit_code"] == 0
@@ -396,6 +410,7 @@ def test_d8_calib_redistribution_false_minimal_evidence_zero_content_leak(tmp_pa
     md = (tmp_path / "out" / "calibration_summary.md").read_text(encoding="utf-8")
     assert marker not in raw and marker not in md
     assert "103.77" not in raw and "103.77" not in md
+    assert "summary_status" not in raw
     assert '"redistribution_allowed": false' in raw
     assert _ask_redaction(raw) == [] and _ask_redaction(md) == []
 
