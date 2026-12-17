@@ -557,7 +557,7 @@ def test_d8_calib_redistribution_false_minimal_evidence_zero_content_leak(tmp_pa
     orig = WorkspaceViews.query_macro_observations_as_of
     token = "SECRET_LEAK_TOKEN_999"
     def leak(self, *a, **k):
-        raise RuntimeError(token + " /home/private/secret/path")
+        raise RuntimeError(token + " relative/private/secret/path")
     WorkspaceViews.query_macro_observations_as_of = leak
     try:
         rl = c.run_calibration(im, output_dir=tmp_path / "out_leak")
