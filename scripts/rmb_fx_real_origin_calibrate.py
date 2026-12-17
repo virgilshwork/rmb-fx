@@ -518,6 +518,9 @@ def _safe_reconcile(rows: Any, entry: Mapping[str, Any]) -> tuple[dict[str, Any]
         for bucket in groups.values():
             if parent not in bucket or not all(c in bucket for c in children):
                 continue
+            if any(getattr(getattr(bucket[x], "status", None), "value", getattr(bucket[x], "status", None)) != "reported"
+                   for x in [parent, *children]):
+                continue
             diffs = []
             for attr in attrs:
                 try:
@@ -641,7 +644,8 @@ def _rows_of(parsed: Any) -> list[Any]:
 
 
 def _publish_and_replay_families(collected: Mapping[str, list[tuple[Any, Any]]], out_dir: Path,
-                                  published_at: datetime, report: dict[str, Any]) -> None:
+                                  published_at: datetime, report: dict[str, Any],
+                                  replay_as_of: datetime | None = None) -> None:
     from src.domains.rmb_fx import fx_adapter as fa, macro_adapter as ma, onoffshore_adapter as oa, safe_adapter as sa
     from src.domains.rmb_fx.fx_monthly import FxStore, classify_provenance
     from src.domains.rmb_fx.safe_view import SafeStore
@@ -650,6 +654,8 @@ def _publish_and_replay_families(collected: Mapping[str, list[tuple[Any, Any]]],
     from src.domains.rmb_fx.workspace_views import WorkspaceViews
     from src.domains.rmb_fx.yield_spread import YieldSpreadStore
     from src.domains.rmb_fx.onoffshore_adapter import OnOffshoreSpreadStore
+    replay_as_of = replay_as_of or published_at
+    report["replay_as_of"] = replay_as_of.isoformat()
     replay: dict[str, Any] = report.setdefault("replay", {})
     base = out_dir / "tmp_batches"
     def grant(group: str, func):
@@ -678,12 +684,15 @@ def _publish_and_replay_families(collected: Mapping[str, list[tuple[Any, Any]]],
             st = FxStore()
             try:
                 st.load([res.calendar_manifest.path, res.fx_manifest.path])
-                sids = sorted({r.series_id for p in fxr for r in _rows_of(p) if hasattr(r, "series_id")})
-                months = sorted({r.report_month for p in fxr for r in _rows_of(p) if hasattr(r, "report_month")})
+                sids = sorted({r.series_id for r in rows if hasattr(r, "series_id")})
+                months = sorted({r.report_month for r in rows if hasattr(r, "report_month")})
                 if sids and months:
-                    st.provenance_table(sids, months, as_of=published_at)
-                if len(months) >= 2 and sids:
-                    st.compute_mom(sids[0], months[-1], as_of=published_at)
+                    st.provenance_table(sids, months, as_of=replay_as_of)
+                if len(months) >= 2:
+                    for sid in sids:
+                        st.compute_mom(sid, months[-1], as_of=replay_as_of)
+                replay["fx"] = {"status": "PASS", "series_checked": sids,
+                                "visible_count": len(months)}
             finally:
                 st.conn.close()
             return res
@@ -704,12 +713,12 @@ def _publish_and_replay_families(collected: Mapping[str, list[tuple[Any, Any]]],
                 if cb:
                     r = cb[0]
                     st.monthly_net("safe.crossborder_monthly", r.period_month, item=r.item,
-                                   scope=str(r.scope), currency=r.currency, as_of=published_at, strict=False)
+                                   scope=str(r.scope), currency=r.currency, as_of=replay_as_of, strict=False)
                 if cv:
                     r = cv[0]
                     st.monthly_net("safe.fx_conversion_monthly", r.period_month, item=r.item,
                                    scope=getattr(r.scope, "value", str(r.scope)), currency=r.currency,
-                                   as_of=published_at, strict=False)
+                                   as_of=replay_as_of, strict=False)
             finally:
                 st.conn.close()
             return res
@@ -729,13 +738,20 @@ def _publish_and_replay_families(collected: Mapping[str, list[tuple[Any, Any]]],
                 try:
                     vs.load([res.observation_manifest.path])
                     mr = MonthlyReport(vs)
-                    seen = {r.series_id for r in obs}
-                    if "cn_cpi_yoy" in seen:
-                        mr.get("cn_cpi_yoy", date(2026, 10, 1), as_of=published_at)
-                    if "us_fed_upper" in seen:
-                        mr.get_step_rate("us_fed_upper", date(2026, 10, 1), as_of=published_at)
-                    if "cn_ind_ytd_yoy" in seen:
-                        mr.get_jan_feb_combined("cn_ind_ytd_yoy", date(2026, 2, 1), as_of=published_at)
+                    series_by_id = {s.series_id: s for s in series}
+                    queries = 0
+                    for r in obs:
+                        sid = r.series_id
+                        meta = series_by_id.get(sid)
+                        freq = getattr(getattr(meta, "frequency", None), "value", getattr(meta, "frequency", None))
+                        if freq == "E":
+                            mr.get_step_rate(sid, r.period_end.replace(day=1), as_of=replay_as_of); queries += 1
+                        elif r.period_start.month == 1 and r.period_start.day == 1 and r.period_end.month == 2:
+                            mr.get_jan_feb_combined(sid, date(r.period_start.year, 2, 1), as_of=replay_as_of); queries += 1
+                            mr.get(sid, date(r.period_start.year, 2, 1), as_of=replay_as_of); queries += 1
+                        elif r.period_start.day == 1 and (r.period_start.year, r.period_start.month) == (r.period_end.year, r.period_end.month):
+                            mr.get(sid, r.period_start, as_of=replay_as_of); queries += 1
+                    replay["macro"] = {"status": "PASS", "queries_executed": queries}
                 finally:
                     vs.conn.close()
                 with WorkspaceViews(macro_batches=[res.observation_manifest.path],
@@ -757,7 +773,7 @@ def _publish_and_replay_families(collected: Mapping[str, list[tuple[Any, Any]]],
                 ys.load([res.calendar_manifest.path, res.observation_manifest.path])
                 months = sorted({getattr(r, "observation_date", None) for r in obs if getattr(r, "observation_date", None)})
                 if months:
-                    ys.monthly_spread(months[0].replace(day=1), as_of=published_at, strict=False)
+                    ys.monthly_spread(months[0].replace(day=1), as_of=replay_as_of, strict=False)
             finally:
                 ys.conn.close()
             return res
@@ -772,9 +788,9 @@ def _publish_and_replay_families(collected: Mapping[str, list[tuple[Any, Any]]],
                 published_at=published_at)
             st = OnOffshoreSpreadStore()
             st.load([res.intraday_manifest.path])
-            instants = st.list_common_instants(as_of=published_at)
+            instants = st.list_common_instants(as_of=replay_as_of)
             if instants:
-                st.spread_at(instants[0], as_of=published_at)
+                st.spread_at(instants[0], as_of=replay_as_of)
             return res
         grant("onoffshore", opub)
 
@@ -803,37 +819,8 @@ def run_calibration(input_dir: Path | None, *, manifest_path: Path | None = None
     catalog: dict[str, Any] = {}
     pre_digests: dict[str, tuple[int, str]] = {}
     collected: dict[str, list[tuple[Any, Any]]] = {}
-    fx_cal_basis = None
-    for entry in entries:
-        if entry["family"] == "fx_calendar":
-            try:
-                txt = (input_dir / entry["file_name"]).read_text(encoding="utf-8")
-                lines = txt.splitlines()
-                if lines:
-                    cols = [c.strip() for c in lines[0].split(",")]
-                    if "basis" in cols:
-                        idx = cols.index("basis")
-                        vals = [ln.split(",")[idx].strip() for ln in lines[1:] if len(ln.split(",")) > idx and ln.strip()]
-                        if vals:
-                            fx_cal_basis = vals[0]
-            except Exception:
-                pass
-    for entry in sorted(entries, key=lambda e: (e["family"], e["artifact_id"])):
-        if entry["family"] != "macro_series":
-            continue
-        try:
-            from src.domains.rmb_fx import macro_adapter as ma
-            from src.domains.rmb_fx import adapter_base as ab
-            p = (input_dir / entry["file_name"]).resolve(strict=False)
-            if p.is_file() and p.is_relative_to(input_dir.resolve()):
-                art = ab.read_raw_artifact(p, raw_uri=build_sanitized_raw_uri("macro_series", entry["file_name"]),
-                                           media_type=entry["media_type"],
-                                           expected_raw_sha256=entry["raw_sha256"],
-                                           archive_root=input_dir)
-                catalog = {r.series_id: r for r in ma.parse_macro_series_archive(art)}
-        except Exception:
-            pass
-    for entry in sorted(entries, key=lambda e: (e["family"], e["artifact_id"])):
+    fx_cal_basis_by_series: dict[str, str] = {}
+    for entry in sorted(entries, key=lambda e: ({"fx_calendar": 0, "macro_series": 0, "yield_calendar": 0}.get(e["family"], 1), e["family"], e["artifact_id"])):
         aid, fam = entry["artifact_id"], entry["family"]
         rel = entry["file_name"]
         path = (input_dir / rel).resolve(strict=False)
@@ -841,7 +828,7 @@ def run_calibration(input_dir: Path | None, *, manifest_path: Path | None = None
             "artifact_id": aid, "family": fam,
             "redistribution_allowed": entry["redistribution_allowed"],
             "byte_size": None, "raw_sha256": None, "hash_unchanged": None,
-            "period_coverage": {"start": entry["period_start"], "end": entry["period_end"]},
+            "period_coverage": f"{entry['period_start']}..{entry['period_end']}",
             "availability_basis": entry["availability_basis"], "provenance_tier": None,
             "status": None, "blocked_or_error_code": None, "row_count": 0,
             "unique_logical_key_count": 0,
@@ -856,11 +843,13 @@ def run_calibration(input_dir: Path | None, *, manifest_path: Path | None = None
         if not path.is_relative_to(input_dir.resolve()):
             report["blocked_records"].append(_block("CALIB_SYMLINK_ESCAPE", scope="artifact", artifact_id=aid, family=fam))
             rec["status"] = "BLOCKED"
+            rec["blocked_or_error_code"] = "CALIB_SYMLINK_ESCAPE"
             report["artifacts"].append(rec)
             continue
         if not path.is_file():
             report["blocked_records"].append(_block("CALIB_RAW_MISSING", scope="artifact", artifact_id=aid, family=fam))
             rec["status"] = "BLOCKED"
+            rec["blocked_or_error_code"] = "CALIB_RAW_MISSING"
             report["artifacts"].append(rec)
             continue
         try:
@@ -879,12 +868,21 @@ def run_calibration(input_dir: Path | None, *, manifest_path: Path | None = None
         except CalibrationError as exc:
             report["blocked_records"].append(_block(exc.code, scope="artifact", artifact_id=aid, family=fam))
             rec["status"] = "BLOCKED"
+            rec["blocked_or_error_code"] = exc.code
             report["artifacts"].append(rec)
             continue
         pre_digests[aid] = (len(sample), actual_sha)
         rows, err, parsed, release = _calibrate_with_adapter(entry, path, input_dir, catalog, out_dir / "tmp_batches")
         if err is None:
             collected.setdefault(fam, []).append((release, parsed))
+            if fam == "fx_calendar":
+                for cr in _rows_of(parsed):
+                    if hasattr(cr, "series_id") and hasattr(cr, "basis"):
+                        fx_cal_basis_by_series[cr.series_id] = cr.basis
+            if fam == "macro_series":
+                for sr in _rows_of(parsed):
+                    if hasattr(sr, "series_id"):
+                        catalog[sr.series_id] = sr
         rec["row_count"] = rows
         # D8-5 聚合字段（按解析对象真实计算；无法计算时保持 n/a/null）
         try:
@@ -911,7 +909,12 @@ def run_calibration(input_dir: Path | None, *, manifest_path: Path | None = None
                 meta = {"availability_basis": entry["availability_basis"], "source_url": entry["source_url"],
                         "raw_uri": build_sanitized_raw_uri(fam, entry["file_name"]),
                         "raw_sha256": release.raw_sha256 if release is not None else entry["raw_sha256"]}
-                rec["provenance_tier"] = classify_provenance(fx_cal_basis, meta)
+                pr = _rows_of(parsed)
+                sid = getattr(pr[0], "series_id", None) if pr else None
+                cal_b = fx_cal_basis_by_series.get(sid)
+                if cal_b is None and pr:
+                    cal_b = getattr(pr[0], "basis", None)
+                rec["provenance_tier"] = classify_provenance(cal_b, meta)
             except Exception:
                 rec["provenance_tier"] = "n/a"
         status_override = None
@@ -946,7 +949,10 @@ def run_calibration(input_dir: Path | None, *, manifest_path: Path | None = None
                             "status_distribution", "reconciliation_summary", "headline_check_summary"}
             rec = {k: rec.get(k) for k in allowed_keys}
         report["artifacts"].append(rec)
-    _publish_and_replay_families(collected, out_dir, _parse_iso_dt(loaded["manifest"]["generated_at"]), report)
+    all_releases = [rel for items in collected.values() for rel, _ in items if rel is not None]
+    replay_as_of = as_of or (max(r.available_at for r in all_releases) if all_releases else _parse_iso_dt(loaded["manifest"]["generated_at"]))
+    _publish_and_replay_families(collected, out_dir, _parse_iso_dt(loaded["manifest"]["generated_at"]), report,
+                                  replay_as_of=replay_as_of)
     post = snapshot_file_digests(input_dir, [e for e in entries if e["artifact_id"] in pre_digests])
     changed = assert_origins_unchanged(pre_digests, post)
     report["hash_unchanged_all"] = all(changed.values()) if pre_digests else None
