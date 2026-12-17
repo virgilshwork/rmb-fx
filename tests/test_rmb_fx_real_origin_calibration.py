@@ -113,24 +113,73 @@ def _all_five_files():
 
 def test_d8_calib_all_five_families_synthetic_end_to_end_and_hash_unchanged(tmp_path):
     c = _calib()
-    files = _all_five_files()
+    files = {
+        "fx/cfets.html": "<html><body><p>截至2026年10月30日，CFETS人民币汇率指数为103.77，较上月末上涨0.55%。</p></body></html>",
+        "fx/bilateral.csv": "series_id,observed_date,value,quote_direction,time_basis\n"
+            "fx.usd_cny,2026-10-30,7.1200,cny_per_usd,16:30 CST closing\n"
+            "fx.usd_cnh,2026-10-30,7.1265,cny_per_usd,17:00 HKT closing\n",
+        "fx/cal.csv": "calendar_version,series_id,calendar_date,expected_value,basis,coverage_start,coverage_end\n"
+            "cal-cny-2026,fx.usd_cny,2026-10-30,true,CFETS 官方交易日历 2026 银行间市场公告版,2026-01-01,2026-12-31\n"
+            "cal-cnh-2026,fx.usd_cnh,2026-10-30,true,香港离岸市场 2026 交易日历公告版,2026-01-01,2026-12-31\n"
+            "cal-cfets-2026,cfets.rmb_index,2026-10-30,true,CFETS 2026 年月末人民币汇率指数发布日历,2026-01-01,2026-12-31\n",
+        "safe/cb.csv": "period_month,item,currency,scope,original_unit,income,expenditure\n"
+            "2026-10,total,CNY,customer,亿元,51330.00,46160.00\n"
+            "2026-10,goods,CNY,customer,亿元,40000.00,36000.00\n"
+            "2026-10,services,CNY,customer,亿元,11330.00,10160.00\n",
+        "safe/cv.csv": "period_month,item,scope,currency,original_unit,settlement,sale\n"
+            "2026-10,total,customer,CNY,亿元,16800.00,13500.00\n"
+            "2026-10,total,bank_self,CNY,亿元,1362.00,965.00\n"
+            "2026-10,total,all,CNY,亿元,18162.00,14465.00\n",
+        "macro/series.csv": "series_id,label_zh,economy,theme,frequency,measure,unit,seasonal_adjustment,provider,definition,tenor,source_series_code\n"
+            "cn_cpi_yoy,居民消费价格同比,CN,price,M,yoy_pct,pct,NSA,NBS,国家统计局月度CPI同比,,CPI\n"
+            "us_fed_upper,美国联邦基金利率上限,US,external,E,level,pct,NA,FED,美联储政策利率阶梯上限,,DFEDTARU\n"
+            "cn_ind_ytd_yoy,工业增加值累计同比,CN,demand,M,ytd_yoy_pct,pct,NSA,NBS,国家统计局1-2月合并累计,,IND_YTD\n",
+        "macro/obs.csv": "series_id,period_start,period_end,observation_date,value,unit,status\n"
+            "cn_cpi_yoy,2026-10-01,2026-10-31,,0.4,pct,reported\n"
+            "us_fed_upper,2026-10-15,2026-10-15,2026-10-15,4.25,pct,reported\n"
+            "cn_ind_ytd_yoy,2026-01-01,2026-02-28,,5.8,pct,reported\n",
+        "yield/ydaily.csv": "series_id,observation_date,value,unit,status\n"
+            "yield.cn_10y,2026-10-30,2.15,pct,reported\n"
+            "yield.us_10y,2026-10-30,4.28,pct,reported\n",
+        "yield/ycal.csv": "calendar_version,series_id,calendar_date,expected_value,basis,coverage_start,coverage_end\n"
+            "cal-cn-bond-2026,yield.cn_10y,2026-10-30,true,中债估值中心 2026 年银行间债市交易日历,2026-01-01,2026-12-31\n"
+            "cal-us-tsy-2026,yield.us_10y,2026-10-30,true,美国财政部 2026 年国债市场交易日历,2026-01-01,2026-12-31\n",
+        "on/quote.csv": "series_id,quote_timestamp,quote_timezone,quote_direction,value,unit,status,venue\n"
+            "fx.usd_cny,2026-10-30T17:30:00+08:00,Asia/Shanghai,cny_per_usd,7.1200,cny_per_usd,reported,CFETS\n"
+            "fx.usd_cnh,2026-10-30T17:30:00+08:00,Asia/Hong_Kong,cny_per_usd,7.1265,cny_per_usd,reported,Reuters\n",
+    }
     inp = _write_input(tmp_path / "in", files)
+    fx_url = "https://www.chinamoney.com.cn/english/bmkidxrud/20261102/sample.html"
     entries = [
-        _entry(inp, "fx-cal", "fx_calendar", "fx/cal.csv"),
+        _entry(inp, "cfets", "fx_cfets", "fx/cfets.html", media="text/html", source_url=fx_url,
+               headlines=[{"metric": "cfets.value", "expected": 103.77, "tolerance": 1e-6}]),
+        _entry(inp, "bilateral", "fx_bilateral", "fx/bilateral.csv", source_url=fx_url),
+        _entry(inp, "fxcal", "fx_calendar", "fx/cal.csv", source_url=fx_url),
+        _entry(inp, "safe-cb", "safe_crossborder", "safe/cb.csv",
+               subitem_rules=[{"parent_item": "total", "child_items": ["goods", "services"]}],
+               headlines=[{"metric": "safe.net_mn", "expected": 517000.0, "tolerance": 1e-6}]),
         _entry(inp, "safe-cv", "safe_conversion", "safe/cv.csv"),
         _entry(inp, "macro-ser", "macro_series", "macro/series.csv"),
-        _entry(inp, "yield-cal", "yield_calendar", "yield/ycal.csv"),
+        _entry(inp, "macro-obs", "macro_observation", "macro/obs.csv",
+               period_start="2026-01-01", period_end="2026-10-31"),
+        _entry(inp, "yield-d", "yield_daily", "yield/ydaily.csv"),
+        _entry(inp, "yield-c", "yield_calendar", "yield/ycal.csv"),
         _entry(inp, "on-quote", "onoffshore_quote", "on/quote.csv"),
     ]
     _manifest(inp, entries)
     before = {p.name: p.read_bytes() for p in inp.rglob("*") if p.is_file()}
     out = tmp_path / "out"
     r = c.run_calibration(inp, output_dir=out)
-    assert r["overall_status"] == "PASS", r
-    assert all(f["status"] == "PASS" for f in r["families"])
-    assert all(a["hash_unchanged"] is True for a in r["artifacts"] if "hash_unchanged" in a) or r["hash_unchanged_all"] is True
+    assert r["overall_status"] == "PASS", " ".join(f"{a['artifact_id']}:{a['status']}:{a['blocked_or_error_code']}" for a in r["artifacts"] if a["status"] != "PASS")
+    assert r["exit_code"] == 0
+    assert len(r["artifacts"]) == 10
+    assert all(a["status"] == "PASS" for a in r["artifacts"]), r
+    assert all(a["hash_unchanged"] is True for a in r["artifacts"])
     assert r["hash_unchanged_all"] is True
-    assert (out / "tmp_batches").is_dir()
+    for g in ("fx", "safe", "macro", "yield", "onoffshore"):
+        assert list((out / "tmp_batches" / g).rglob("manifest.json")), (g, list((out / "tmp_batches").rglob("*")))
+        assert list((out / "tmp_batches" / g).rglob("rows.parquet"))
+    assert all(a["provenance_tier"] == "verifiable_source" for a in r["artifacts"] if a["family"].startswith("fx_"))
     assert all(p.read_bytes() == before[p.name] for p in inp.rglob("*") if p.is_file())
     assert _ask_redaction((out / "calibration_summary.json").read_text(encoding="utf-8")) == []
     assert _ask_redaction((out / "calibration_summary.md").read_text(encoding="utf-8")) == []
@@ -214,7 +263,7 @@ def test_d8_calib_symlink_escape_zero_byte_size_and_hash_mismatch_blocked(tmp_pa
     orig = c._calibrate_with_adapter
     def tamper(entry, path, *args, **kw):
         path.write_text("a,b\n9,9\n", encoding="utf-8")
-        return 1, None, []
+        return 1, None, [], None
     c._calibrate_with_adapter = tamper
     try:
         r3 = c.run_calibration(inp3, output_dir=tmp_path / "out3")

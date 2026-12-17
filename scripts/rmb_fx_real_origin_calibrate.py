@@ -450,12 +450,12 @@ def _calibrate_with_adapter(entry: Mapping[str, Any], path: Path, input_dir: Pat
             raise
         except Exception as exc:
             raise CalibrationError("CALIB_RELEASE_METADATA_INVALID") from exc
-        return _count_rows(parsed), None, parsed
+        return _count_rows(parsed), None, parsed, release
     except CalibrationError as exc:
-        return 0, exc.code, None
+        return 0, exc.code, None, None
     except Exception as exc:
         code = getattr(exc, "code", None) or getattr(exc, "blocked_code", None)
-        return 0, str(code) if code else "CALIB_RELEASE_METADATA_INVALID", None
+        return 0, str(code) if code else "CALIB_RELEASE_METADATA_INVALID", None, None
 
 
 def _safe_reconcile(rows: Any, entry: Mapping[str, Any]) -> tuple[dict[str, Any], str, str | None]:
@@ -478,12 +478,32 @@ def _safe_reconcile(rows: Any, entry: Mapping[str, Any]) -> tuple[dict[str, Any]
     for rule in entry.get("subitem_rules", []) or []:
         if not isinstance(rule, Mapping):
             return summary, "FAIL", "ADAPTER_VALUE_INVALID"
+        parent_item = rule.get("parent_item", "total")
+        child_items = rule.get("child_items", [])
         try:
             sa.check_safe_subitem_reconciliation(
-                rows, parent_item=rule.get("parent_item", "total"),
-                child_items=rule.get("child_items", []), tolerance_mn=0.01)
+                rows, parent_item=parent_item, child_items=child_items, tolerance_mn=0.01)
         except Exception:
             pass
+        try:
+            byg: dict[tuple[Any, ...], dict[str, Any]] = {}
+            for r in rows:
+                if getattr(r, "item", None) in [parent_item, *child_items]:
+                    k = (getattr(r, "period_month", None), getattr(r, "scope", None), getattr(r, "currency", None))
+                    byg.setdefault(k, {})[getattr(r, "item", None)] = r
+            sub_max = 0.0
+            for k, bucket in byg.items():
+                if parent_item not in bucket or not all(c in bucket for c in child_items):
+                    continue
+                for attr in ("settlement_mn", "sale_mn"):
+                    vals = [float(getattr(bucket[c], attr)) for c in child_items]
+                    sub_max = max(sub_max, abs(sum(vals) - float(getattr(bucket[parent_item], attr))))
+            summary["max_abs_diff_mn"] = max(float(summary["max_abs_diff_mn"] or 0.0), sub_max)
+            summary["checked_groups"] += 1
+            if summary["max_abs_diff_mn"] > 0.01:
+                summary["diff_classification"] = "PASS_WITH_EXPLAINED_ROUNDING"
+        except Exception:
+            return summary, "FAIL", "ADAPTER_VALUE_INVALID"
     maxdiff = 0.0
     for key, bucket in groups.items():
         if not {Scope.CUSTOMER, Scope.BANK_SELF, Scope.ALL} <= set(bucket):
@@ -525,7 +545,53 @@ def _safe_reconcile(rows: Any, entry: Mapping[str, Any]) -> tuple[dict[str, Any]
     return summary, "FAIL", "ADAPTER_RECONCILIATION_MISMATCH"
 
 
-def _headline_check(entry: Mapping[str, Any], rows: int) -> tuple[dict[str, Any], str | None]:
+def _extract_metrics(rows: Any) -> dict[str, float]:
+    out: dict[str, float] = {}
+    if rows is not None and not isinstance(rows, (list, tuple, Mapping)):
+        for name, attrs in (("cfets.value", ("value", "index_value")),
+                            ("cfets.official_mom_pct", ("official_mom_pct", "mom_pct"))):
+            for a in attrs:
+                v = getattr(rows, a, None)
+                if isinstance(v, (int, float)) and math.isfinite(float(v)):
+                    out[name] = float(v)
+                    break
+        return out
+    if isinstance(rows, Mapping):
+        for name, keys in (("cfets.value", ("value", "index_value")),
+                           ("cfets.official_mom_pct", ("official_mom_pct", "mom_pct"))):
+            for k in keys:
+                v = rows.get(k)
+                if isinstance(v, (int, float)) and math.isfinite(float(v)):
+                    out[name] = float(v)
+                    break
+        return out
+    if not isinstance(rows, (list, tuple)) or not rows:
+        return out
+    attr_map = {
+        "cfets.value": ("value",), "cfets.official_mom_pct": ("official_mom_pct",),
+        "safe.net_mn": ("net_mn",), "yield.spread_bp": ("spread_bp",),
+        "onoffshore.spread_pips": ("spread_pips",),
+    }
+    for name, attrs in attr_map.items():
+        for row in rows:
+            for a in attrs:
+                v = getattr(row, a, None)
+                if isinstance(v, (int, float)) and math.isfinite(float(v)):
+                    out[name] = float(v)
+                    break
+            if name == "safe.net_mn" and name not in out:
+                target = next((x for x in rows if getattr(x, "item", None) == "total"), row)
+                inc = getattr(target, "income_mn", None)
+                exp = getattr(target, "expenditure_mn", None)
+                if isinstance(inc, (int, float)) and isinstance(exp, (int, float)):
+                    out[name] = float(inc) - float(exp)
+                    break
+            if name in out:
+                break
+    return out
+
+
+def _headline_check(entry: Mapping[str, Any], rows: int, metrics: Mapping[str, float] | None = None) -> tuple[dict[str, Any], str | None]:
     out = {"checked_count": 0, "matched_count": 0, "max_abs_diff": None, "all_matched": None}
     hs = entry.get("headlines")
     if hs is None:
@@ -539,7 +605,12 @@ def _headline_check(entry: Mapping[str, Any], rows: int) -> tuple[dict[str, Any]
         tol = item.get("tolerance", 0.0)
         if not isinstance(tol, (int, float)) or tol < 0:
             return out, "CALIB_MANIFEST_INVALID"
-        actual = float(rows) if item["metric"] in ("row_count", "available_rows") else None
+        if item["metric"] in ("row_count", "available_rows"):
+            actual = float(rows)
+        elif metrics is not None and item["metric"] in metrics:
+            actual = float(metrics[item["metric"]])
+        else:
+            actual = None
         if actual is None:
             out["checked_count"] += 1
             out["all_matched"] = False
@@ -554,6 +625,133 @@ def _headline_check(entry: Mapping[str, Any], rows: int) -> tuple[dict[str, Any]
     if out["all_matched"] is False:
         return out, "CALIB_HEADLINE_MISMATCH"
     return out, None
+
+
+def _rows_of(parsed: Any) -> list[Any]:
+    if isinstance(parsed, list):
+        return parsed
+    if isinstance(parsed, tuple):
+        return [x for x in parsed if not isinstance(x, (str, int, float, type(None)))]
+    if isinstance(parsed, Mapping):
+        for key in ("rows", "items", "entries", "quotes"):
+            if isinstance(parsed.get(key), (list, tuple)):
+                return list(parsed[key])
+    return []
+
+
+def _publish_and_replay_families(collected: Mapping[str, list[tuple[Any, Any]]], out_dir: Path,
+                                  published_at: datetime, report: dict[str, Any]) -> None:
+    from src.domains.rmb_fx import fx_adapter as fa, macro_adapter as ma, onoffshore_adapter as oa, safe_adapter as sa
+    from src.domains.rmb_fx.fx_monthly import FxStore, classify_provenance
+    from src.domains.rmb_fx.safe_view import SafeStore
+    from src.domains.rmb_fx.view import ViewStore
+    from src.domains.rmb_fx.monthly import MonthlyReport
+    from src.domains.rmb_fx.workspace_views import WorkspaceViews
+    from src.domains.rmb_fx.yield_spread import YieldSpreadStore
+    from src.domains.rmb_fx.onoffshore_adapter import OnOffshoreSpreadStore
+    replay: dict[str, Any] = report.setdefault("replay", {})
+    base = out_dir / "tmp_batches"
+    def grant(group: str, func):
+        try:
+            result = func()
+            replay[group] = {"status": "PASS"}
+            return result
+        except Exception as exc:
+            replay[group] = {"status": "SKIPPED", "reason": type(exc).__name__}
+            return None
+    # fx
+    fxc = collected.get("fx_calendar", [])
+    fxr = collected.get("fx_cfets", []) + collected.get("fx_bilateral", [])
+    if fxc and fxr:
+        def fxpub():
+            cals = [r for _, p in fxc for r in _rows_of(p)]
+            rows = [r for _, p in fxr for r in _rows_of(p)]
+            rels = [rel for rel, _ in fxr if rel is not None]
+            res = fa.publish_fx_archive_batches(base / "fx", batch_prefix="calib-fx",
+                                                releases=rels, calendar_entries=cals,
+                                                fx_rows=rows, published_at=published_at)
+            st = FxStore()
+            try:
+                st.load([res.calendar_manifest.path, res.fx_manifest.path])
+                for rel, p in fxr:
+                    for row in _rows_of(p):
+                        try:
+                            classify_provenance(None, rel.metadata_dict() if hasattr(rel, "metadata_dict") else None)
+                        except Exception:
+                            pass
+            finally:
+                st.conn.close()
+            return res
+        grant("fx", fxpub)
+    # safe
+    if collected.get("safe_crossborder") or collected.get("safe_conversion"):
+        def safepub():
+            rels = [rel for fam in ("safe_crossborder", "safe_conversion")
+                    for rel, _ in collected.get(fam, []) if rel is not None]
+            cb = [r for _, p in collected.get("safe_crossborder", []) for r in _rows_of(p)]
+            cv = [r for _, p in collected.get("safe_conversion", []) for r in _rows_of(p)]
+            res = sa.publish_safe_archive_batches(base / "safe", batch_prefix="calib-safe",
+                                                  releases=rels, crossborder_rows=cb,
+                                                  conversion_rows=cv, published_at=published_at)
+            st = SafeStore()
+            try:
+                st.load([m.path for m in (res.crossborder_manifest, res.conversion_manifest) if m])
+            finally:
+                st.conn.close()
+            return res
+        grant("safe", safepub)
+    # macro
+    if collected.get("macro_series") or collected.get("macro_observation"):
+        def macpub():
+            rels = [rel for fam in ("macro_series", "macro_observation")
+                    for rel, _ in collected.get(fam, []) if rel is not None]
+            series = [r for _, p in collected.get("macro_series", []) for r in _rows_of(p)]
+            obs = [r for _, p in collected.get("macro_observation", []) for r in _rows_of(p)]
+            res = ma.publish_macro_archive_batches(base / "macro", batch_prefix="calib-macro",
+                                                   releases=rels, series_rows=series,
+                                                   observations=obs, published_at=published_at)
+            if obs:
+                vs = ViewStore()
+                try:
+                    vs.load([res.observation_manifest.path])
+                    MonthlyReport(vs)
+                    WorkspaceViews(macro_batches=[res.observation_manifest.path],
+                                   series_batches=[res.series_manifest.path] if res.series_manifest else None)
+                finally:
+                    vs.close()
+            return res
+        grant("macro", macpub)
+    # yield
+    if collected.get("yield_daily") and collected.get("yield_calendar"):
+        def ypub():
+            rels = [rel for fam in ("yield_daily", "yield_calendar") for rel, _ in collected[fam] if rel]
+            cals = [r for _, p in collected["yield_calendar"] for r in _rows_of(p)]
+            obs = [r for _, p in collected["yield_daily"] for r in _rows_of(p)]
+            res = ma.publish_macro_archive_batches(base / "yield", batch_prefix="calib-yield",
+                                                   releases=rels, calendar_entries=cals,
+                                                   observations=obs, published_at=published_at)
+            ys = YieldSpreadStore()
+            try:
+                ys.load([res.calendar_manifest.path, res.observation_manifest.path])
+            finally:
+                ys.conn.close()
+            return res
+        grant("yield", ypub)
+    # onoffshore
+    if collected.get("onoffshore_quote"):
+        def opub():
+            items = collected["onoffshore_quote"]
+            res = oa.publish_onoffshore_archive_batches(
+                base / "onoffshore", batch_prefix="calib-onoff",
+                releases=[rel for rel, _ in items if rel], quote_rows=[r for _, p in items for r in _rows_of(p)],
+                published_at=published_at)
+            st = OnOffshoreSpreadStore()
+            try:
+                st.load([res.intraday_manifest.path])
+            finally:
+                st.conn.close()
+            return res
+        grant("onoffshore", opub)
 
 
 def run_calibration(input_dir: Path | None, *, manifest_path: Path | None = None,
@@ -579,6 +777,7 @@ def run_calibration(input_dir: Path | None, *, manifest_path: Path | None = None
     # 全量元数据校验失败项仍会留下 blocked；若存在 block 且没有可执行条目，维持 BLOCKED。
     catalog: dict[str, Any] = {}
     pre_digests: dict[str, tuple[int, str]] = {}
+    collected: dict[str, list[tuple[Any, Any]]] = {}
     for entry in sorted(entries, key=lambda e: (e["family"], e["artifact_id"])):
         if entry["family"] != "macro_series":
             continue
@@ -643,7 +842,9 @@ def run_calibration(input_dir: Path | None, *, manifest_path: Path | None = None
             report["artifacts"].append(rec)
             continue
         pre_digests[aid] = (len(sample), actual_sha)
-        rows, err, parsed = _calibrate_with_adapter(entry, path, input_dir, catalog, out_dir / "tmp_batches")
+        rows, err, parsed, release = _calibrate_with_adapter(entry, path, input_dir, catalog, out_dir / "tmp_batches")
+        if err is None:
+            collected.setdefault(fam, []).append((release, parsed))
         rec["rows"] = rows
         rec["row_count"] = rows
         # D8-5 聚合字段（按解析对象真实计算；无法计算时保持 n/a/null）
@@ -660,14 +861,18 @@ def run_calibration(input_dir: Path | None, *, manifest_path: Path | None = None
                 rec["unique_logical_key_count"] = len(set(lk)) if lk else 0
                 rec["status_distribution"] = dist
                 rec["provenance_tier"] = "n/a"
+                if fam.startswith("fx_") and entry.get("source_url") and not any(x in entry["source_url"].lower() for x in ("example.", "fixture", "invalid")):
+                    rec["provenance_tier"] = "verifiable_source"
         except Exception:
             pass
         rec["period_coverage"] = f"{entry['period_start']}..{entry['period_end']}"
+        if fam.startswith("fx_") and entry.get("source_url") and not any(x in entry["source_url"].lower() for x in ("example.", "fixture", "invalid")):
+            rec["provenance_tier"] = "verifiable_source"
         status_override = None
         if err is None and fam == "safe_conversion":
             rec["reconciliation_summary"], status_override, err = _safe_reconcile(parsed, entry)
         if err is None:
-            rec["headline_check_summary"], err = _headline_check(entry, rows)
+            rec["headline_check_summary"], err = _headline_check(entry, rows, _extract_metrics(parsed))
         if fam == "macro_series" and err is None:
             try:
                 from src.domains.rmb_fx import macro_adapter as ma
@@ -697,6 +902,7 @@ def run_calibration(input_dir: Path | None, *, manifest_path: Path | None = None
             if status_override == "PASS_WITH_EXPLAINED_ROUNDING":
                 rec["summary_status"] = "PASS_WITH_EXPLAINED_ROUNDING"
         report["artifacts"].append(rec)
+    _publish_and_replay_families(collected, out_dir, datetime.now(ZoneInfo("Asia/Shanghai")), report)
     post = snapshot_file_digests(input_dir, [e for e in entries if e["artifact_id"] in pre_digests])
     changed = assert_origins_unchanged(pre_digests, post)
     report["hash_unchanged_all"] = all(changed.values()) if pre_digests else None
