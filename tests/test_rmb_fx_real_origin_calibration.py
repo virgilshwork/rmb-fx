@@ -186,7 +186,14 @@ def test_d8_calib_all_five_families_synthetic_end_to_end_and_hash_unchanged(tmp_
     assert byid["cfets"]["status_distribution"]["reported"] == 1
     assert byid["safe-cb"]["reconciliation_summary"]["checked_groups"] == 1
     assert byid["safe-cb"]["reconciliation_summary"]["hard_pass_groups"] == 1
-    all(p.read_bytes() == before[p.name] for p in inp.rglob("*") if p.is_file())
+    from src.domains.rmb_fx import parquet_batch as pb
+    fx_series = set()
+    for mp in (out / "tmp_batches" / "fx").rglob("manifest.json"):
+        man = pb.read_manifest(mp.parent)
+        if man.object_name == "fx.price_month_end":
+            fx_series |= {row["series_id"] for row in pb.read_rows(man.path)}
+    assert "cfets.rmb_index" in fx_series
+    assert all(p.read_bytes() == before[p.name] for p in inp.rglob("*") if p.is_file())
     assert _ask_redaction((out / "calibration_summary.json").read_text(encoding="utf-8")) == []
     assert _ask_redaction((out / "calibration_summary.md").read_text(encoding="utf-8")) == []
 
@@ -385,6 +392,18 @@ def test_d8_calib_safe_explained_rounding_vs_hard_fail_without_relaxing_adapter(
     assert rn["overall_status"] == "FAIL" and rn["exit_code"] == 1
     assert rn["blocked_records"] == []
 
+    cb_bad = ("period_month,item,currency,scope,original_unit,income,expenditure\n"
+              "2026-10,total,CNY,customer,亿元,51335.00,46160.00\n"
+              "2026-10,goods,CNY,customer,亿元,40000.00,36000.00\n"
+              "2026-10,services,CNY,customer,亿元,11330.00,10160.00\n")
+    icb = _write_input(tmp_path / "in_cb_bad", {"safe/cb.csv": cb_bad})
+    _manifest(icb, [_entry(icb, "cb-bad", "safe_crossborder", "safe/cb.csv",
+                           subitem_rules=[{"parent_item": "total", "child_items": ["goods", "services"]}])])
+    rcb = c.run_calibration(icb, output_dir=tmp_path / "out_cb_bad")
+    assert rcb["overall_status"] == "FAIL" and rcb["exit_code"] == 1
+    assert rcb["artifacts"][0]["blocked_or_error_code"] == "ADAPTER_RECONCILIATION_MISMATCH"
+    assert rcb["blocked_records"] == []
+
 
 def test_d8_calib_redistribution_false_minimal_evidence_zero_content_leak(tmp_path):
     c = _calib()
@@ -445,3 +464,11 @@ def test_d8_calib_static_isolation_guards_and_output_dir_safety(tmp_path):
     c.run_calibration(tmp_path / "missing", output_dir=out1)
     c.run_calibration(tmp_path / "missing", output_dir=out2)
     assert (out1 / "calibration_summary.json").read_bytes() == (out2 / "calibration_summary.json").read_bytes()
+    det = _write_input(tmp_path / "in_det", {"fx/cal.csv": _fx_calendar_csv(), "safe/cv.csv": _safe_conversion_csv()})
+    _manifest(det, [_entry(det, "fxcal", "fx_calendar", "fx/cal.csv"),
+                    _entry(det, "safecv", "safe_conversion", "safe/cv.csv")])
+    p1, p2 = tmp_path / "out_p1", tmp_path / "out_p2"
+    c.run_calibration(det, output_dir=p1)
+    c.run_calibration(det, output_dir=p2)
+    assert (p1 / "calibration_summary.json").read_bytes() == (p2 / "calibration_summary.json").read_bytes()
+    assert (p1 / "calibration_summary.md").read_bytes() == (p2 / "calibration_summary.md").read_bytes()

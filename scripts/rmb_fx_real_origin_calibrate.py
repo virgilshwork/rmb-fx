@@ -678,12 +678,12 @@ def _publish_and_replay_families(collected: Mapping[str, list[tuple[Any, Any]]],
             st = FxStore()
             try:
                 st.load([res.calendar_manifest.path, res.fx_manifest.path])
-                for rel, p in fxr:
-                    for row in _rows_of(p):
-                        try:
-                            classify_provenance(None, rel.metadata_dict() if hasattr(rel, "metadata_dict") else None)
-                        except Exception:
-                            pass
+                sids = sorted({r.series_id for p in fxr for r in _rows_of(p) if hasattr(r, "series_id")})
+                months = sorted({r.report_month for p in fxr for r in _rows_of(p) if hasattr(r, "report_month")})
+                if sids and months:
+                    st.provenance_table(sids, months, as_of=published_at)
+                if len(months) >= 2 and sids:
+                    st.compute_mom(sids[0], months[-1], as_of=published_at)
             finally:
                 st.conn.close()
             return res
@@ -701,6 +701,15 @@ def _publish_and_replay_families(collected: Mapping[str, list[tuple[Any, Any]]],
             st = SafeStore()
             try:
                 st.load([m.path for m in (res.crossborder_manifest, res.conversion_manifest) if m])
+                if cb:
+                    r = cb[0]
+                    st.monthly_net("safe.crossborder_monthly", r.period_month, item=r.item,
+                                   scope=str(r.scope), currency=r.currency, as_of=published_at, strict=False)
+                if cv:
+                    r = cv[0]
+                    st.monthly_net("safe.fx_conversion_monthly", r.period_month, item=r.item,
+                                   scope=getattr(r.scope, "value", str(r.scope)), currency=r.currency,
+                                   as_of=published_at, strict=False)
             finally:
                 st.conn.close()
             return res
@@ -719,11 +728,19 @@ def _publish_and_replay_families(collected: Mapping[str, list[tuple[Any, Any]]],
                 vs = ViewStore()
                 try:
                     vs.load([res.observation_manifest.path])
-                    MonthlyReport(vs)
-                    WorkspaceViews(macro_batches=[res.observation_manifest.path],
-                                   series_batches=[res.series_manifest.path] if res.series_manifest else None)
+                    mr = MonthlyReport(vs)
+                    seen = {r.series_id for r in obs}
+                    if "cn_cpi_yoy" in seen:
+                        mr.get("cn_cpi_yoy", date(2026, 10, 1), as_of=published_at)
+                    if "us_fed_upper" in seen:
+                        mr.get_step_rate("us_fed_upper", date(2026, 10, 1), as_of=published_at)
+                    if "cn_ind_ytd_yoy" in seen:
+                        mr.get_jan_feb_combined("cn_ind_ytd_yoy", date(2026, 2, 1), as_of=published_at)
                 finally:
                     vs.conn.close()
+                with WorkspaceViews(macro_batches=[res.observation_manifest.path],
+                                    series_batches=[res.series_manifest.path] if res.series_manifest else None) as wv:
+                    wv.query_macro_observations_as_of(published_at)
             return res
         grant("macro", macpub)
     # yield
@@ -738,6 +755,9 @@ def _publish_and_replay_families(collected: Mapping[str, list[tuple[Any, Any]]],
             ys = YieldSpreadStore()
             try:
                 ys.load([res.calendar_manifest.path, res.observation_manifest.path])
+                months = sorted({getattr(r, "observation_date", None) for r in obs if getattr(r, "observation_date", None)})
+                if months:
+                    ys.monthly_spread(months[0].replace(day=1), as_of=published_at, strict=False)
             finally:
                 ys.conn.close()
             return res
@@ -752,6 +772,9 @@ def _publish_and_replay_families(collected: Mapping[str, list[tuple[Any, Any]]],
                 published_at=published_at)
             st = OnOffshoreSpreadStore()
             st.load([res.intraday_manifest.path])
+            instants = st.list_common_instants(as_of=published_at)
+            if instants:
+                st.spread_at(instants[0], as_of=published_at)
             return res
         grant("onoffshore", opub)
 
