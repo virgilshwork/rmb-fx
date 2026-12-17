@@ -181,6 +181,11 @@ def test_d8_calib_all_five_families_synthetic_end_to_end_and_hash_unchanged(tmp_
         assert list((out / "tmp_batches" / g).rglob("rows.parquet"))
     assert all(a["provenance_tier"] == "verifiable_source" for a in r["artifacts"] if a["family"].startswith("fx_"))
     assert all(r["replay"][g]["status"] == "PASS" for g in ("fx", "safe", "macro", "yield", "onoffshore")), r.get("replay")
+    assert set(r["replay"]["fx"]["series_checked"]) == {"cfets.rmb_index", "fx.usd_cny", "fx.usd_cnh"}
+    assert r["replay"]["fx"]["visible_count"] >= 3
+    assert r["replay"]["macro"]["queries_executed"] >= 3
+    assert "workspace_rows" in r["replay"]["macro"]
+    assert all("error" not in v for v in r["replay"].values() if isinstance(v, dict))
     byid = {a["artifact_id"]: a for a in r["artifacts"]}
     assert byid["cfets"]["unique_logical_key_count"] == 1
     assert byid["cfets"]["status_distribution"]["reported"] == 1

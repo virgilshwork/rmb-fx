@@ -454,8 +454,9 @@ def _calibrate_with_adapter(entry: Mapping[str, Any], path: Path, input_dir: Pat
     except CalibrationError as exc:
         return 0, exc.code, None, None
     except Exception as exc:
-        code = getattr(exc, "code", None) or getattr(exc, "blocked_code", None)
-        return 0, str(code) if code else "CALIB_RELEASE_METADATA_INVALID", None, None
+        raw_code = getattr(exc, "code", None) or getattr(exc, "blocked_code", None)
+        code = str(raw_code) if raw_code is not None and re.fullmatch(r"[A-Z0-9_]{2,64}", str(raw_code)) else None
+        return 0, code or "CALIB_RELEASE_METADATA_INVALID", None, None
 
 
 def _safe_reconcile(rows: Any, entry: Mapping[str, Any]) -> tuple[dict[str, Any], str, str | None]:
@@ -660,15 +661,22 @@ def _publish_and_replay_families(collected: Mapping[str, list[tuple[Any, Any]]],
     base = out_dir / "tmp_batches"
     def grant(group: str, func):
         try:
-            result = func()
-            replay[group] = {"status": "PASS"}
-            return result
+            meta = func()
+            info = {"status": "PASS"}
+            if isinstance(meta, dict):
+                info.update(meta)
+            replay[group] = info
+            return info
         except Exception as exc:
-            replay[group] = {"status": "FAIL", "error": f"{type(exc).__name__}: {exc}"}
+            raw_code = getattr(exc, "code", None) or getattr(exc, "blocked_code", None) or "CALIB_REPLAY_FAILED"
+            err_code = str(raw_code) if re.fullmatch(r"[A-Z0-9_]{2,64}", str(raw_code)) else "CALIB_REPLAY_FAILED"
+            err_type = type(exc).__name__
+            replay[group] = {"status": "FAIL", "error_type": err_type, "error_code": err_code}
             report.setdefault("failed_records", []).append({
-                "status": "FAIL", "code": "CALIB_REPLAY_FAILED", "scope": "replay",
+                "status": "FAIL", "code": err_code, "scope": "replay",
                 "artifact_id": None, "family": group,
-                "reason_summary": f"{type(exc).__name__}: {exc}"})
+                "reason_summary": f"replay failed ({err_type}:{err_code})",
+            })
             return None
     # fx
     fxc = collected.get("fx_calendar", [])
@@ -684,18 +692,40 @@ def _publish_and_replay_families(collected: Mapping[str, list[tuple[Any, Any]]],
             st = FxStore()
             try:
                 st.load([res.calendar_manifest.path, res.fx_manifest.path])
-                sids = sorted({r.series_id for r in rows if hasattr(r, "series_id")})
-                months = sorted({r.report_month for r in rows if hasattr(r, "report_month")})
-                if sids and months:
-                    st.provenance_table(sids, months, as_of=replay_as_of)
-                if len(months) >= 2:
-                    for sid in sids:
-                        st.compute_mom(sid, months[-1], as_of=replay_as_of)
-                replay["fx"] = {"status": "PASS", "series_checked": sids,
-                                "visible_count": len(months)}
+                months_by_sid: dict[str, set[date]] = {}
+                for r in rows:
+                    if hasattr(r, "series_id") and hasattr(r, "report_month"):
+                        months_by_sid.setdefault(r.series_id, set()).add(r.report_month)
+                sids = sorted(months_by_sid)
+                visible_count = 0
+                for sid in sids:
+                    ms = sorted(months_by_sid[sid])
+                    prov = st.provenance_table([sid], ms, as_of=replay_as_of)
+                    flat = []
+                    for bucket in (prov.values() if isinstance(prov, Mapping) else []):
+                        if isinstance(bucket, (list, tuple)):
+                            flat.extend(bucket)
+                        elif isinstance(bucket, Mapping):
+                            flat.append(bucket)
+                    for item in flat:
+                        if not isinstance(item, Mapping):
+                            continue
+                        state = item.get("state")
+                        if state == "uncovered":
+                            raise CalibrationError("CALENDAR_UNCOVERED")
+                        if isinstance(state, str) and state.startswith("blocked:"):
+                            raise CalibrationError(state.split(":", 1)[1])
+                        if state == "value":
+                            visible_count += 1
+                    if len(ms) >= 2:
+                        mom = st.compute_mom(sid, ms[-1], as_of=replay_as_of)
+                        if isinstance(mom, Mapping) and mom.get("mom_status") != "ok":
+                            blocker = mom.get("blocker_code")
+                            if blocker not in (None, "BASE_OBSERVATION_MISSING", "OBSERVATION_MISSING"):
+                                raise CalibrationError(str(blocker))
             finally:
                 st.conn.close()
-            return res
+            return {"series_checked": sids, "visible_count": visible_count}
         grant("fx", fxpub)
     # safe
     if collected.get("safe_crossborder") or collected.get("safe_conversion"):
@@ -713,7 +743,8 @@ def _publish_and_replay_families(collected: Mapping[str, list[tuple[Any, Any]]],
                 if cb:
                     r = cb[0]
                     st.monthly_net("safe.crossborder_monthly", r.period_month, item=r.item,
-                                   scope=str(r.scope), currency=r.currency, as_of=replay_as_of, strict=False)
+                                   scope=getattr(r.scope, "value", str(r.scope)), currency=r.currency,
+                                   as_of=replay_as_of, strict=False)
                 if cv:
                     r = cv[0]
                     st.monthly_net("safe.fx_conversion_monthly", r.period_month, item=r.item,
@@ -721,7 +752,7 @@ def _publish_and_replay_families(collected: Mapping[str, list[tuple[Any, Any]]],
                                    as_of=replay_as_of, strict=False)
             finally:
                 st.conn.close()
-            return res
+            return {"tables_checked": int(bool(cb)) + int(bool(cv))}
         grant("safe", safepub)
     # macro
     if collected.get("macro_series") or collected.get("macro_observation"):
@@ -751,13 +782,13 @@ def _publish_and_replay_families(collected: Mapping[str, list[tuple[Any, Any]]],
                             mr.get(sid, date(r.period_start.year, 2, 1), as_of=replay_as_of); queries += 1
                         elif r.period_start.day == 1 and (r.period_start.year, r.period_start.month) == (r.period_end.year, r.period_end.month):
                             mr.get(sid, r.period_start, as_of=replay_as_of); queries += 1
-                    replay["macro"] = {"status": "PASS", "queries_executed": queries}
                 finally:
                     vs.conn.close()
                 with WorkspaceViews(macro_batches=[res.observation_manifest.path],
                                     series_batches=[res.series_manifest.path] if res.series_manifest else None) as wv:
-                    wv.query_macro_observations_as_of(published_at)
-            return res
+                    ws_rows = wv.query_macro_observations_as_of(replay_as_of)
+                return {"queries_executed": queries, "workspace_rows": len(ws_rows)}
+            return {"queries_executed": 0, "workspace_rows": 0}
         grant("macro", macpub)
     # yield
     if collected.get("yield_daily") and collected.get("yield_calendar"):
@@ -773,10 +804,12 @@ def _publish_and_replay_families(collected: Mapping[str, list[tuple[Any, Any]]],
                 ys.load([res.calendar_manifest.path, res.observation_manifest.path])
                 months = sorted({getattr(r, "observation_date", None) for r in obs if getattr(r, "observation_date", None)})
                 if months:
-                    ys.monthly_spread(months[0].replace(day=1), as_of=replay_as_of, strict=False)
+                    sp = ys.monthly_spread(months[0].replace(day=1), as_of=replay_as_of, strict=False)
+                    if isinstance(sp, Mapping) and sp.get("blocker_code") == "CALENDAR_UNCOVERED":
+                        raise CalibrationError("CALENDAR_UNCOVERED")
             finally:
                 ys.conn.close()
-            return res
+            return {"months_checked": len(months)}
         grant("yield", ypub)
     # onoffshore
     if collected.get("onoffshore_quote"):
@@ -791,7 +824,7 @@ def _publish_and_replay_families(collected: Mapping[str, list[tuple[Any, Any]]],
             instants = st.list_common_instants(as_of=replay_as_of)
             if instants:
                 st.spread_at(instants[0], as_of=replay_as_of)
-            return res
+            return {"common_instants": len(instants)}
         grant("onoffshore", opub)
 
 
@@ -922,18 +955,6 @@ def run_calibration(input_dir: Path | None, *, manifest_path: Path | None = None
             rec["reconciliation_summary"], status_override, err = _safe_reconcile(parsed, entry)
         if err is None:
             rec["headline_check_summary"], err = _headline_check(entry, rows, _extract_metrics(parsed))
-        if fam == "macro_series" and err is None:
-            try:
-                from src.domains.rmb_fx import macro_adapter as ma
-                from src.domains.rmb_fx import adapter_base as ab
-                art = ab.read_raw_artifact(path, raw_uri=build_sanitized_raw_uri(fam, rel),
-                                           media_type=entry["media_type"],
-                                           expected_raw_sha256=entry["raw_sha256"],
-                                           archive_root=input_dir)
-                rows_obj = ma.parse_macro_series_archive(art)
-                catalog = {r.series_id: r for r in rows_obj}
-            except Exception:
-                pass
         if err is not None:
             rec["status"] = "FAIL"
             rec["blocked_or_error_code"] = err
@@ -974,7 +995,8 @@ def run_calibration(input_dir: Path | None, *, manifest_path: Path | None = None
             famrec["status"] = "UNVERIFIED"
         elif any(rec["status"] == "BLOCKED" for rec in report["artifacts"] if rec["family"] in have):
             famrec["status"] = "BLOCKED"
-        elif any(rec["status"] == "FAIL" for rec in report["artifacts"] if rec["family"] in have):
+        elif (any(rec["status"] == "FAIL" for rec in report["artifacts"] if rec["family"] in have)
+              or report.get("replay", {}).get(famrec["group"], {}).get("status") == "FAIL"):
             famrec["status"] = "FAIL"
         else:
             famrec["status"] = "PASS"
@@ -982,7 +1004,7 @@ def run_calibration(input_dir: Path | None, *, manifest_path: Path | None = None
     if report["blocked_records"] or any(rec["status"] == "BLOCKED" for rec in report["artifacts"]) or not pre_digests:
         report["overall_status"] = "BLOCKED"
         report["exit_code"] = 2
-    elif report["failed_records"] or any(rec["status"] == "FAIL" for rec in report["artifacts"]):
+    elif report["failed_records"] or any(rec["status"] == "FAIL" for rec in report["artifacts"]) or any(f["status"] == "FAIL" for f in report["families"]):
         report["overall_status"] = "FAIL"
         report["exit_code"] = 1
     else:
