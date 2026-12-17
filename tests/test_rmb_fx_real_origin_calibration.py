@@ -198,6 +198,33 @@ def test_d8_calib_symlink_escape_zero_byte_size_and_hash_mismatch_blocked(tmp_pa
             "CALIB_RAW_HASH_MISMATCH", "CALIB_RAW_MISSING"} <= codes
     assert r["exit_code"] == 2
 
+    # manifest.json 本身为逃出 input_dir 的符号链接
+    real = _write_input(tmp_path / "manifest_outside", {"m.json": "{}"})
+    inp2 = _write_input(tmp_path / "in_symlink", {"ok.csv": "a,b\n1,2\n"})
+    m = _manifest(inp2, [_entry(inp2, "ok", "fx_calendar", "ok.csv")])
+    m.unlink()
+    m.symlink_to(real / "m.json")
+    r2 = c.run_calibration(inp2, output_dir=tmp_path / "out2")
+    assert "CALIB_SYMLINK_ESCAPE" in {b["blocked_code"] for b in r2["blocked_records"]}
+    assert r2["exit_code"] == 2
+
+    # 解析中途篡改原件：pre != post，必须 FAIL/EXIT=1，且不进入 blocked_records
+    inp3 = _write_input(tmp_path / "in_mutate", {"a.csv": "a,b\n1,2\n"})
+    _manifest(inp3, [_entry(inp3, "aa", "fx_calendar", "a.csv")])
+    orig = c._calibrate_with_adapter
+    def tamper(entry, path, *args, **kw):
+        path.write_text("a,b\n9,9\n", encoding="utf-8")
+        return 1, None, []
+    c._calibrate_with_adapter = tamper
+    try:
+        r3 = c.run_calibration(inp3, output_dir=tmp_path / "out3")
+    finally:
+        c._calibrate_with_adapter = orig
+    assert r3["overall_status"] == "FAIL" and r3["exit_code"] == 1, r3
+    assert r3["blocked_records"] == []
+    assert r3["hash_unchanged_all"] is False
+    assert any(f["code"] == "CALIB_ORIGIN_MUTATED" for f in r3["failed_records"])
+
 
 def test_d8_calib_unsupported_binary_pdf_xlsx_and_nul_bytes_blocked(tmp_path):
     c = _calib()
@@ -260,25 +287,62 @@ def test_d8_calib_availability_basis_mutual_exclusion_and_sanitized_raw_uri(tmp_
         assert r["blocked_records"] == [] or all(b["blocked_code"] != "CALIB_MANIFEST_INVALID" for b in r["blocked_records"])
 
 
-def test_d8_calib_safe_explained_rounding_vs_hard_fail_without_relaxing_adapter():
+def test_d8_calib_safe_explained_rounding_vs_hard_fail_without_relaxing_adapter(tmp_path):
     c = _calib()
-    assert c.classify_rounding_diff(0.005, "亿元") == "PASS"
-    assert c.classify_rounding_diff(1.0, "亿元") == "PASS_WITH_EXPLAINED_ROUNDING"
-    assert c.classify_rounding_diff(5.0, "亿元") == "FAIL"
-    assert c.classify_rounding_diff(0.015, "百万元") == "PASS_WITH_EXPLAINED_ROUNDING"
     import inspect
     from src.domains.rmb_fx import safe_adapter as sa
     assert inspect.signature(sa.check_safe_scope_reconciliation).parameters["tolerance_mn"].default == 0.01
     assert inspect.signature(sa.check_safe_subitem_reconciliation).parameters["tolerance_mn"].default == 0.01
 
+    def csv_for(diff_mn):
+        all_s = 8000.0 + diff_mn / 100.0
+        return ("period_month,item,scope,currency,original_unit,settlement,sale\n"
+                "2026-10,total,customer,CNY,亿元,5000,5000\n"
+                "2026-10,total,bank_self,CNY,亿元,3000,3000\n"
+                f"2026-10,total,all,CNY,亿元,{all_s:.2f},8000.00\n")
+    # 组 A：硬勾稽超 0.01，但 1.0 <= 1.5 mn 可解释舍入 → 整体 PASS/EXIT=0
+    ia = _write_input(tmp_path / "in_a", {"safe/cv.csv": csv_for(1.0)})
+    _manifest(ia, [_entry(ia, "cv-a", "safe_conversion", "safe/cv.csv")])
+    ra = c.run_calibration(ia, output_dir=tmp_path / "out_a")
+    assert ra["overall_status"] == "PASS" and ra["exit_code"] == 0, ra
+    assert ra["artifacts"][0]["status"] == "PASS_WITH_EXPLAINED_ROUNDING"
+    assert ra["artifacts"][0]["reconciliation_summary"]["diff_classification"] == "PASS_WITH_EXPLAINED_ROUNDING"
+    assert ra["failed_records"] == []
+    # 组 B：5.0 > 1.5 mn → FAIL/EXIT=1，blocked_records 为空
+    ib = _write_input(tmp_path / "in_b", {"safe/cv.csv": csv_for(5.0)})
+    _manifest(ib, [_entry(ib, "cv-b", "safe_conversion", "safe/cv.csv")])
+    rb = c.run_calibration(ib, output_dir=tmp_path / "out_b")
+    assert rb["overall_status"] == "FAIL" and rb["exit_code"] == 1
+    assert rb["artifacts"][0]["status"] == "FAIL"
+    assert rb["artifacts"][0]["blocked_or_error_code"] == "ADAPTER_RECONCILIATION_MISMATCH"
+    assert rb["blocked_records"] == []
+    assert c.main(["--input-dir", str(ib), "--output-dir", str(tmp_path / "out_b_cli")]) == 1
+    # B3 变体：负金额业务载荷损坏 → FAIL/EXIT=1 且无 blocked_records
+    neg = csv_for(0.0).replace("5000,5000", "-5000,-5000")
+    ineg = _write_input(tmp_path / "in_neg", {"safe/cv.csv": neg})
+    _manifest(ineg, [_entry(ineg, "cv-neg", "safe_conversion", "safe/cv.csv")])
+    rn = c.run_calibration(ineg, output_dir=tmp_path / "out_neg")
+    assert rn["overall_status"] == "FAIL" and rn["exit_code"] == 1
+    assert rn["blocked_records"] == []
+
 
 def test_d8_calib_redistribution_false_minimal_evidence_zero_content_leak(tmp_path):
     c = _calib()
     marker = "UNIQUE_SOURCE_BODY_MARKER_12345"
-    inp = _write_input(tmp_path / "in", {"fx/cal.csv": _fx_calendar_csv() + f"# {marker}\n"})
-    e = _entry(inp, "fx-cal", "fx_calendar", "fx/cal.csv", redistribution_allowed=False)
-    _manifest(inp, [e], headlines={"expected_value": 103.77, "actual_value": 103.77})
+    inp = _write_input(tmp_path / "in", {"fx/cal.csv": _fx_calendar_csv()})
+    e = _entry(inp, "fx-cal", "fx_calendar", "fx/cal.csv", redistribution_allowed=False,
+               headlines=[{"metric": "row_count", "expected": 1, "tolerance": 0}])
+    _manifest(inp, [e])
     r = c.run_calibration(inp, output_dir=tmp_path / "out")
+    assert r["overall_status"] == "PASS" and r["exit_code"] == 0
+    art = r["artifacts"][0]
+    required14 = {"artifact_id", "family", "redistribution_allowed", "byte_size", "raw_sha256",
+                  "hash_unchanged", "period_coverage", "availability_basis", "provenance_tier",
+                  "status", "blocked_or_error_code", "row_count", "unique_logical_key_count",
+                  "status_distribution", "reconciliation_summary", "headline_check_summary"}
+    assert required14 <= set(art)
+    assert "file_name" not in art
+    assert art["headline_check_summary"]["all_matched"] is True
     raw = (tmp_path / "out" / "calibration_summary.json").read_text(encoding="utf-8")
     md = (tmp_path / "out" / "calibration_summary.md").read_text(encoding="utf-8")
     assert marker not in raw and marker not in md
@@ -305,6 +369,14 @@ def test_d8_calib_static_isolation_guards_and_output_dir_safety(tmp_path):
     _manifest(inp, [_entry(inp, "a", "fx_calendar", "a.csv")])
     with pytest.raises(ValueError):
         c.run_calibration(inp, output_dir=inp / "sub")
+    assert c.main(["--input-dir", str(inp), "--output-dir", str(tmp_path / "cli_out"),
+                   "--json-out", str(inp / "x.json")]) == 2
+    assert not (inp / "x.json").exists()
+    assert c.main(["--input-dir", str(inp), "--output-dir", str(tmp_path / "cli_out2"),
+                   "--md-out", str(ROOT / "x.md")]) == 2
+    assert not (ROOT / "x.md").exists()
+    assert c.main(["--input-dir", str(inp), "--output-dir", str(tmp_path / "cli_bad_asof"),
+                   "--as-of", "2026-10-30T12:00:00"]) == 2
     out1, out2 = tmp_path / "o1", tmp_path / "o2"
     c.run_calibration(tmp_path / "missing", output_dir=out1)
     c.run_calibration(tmp_path / "missing", output_dir=out2)

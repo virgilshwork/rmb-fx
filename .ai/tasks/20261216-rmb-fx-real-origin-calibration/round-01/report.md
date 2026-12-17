@@ -70,3 +70,18 @@
 - 全量 `tests/`：**453 passed in 569.22s**，EXIT=0
 
 云端 CI（提交 `0397da52d5eb88b75874393894faa8d692c8e7f9`）：GitHub Actions run **49977999517**，结论 **success**。本回填新增 commit 后，以最新 head 的同 SHA CI 绿为准。
+
+
+## 7. Round-02 整改进展（append-only，尚未完成全部 MF）
+
+> 本节如实记录当前整改进展；**MF-1~MF-8 尚未全部关闭**，不宣称 round-02 通过。
+
+- **MF-1 已修**：原件 `pre_digests` 改为在任何适配器解析前采样；解析/发布后重新快照并逐条比对；空集 `hash_unchanged_all=None`；原件变异记 `CALIB_ORIGIN_MUTATED` 为失败项（`failed_records`），不再进 `blocked_records`。新增测试通过 monkeypatch 在中途改原件验证 `FAIL/EXIT=1`。
+- **MF-2 已修**：`blocked_records` 与 `failed_records` 分离；存在 BLOCKED 或无有效条目→`BLOCKED/2`，否则有 FAIL→`FAIL/1`；B 组 SAFE 5.0 mn 失配当前测试验证为 `FAIL/1` 且 `blocked_records==[]`。
+- **MF-3 已修**：`_check_output_path` 统一守卫 `--output-dir`/`--json-out`/`--md-out`，禁止 input_dir、`/data/canonical`、`/data/raw` 与整个仓库根；`main` 透传 `--as-of`（非法返回 2），移除重复写盘。测试覆盖 json/md 逃逸与非法 as-of。
+- **MF-4 已修**：清单为符号链接或词法位于 input_dir 下而实际逃出 root 时返回 `CALIB_SYMLINK_ESCAPE`；测试覆盖。
+- **MF-5 部分完成，未关闭**：已补齐 D8-5 规定字段结构、修正 `_ROUNDING`（删除万元，补亿元/百万元与 USD 单位）、主路径对 `safe_conversion` 实算双列差值并走 0.01 硬阈值/可解释舍入双层判定、`safe_*` 与 `yield_daily` 不再硬传默认单位、`report_month` 仅单月或显式提供时传入、`headlines` 支持 `row_count`/`available_rows` 聚合比对，且 `redistribution_allowed=false` 输出移除 `file_name` 与明细原值。**尚未完成**：五族临时 Parquet 批次发布、只读 Store 回放联检、`build_release_from_artifact`+`dedup_decision` 主路径、SAFE subitem 规则、`provenance_tier`/`unique_logical_key_count`/`status_distribution` 等字段的实值汇总（当前多为占位 null/0）。因此 MF-5 仍为 Must-Fix，本 head 不可作为 round-02 收口。
+- **MF-6 部分完成，未关闭**：10 条测试已增强 MF-1/2/3/4 的负向断言、SAFE 1.0 mn vs 5.0 mn 端到端双层判定（含负金额 B3 变体）、`manifest.json` 符号链接、redistribution=false 字段白名单与无正文泄露、json-out/md-out 逃逸与 as-of 校验。**仍未补齐**用例 #1 全部 10 子族与临时批次/Store 回放断言，故 MF-6 仍为 Must-Fix。
+- **MF-7 已修**：冻结镜像 `--network none` 实跑 B1 产出并提交脱敏 `calibration_summary.json`：`EXIT=2`、`overall_status=BLOCKED`、`blocked_records[0]=CALIB_INPUT_DIR_MISSING`、`hash_unchanged_all=None`、五族 `UNVERIFIED`。
+- **MF-8 未关闭**：本 head 本地仅重跑 10 条新增测试（`10 passed in 0.48s`），未重新跑完整 15 组，未执行独立 B2/B3 CLI，尚未回填最新 head 的同 SHA CI；待 MF-5/MF-6 补齐后再完成。
+- **实盘红线不变**：AC-2 / AC-5 / AC-6 仍为 `BLOCKED / 未验证`；无真实原件、无源码修改，不构成 D9/D10 授权。

@@ -49,7 +49,10 @@ BLOCKED_CODES = (
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _ARTIFACT_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{1,63}$")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_ROUNDING = {"亿元": 1.0, "百万元": 0.01, "万元": 100.0}
+_ROUNDING = {
+    "亿元": 1.0, "yi_cny": 1.0, "亿美元": 1.0, "yi_usd": 1.0,
+    "百万元": 0.01, "cny_mn": 0.01, "百万美元": 0.01, "usd_mn": 0.01,
+}
 
 
 class OutputDirError(ValueError):
@@ -135,7 +138,7 @@ def _empty_report() -> dict[str, Any]:
     return {
         "schema_version": SUMMARY_SCHEMA_VERSION,
         "overall_status": "BLOCKED", "exit_code": 2,
-        "input_provided": False, "artifacts": [], "blocked_records": [],
+        "input_provided": False, "artifacts": [], "blocked_records": [], "failed_records": [],
         "families": families,
         "counts": {"provided": 0, "pass": 0, "fail": 0, "blocked": 0, "unverified": 5},
         "hash_unchanged_all": None,
@@ -156,21 +159,25 @@ def _write_outputs(report: dict[str, Any], output_dir: Path, json_out: Path | No
     md.write_text(text, encoding="utf-8")
 
 
-def _check_output_dir(output_dir: Path, input_dir: Path | None) -> Path:
-    out = output_dir.resolve()
-    repo_root = Path(__file__).resolve().parents[1]
-    forbidden = [Path("/data/canonical"), Path("/data/raw"),
-                 (repo_root / "src").resolve(), (repo_root / "tests").resolve()]
+def _check_output_path(target: Path, input_dir: Path | None) -> Path:
+    out = target.resolve(strict=False)
+    repo_root = Path(__file__).resolve().parents[1].resolve()
+    forbidden = [Path("/data/canonical"), Path("/data/raw"), repo_root]
     if input_dir is not None:
         try:
-            inp = input_dir.resolve()
+            inp = Path(input_dir).resolve()
             if out == inp or out.is_relative_to(inp):
-                raise OutputDirError("output_dir 不得位于 input_dir 内")
+                raise OutputDirError("输出路径不得位于 input_dir 内")
         except OSError:
             pass
     for bad in forbidden:
         if out == bad or out.is_relative_to(bad):
-            raise OutputDirError("output_dir 指向受保护目录")
+            raise OutputDirError("输出路径指向受保护目录")
+    return out
+
+
+def _check_output_dir(output_dir: Path, input_dir: Path | None) -> Path:
+    out = _check_output_path(output_dir, input_dir)
     out.mkdir(parents=True, exist_ok=True)
     (out / "tmp_batches").mkdir(parents=True, exist_ok=True)
     return out
@@ -268,8 +275,24 @@ def load_and_validate_manifest(input_dir: Path, manifest_path: Path) -> tuple[di
         return None, [_block("CALIB_INPUT_DIR_MISSING", scope="run", reason="输入目录缺失或不可读")]
     if manifest_path is None or not manifest_path.is_file():
         return None, [_block("CALIB_MANIFEST_MISSING", scope="run", reason="清单文件缺失")]
+    root = input_dir.resolve()
+    default_mp = (input_dir / "manifest.json").resolve(strict=False)
     try:
-        root = input_dir.resolve()
+        resolve_mp = manifest_path.resolve(strict=False)
+    except (OSError, RuntimeError):
+        return None, [_block("CALIB_SYMLINK_ESCAPE", scope="run", reason="清单符号链接逃逸或悬空")]
+    lexical_under_input = False
+    try:
+        lexical_under_input = manifest_path.absolute().is_relative_to(input_dir.absolute())
+    except OSError:
+        pass
+    if (manifest_path.is_symlink() or default_mp == resolve_mp or lexical_under_input):
+        try:
+            if not resolve_mp.is_relative_to(root):
+                return None, [_block("CALIB_SYMLINK_ESCAPE", scope="run", reason="清单符号链接逃逸")]
+        except OSError:
+            return None, [_block("CALIB_SYMLINK_ESCAPE", scope="run", reason="清单符号链接逃逸")]
+    try:
         raw = manifest_path.read_text(encoding="utf-8")
     except (UnicodeDecodeError, OSError):
         return None, [_block("CALIB_MANIFEST_INVALID", scope="run", reason="清单不可读")]
@@ -356,7 +379,7 @@ def _count_rows(parsed: Any) -> int:
 
 
 def _calibrate_with_adapter(entry: Mapping[str, Any], path: Path, input_dir: Path,
-                            catalog: dict[str, Any], tmp_batches: Path) -> tuple[int, str | None]:
+                            catalog: dict[str, Any], tmp_batches: Path) -> tuple[int, str | None, Any]:
     from src.domains.rmb_fx import adapter_base as ab
     from src.domains.rmb_fx import fx_adapter as fa
     from src.domains.rmb_fx import macro_adapter as ma
@@ -371,56 +394,147 @@ def _calibrate_with_adapter(entry: Mapping[str, Any], path: Path, input_dir: Pat
                                archive_root=input_dir)
     rid = "calib-" + entry["artifact_id"]
     start = date.fromisoformat(entry["period_start"])
+    report_month = None
+    if date.fromisoformat(entry["period_end"]).month == start.month and date.fromisoformat(entry["period_end"]).year == start.year:
+        report_month = start
+    if entry.get("report_month"):
+        report_month = date.fromisoformat(entry["report_month"])
     try:
         if fam == "fx_calendar":
             parsed = fa.parse_trading_calendar_archive(art, require_verifiable=True)
         elif fam == "fx_cfets":
-            parsed = fa.parse_cfets_index_announcement(art, release_id=rid, report_month=start)
+            parsed = fa.parse_cfets_index_announcement(art, release_id=rid, report_month=report_month)
         elif fam == "fx_bilateral":
-            parsed = fa.parse_fx_bilateral_archive(art, release_id=rid, report_month=start)
+            parsed = fa.parse_fx_bilateral_archive(art, release_id=rid, report_month=report_month)
         elif fam == "safe_crossborder":
-            parsed = sa.parse_safe_crossborder_archive(art, release_id=rid, default_original_unit="亿元")
+            kw = {"default_original_unit": entry["default_original_unit"]} if entry.get("default_original_unit") else {}
+            parsed = sa.parse_safe_crossborder_archive(art, release_id=rid, **kw)
         elif fam == "safe_conversion":
-            parsed = sa.parse_safe_conversion_archive(art, release_id=rid, default_original_unit="亿元")
+            kw = {"default_original_unit": entry["default_original_unit"]} if entry.get("default_original_unit") else {}
+            parsed = sa.parse_safe_conversion_archive(art, release_id=rid, **kw)
         elif fam == "macro_series":
             parsed = ma.parse_macro_series_archive(art)
         elif fam == "macro_observation":
             parsed = ma.parse_macro_observation_archive(art, release_id=rid, series_catalog=catalog)
         elif fam == "yield_daily":
-            parsed = ma.parse_yield_daily_archive(art, release_id=rid, default_unit="pct")
+            kw = {"default_unit": entry["default_unit"]} if entry.get("default_unit") else {}
+            parsed = ma.parse_yield_daily_archive(art, release_id=rid, **kw)
         elif fam == "yield_calendar":
             parsed = ma.parse_yield_calendar_archive(art, require_verifiable=True)
         elif fam == "onoffshore_quote":
             parsed = oa.parse_onoffshore_quote_archive(art, release_id=rid)
         else:
             raise CalibrationError("CALIB_MANIFEST_INVALID")
-        return _count_rows(parsed), None
+        return _count_rows(parsed), None, parsed
     except CalibrationError as exc:
-        return 0, exc.code
+        return 0, exc.code, None
     except Exception as exc:
         code = getattr(exc, "code", None) or getattr(exc, "blocked_code", None)
-        return 0, str(code) if code else "CALIB_RELEASE_METADATA_INVALID"
+        return 0, str(code) if code else "CALIB_RELEASE_METADATA_INVALID", None
+
+
+def _safe_reconcile(rows: Any, entry: Mapping[str, Any]) -> tuple[dict[str, Any], str, str | None]:
+    from src.domains.rmb_fx import safe_adapter as sa
+    from src.domains.rmb_fx.contracts import ObservationStatus, Scope
+    summary = {"checked_groups": 0, "hard_pass_groups": 0,
+               "max_abs_diff_mn": None, "diff_classification": None}
+    if not isinstance(rows, (list, tuple)) or not rows:
+        return summary, "FAIL", "ADAPTER_VALUE_INVALID"
+    groups: dict[tuple[Any, ...], dict[Any, Any]] = {}
+    units: dict[tuple[Any, ...], str] = {}
+    for row in rows:
+        key = (getattr(row, "period_month", None), getattr(row, "item", None), getattr(row, "currency", None))
+        groups.setdefault(key, {})[getattr(row, "scope", None)] = row
+        units[key] = str(getattr(row, "original_unit", "") or "")
+    maxdiff = 0.0
+    for key, bucket in groups.items():
+        if not {Scope.CUSTOMER, Scope.BANK_SELF, Scope.ALL} <= set(bucket):
+            continue
+        summary["checked_groups"] += 1
+        for attr in ("settlement_mn", "sale_mn"):
+            try:
+                vals = [float(getattr(bucket[sc], attr)) for sc in (Scope.CUSTOMER, Scope.BANK_SELF, Scope.ALL)]
+                diff = abs(vals[0] + vals[1] - vals[2])
+            except (TypeError, ValueError):
+                return summary, "FAIL", "ADAPTER_VALUE_INVALID"
+            if not math.isfinite(diff):
+                return summary, "FAIL", "ADAPTER_VALUE_INVALID"
+            maxdiff = max(maxdiff, diff)
+    delta = entry.get("published_unit_step_mn")
+    if delta is None:
+        unit = next(iter(units.values()), "")
+        delta = _ROUNDING.get(unit)
+    if delta is None:
+        delta = 1.0
+    if delta is not None:
+        try:
+            delta = float(delta)
+        except (TypeError, ValueError):
+            delta = 1.0
+    summary["max_abs_diff_mn"] = maxdiff
+    if maxdiff <= 0.01:
+        summary["diff_classification"] = "PASS"
+        summary["hard_pass_groups"] = summary["checked_groups"]
+        return summary, "PASS", None
+    if delta is not None and maxdiff <= 1.5 * delta + 1e-12:
+        summary["diff_classification"] = "PASS_WITH_EXPLAINED_ROUNDING"
+        return summary, "PASS_WITH_EXPLAINED_ROUNDING", None
+    summary["diff_classification"] = "FAIL"
+    return summary, "FAIL", "ADAPTER_RECONCILIATION_MISMATCH"
+
+
+def _headline_check(entry: Mapping[str, Any], rows: int) -> tuple[dict[str, Any], str | None]:
+    out = {"checked_count": 0, "matched_count": 0, "max_abs_diff": None, "all_matched": None}
+    hs = entry.get("headlines")
+    if hs is None:
+        return out, None
+    if not isinstance(hs, list):
+        return out, "CALIB_MANIFEST_INVALID"
+    maxdiff = 0.0
+    for item in hs:
+        if not isinstance(item, Mapping) or not isinstance(item.get("metric"), str) or not isinstance(item.get("expected"), (int, float)):
+            return out, "CALIB_MANIFEST_INVALID"
+        tol = item.get("tolerance", 0.0)
+        if not isinstance(tol, (int, float)) or tol < 0:
+            return out, "CALIB_MANIFEST_INVALID"
+        actual = float(rows) if item["metric"] in ("row_count", "available_rows") else None
+        if actual is None:
+            continue
+        diff = abs(actual - float(item["expected"]))
+        maxdiff = max(maxdiff, diff)
+        out["checked_count"] += 1
+        if diff <= float(tol):
+            out["matched_count"] += 1
+    out["max_abs_diff"] = maxdiff if out["checked_count"] else None
+    out["all_matched"] = out["matched_count"] == out["checked_count"] if out["checked_count"] else None
+    if out["all_matched"] is False:
+        return out, "CALIB_HEADLINE_MISMATCH"
+    return out, None
 
 
 def run_calibration(input_dir: Path | None, *, manifest_path: Path | None = None,
-                    output_dir: Path, as_of: datetime | None = None) -> dict[str, Any]:
+                    output_dir: Path, as_of: datetime | None = None,
+                    json_out: Path | None = None, md_out: Path | None = None) -> dict[str, Any]:
     out_dir = _check_output_dir(Path(output_dir), input_dir)
+    js_out = _check_output_path(Path(json_out), input_dir) if json_out is not None else None
+    md_out_p = _check_output_path(Path(md_out), input_dir) if md_out is not None else None
     report = _empty_report()
     if input_dir is None or not Path(input_dir).is_dir():
         report["blocked_records"] = [_block("CALIB_INPUT_DIR_MISSING", scope="run", reason="输入目录缺失或不可读")]
-        _write_outputs(report, out_dir, None, None)
+        _write_outputs(report, out_dir, js_out, md_out_p)
         return report
     input_dir = Path(input_dir)
     mp = Path(manifest_path) if manifest_path is not None else input_dir / "manifest.json"
     loaded, blocked = load_and_validate_manifest(input_dir, mp)
     report["blocked_records"].extend(blocked)
     if loaded is None:
-        _write_outputs(report, out_dir, None, None)
+        _write_outputs(report, out_dir, js_out, md_out_p)
         return report
     report["input_provided"] = True
     entries = loaded["entries"]
     # 全量元数据校验失败项仍会留下 blocked；若存在 block 且没有可执行条目，维持 BLOCKED。
     catalog: dict[str, Any] = {}
+    pre_digests: dict[str, tuple[int, str]] = {}
     for entry in sorted(entries, key=lambda e: (e["family"], e["artifact_id"])):
         if entry["family"] != "macro_series":
             continue
@@ -440,8 +554,22 @@ def run_calibration(input_dir: Path | None, *, manifest_path: Path | None = None
         aid, fam = entry["artifact_id"], entry["family"]
         rel = entry["file_name"]
         path = (input_dir / rel).resolve(strict=False)
-        rec: dict[str, Any] = {"artifact_id": aid, "family": fam, "file_name": rel,
-                               "redistribution_allowed": entry["redistribution_allowed"]}
+        rec: dict[str, Any] = {
+            "artifact_id": aid, "family": fam,
+            "redistribution_allowed": entry["redistribution_allowed"],
+            "byte_size": None, "raw_sha256": None, "hash_unchanged": None,
+            "period_coverage": {"start": entry["period_start"], "end": entry["period_end"]},
+            "availability_basis": entry["availability_basis"], "provenance_tier": None,
+            "status": None, "blocked_or_error_code": None, "row_count": 0,
+            "unique_logical_key_count": 0,
+            "status_distribution": {"reported": 0, "withdrawn": 0, "suppressed": 0, "missing": 0},
+            "reconciliation_summary": {"checked_groups": 0, "hard_pass_groups": 0,
+                                       "max_abs_diff_mn": None, "diff_classification": None},
+            "headline_check_summary": {"checked_count": 0, "matched_count": 0,
+                                       "max_abs_diff": None, "all_matched": None},
+        }
+        if entry["redistribution_allowed"]:
+            rec["file_name"] = rel
         if not path.is_relative_to(input_dir.resolve()):
             report["blocked_records"].append(_block("CALIB_SYMLINK_ESCAPE", scope="artifact", artifact_id=aid, family=fam))
             rec["status"] = "BLOCKED"
@@ -470,8 +598,15 @@ def run_calibration(input_dir: Path | None, *, manifest_path: Path | None = None
             rec["status"] = "BLOCKED"
             report["artifacts"].append(rec)
             continue
-        rows, err = _calibrate_with_adapter(entry, path, input_dir, catalog, out_dir / "tmp_batches")
+        pre_digests[aid] = (len(sample), actual_sha)
+        rows, err, parsed = _calibrate_with_adapter(entry, path, input_dir, catalog, out_dir / "tmp_batches")
         rec["rows"] = rows
+        rec["row_count"] = rows
+        status_override = None
+        if err is None and fam == "safe_conversion":
+            rec["reconciliation_summary"], status_override, err = _safe_reconcile(parsed, entry)
+        if err is None:
+            rec["headline_check_summary"], err = _headline_check(entry, rows)
         if fam == "macro_series" and err is None:
             try:
                 from src.domains.rmb_fx import macro_adapter as ma
@@ -486,19 +621,28 @@ def run_calibration(input_dir: Path | None, *, manifest_path: Path | None = None
                 pass
         if err is not None:
             rec["status"] = "FAIL"
-            rec["error_code"] = err
-            report["blocked_records"].append({"status": "FAIL", "blocked_code": err, "scope": "artifact",
-                                              "artifact_id": aid, "family": fam,
-                                              "reason_summary": "artifact parse failed"})
+            rec["blocked_or_error_code"] = err
+            report["failed_records"].append({"status": "FAIL", "code": err, "scope": "artifact",
+                                             "artifact_id": aid, "family": fam,
+                                             "reason_summary": "artifact parse/reconciliation failed"})
         else:
-            rec["status"] = "PASS"
+            rec["status"] = status_override or "PASS"
+            if status_override == "PASS_WITH_EXPLAINED_ROUNDING":
+                rec["summary_status"] = "PASS_WITH_EXPLAINED_ROUNDING"
         report["artifacts"].append(rec)
-    pre = snapshot_file_digests(input_dir, [e for e in entries if any(a["artifact_id"] == e["artifact_id"] and a.get("status") != "BLOCKED" for a in report["artifacts"])])
-    post = snapshot_file_digests(input_dir, [e for e in entries if e["artifact_id"] in pre])
-    changed = assert_origins_unchanged(pre, post)
-    report["hash_unchanged_all"] = all(changed.values())
-    if not report["hash_unchanged_all"]:
-        report["blocked_records"].append(_block("CALIB_ORIGIN_MUTATED", scope="run", reason="原件后哈希变化"))
+    post = snapshot_file_digests(input_dir, [e for e in entries if e["artifact_id"] in pre_digests])
+    changed = assert_origins_unchanged(pre_digests, post)
+    report["hash_unchanged_all"] = all(changed.values()) if pre_digests else None
+    for rec in report["artifacts"]:
+        aid = rec["artifact_id"]
+        if aid in changed:
+            rec["hash_unchanged"] = changed[aid]
+            if not changed[aid] and rec["status"] != "BLOCKED":
+                rec["status"] = "FAIL"
+                rec["blocked_or_error_code"] = "CALIB_ORIGIN_MUTATED"
+                report["failed_records"].append({"status": "FAIL", "code": "CALIB_ORIGIN_MUTATED",
+                                                 "scope": "artifact", "artifact_id": aid,
+                                                 "family": rec["family"], "reason_summary": "原件后哈希变化"})
     supplied = {a["family"] for a in report["artifacts"]}
     for famrec in report["families"]:
         subs = famrec["subfamilies"]
@@ -512,10 +656,10 @@ def run_calibration(input_dir: Path | None, *, manifest_path: Path | None = None
         else:
             famrec["status"] = "PASS"
         famrec["rows"] = sum(rec.get("rows", 0) for rec in report["artifacts"] if rec["family"] in have)
-    if report["blocked_records"] or any(rec["status"] == "BLOCKED" for rec in report["artifacts"]):
+    if report["blocked_records"] or any(rec["status"] == "BLOCKED" for rec in report["artifacts"]) or not pre_digests:
         report["overall_status"] = "BLOCKED"
         report["exit_code"] = 2
-    elif any(rec["status"] == "FAIL" for rec in report["artifacts"]):
+    elif report["failed_records"] or any(rec["status"] == "FAIL" for rec in report["artifacts"]):
         report["overall_status"] = "FAIL"
         report["exit_code"] = 1
     else:
@@ -526,9 +670,10 @@ def run_calibration(input_dir: Path | None, *, manifest_path: Path | None = None
         "pass": sum(1 for a in report["artifacts"] if a["status"] == "PASS"),
         "fail": sum(1 for a in report["artifacts"] if a["status"] == "FAIL"),
         "blocked": sum(1 for a in report["artifacts"] if a["status"] == "BLOCKED"),
+        "failed": len(report.get("failed_records", [])),
         "unverified": sum(1 for f in report["families"] if f["status"] == "UNVERIFIED"),
     }
-    _write_outputs(report, out_dir, None, None)
+    _write_outputs(report, out_dir, js_out, md_out_p)
     return report
 
 
@@ -562,11 +707,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     manifest_text = args.manifest or os.environ.get("RMB_FX_REAL_ORIGIN_MANIFEST")
     in_dir = Path(input_text) if input_text else None
     mp = Path(manifest_text) if manifest_text else None
+    parsed_as_of = None
+    if args.as_of:
+        try:
+            parsed_as_of = datetime.fromisoformat(args.as_of.replace("Z", "+00:00"))
+            if parsed_as_of.tzinfo is None:
+                return 2
+        except ValueError:
+            return 2
     try:
-        out_dir = _check_output_dir(Path(args.output_dir), in_dir)
-        report = run_calibration(in_dir, manifest_path=mp, output_dir=out_dir)
-        _write_outputs(report, out_dir, Path(args.json_out) if args.json_out else None,
-                       Path(args.md_out) if args.md_out else None)
+        report = run_calibration(
+            in_dir, manifest_path=mp, output_dir=Path(args.output_dir), as_of=parsed_as_of,
+            json_out=Path(args.json_out) if args.json_out else None,
+            md_out=Path(args.md_out) if args.md_out else None,
+        )
         return int(report.get("exit_code", 2))
     except OutputDirError:
         return 2
