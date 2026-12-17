@@ -130,3 +130,16 @@
 - 本地冻结镜像（`--network none`、`:ro`）15 组：`7/24/39/71/12/19/19/18/16/20/12/14/10`；全量 `tests/test_rmb_fx_*.py` **428 passed in 577.92s**，全量 `tests/` **453 passed in 578.15s**。
 - 独立 CLI 负向：A1 删脚本 `EXIT=1, 10 failed`；B1 缺目录 `EXIT=2, CALIB_INPUT_DIR_MISSING`；B2 哈希篡改+0字节+伪PDF+大小不符 `EXIT=2`；B3 SAFE 负金额 `EXIT=1, overall_status=FAIL, blocked_records=[]`。
 - 本回填提交 `impl_sha_r3..HEAD` 仅改 `report.md`，零代码/测试 diff；AC-2 / AC-5 / AC-6 仍为 **BLOCKED / 未验证**。
+
+
+## 13. Round-04 整改闭环与同 SHA 双绿证据（append-only）
+
+- `impl_sha_r4`：`7a3afb631ed3e8b2a1c04128bc989c0dca2bde4a`；云端 `run_impl`：**50076214658**，`completed / success`。
+- MF-1 关闭：删除 `fx_calendar`/`macro_series` 步骤 7 前读盘预扫；循环按依赖优先排序，全部原件先过符号链接/存在/大小/SHA/二进制门禁；由解析后的日历对象构建 `fx_cal_basis_by_series`，由 `macro_series` 解析结果更新 `catalog`。
+- MF-2 关闭：`_publish_and_replay_families` 接收独立 `replay_as_of`（显式 `as_of` 或全部 `Release.available_at` 最大值），并在 `report["replay_as_of"]` 留痕；五族只读查询统一使用该值。
+- MF-3 关闭：FX 回放使用已解包的 `rows` 计算 `sids`/`months`，覆盖 `cfets.rmb_index` 与双边汇率，逐 `sid` 调用 `provenance_table`/`compute_mom`，记录 `series_checked`。
+- MF-4 关闭：宏观回放按真实 `Series` 元数据与观测期间动态分派 `get`/`get_step_rate`/`get_jan_feb_combined`，无硬编码序列名/日期，并记录 `queries_executed`。
+- MF-5 关闭：SAFE 分项勾稽过滤非 `reported` 行；步骤 7 的 BLOCKED 条目补齐 `blocked_or_error_code`，`period_coverage` 统一为 `"YYYY-MM-DD..YYYY-MM-DD"`。
+- 本地冻结镜像（`--network none`、`:ro`）15 组：`7/24/39/71/12/19/19/18/16/20/12/14/10`；全量 `tests/test_rmb_fx_*.py` **428 passed in 577.14s**，全量 `tests/` **453 passed in 582.96s**。
+- 独立 CLI 负向：A1 删脚本 `EXIT=1, 10 failed`；B1 缺目录 `EXIT=2, CALIB_INPUT_DIR_MISSING`；B2 哈希篡改+0字节+伪PDF+大小不符 `EXIT=2`；B3 SAFE 负金额 `EXIT=1, overall_status=FAIL, blocked_records=[]`。
+- 本提交 `impl_sha_r4..HEAD` 仅改 `report.md`，零代码/test diff；AC-2 / AC-5 / AC-6 仍为 **BLOCKED / 未验证**。
