@@ -117,3 +117,16 @@
 - 提交 `c47825efc6e8d7038327155f022abb76f86fbcb7` 的 GitHub Actions run **49999841314**：`completed / success`。
 - 对应 15 组本地冻结镜像验证结果：`428` / `453 passed`（全量 `tests/test_rmb_fx_*.py` 与 `tests/`）。
 - AC-2 / AC-5 / AC-6 仍为 **BLOCKED / 未验证**。
+
+
+## 12. Round-03 整改闭环与同 SHA 双绿证据（append-only）
+
+- `impl_sha_r3`：`8a001d913919269ef1ba11d538c5ade1ec23cc82`；云端 `run_impl`：**50060435015**，`completed / success`。
+- MF-1~MF-4 关闭：五族回放不再静默吞错；修复 `ViewStore.conn.close()` 与 OnOffshoreStore 关闭方式；补齐 `provenance_table`、`monthly_net`、`MonthlyReport.get/get_step_rate/get_jan_feb_combined`、`WorkspaceViews.query_macro_observations_as_of`、`monthly_spread`、`list_common_instants/spread_at` 实调；`published_at` 改取清单 `generated_at`。
+- MF-2：`_rows_of` 包装单记录对象；`fx_cfets` 进入发布/去重/统计；删除 URL 硬编码 provenance，改由 `fx_monthly.classify_provenance` 计算。
+- MF-3：`safe_crossborder` 与 `safe_conversion` 均接入 `_safe_reconcile`，按组汇总分项/三口径双列最大差，按 `(child+1)*0.5*delta` 或 `1.5*delta` 独立判定上界，不再覆盖分项差值。
+- MF-4：白名单裁剪移到最后；移除 `summary_status`/`rows` 非白名单键；家族行数改读 `row_count`；`counts["pass"]` 纳入 `PASS_WITH_EXPLAINED_ROUNDING`。
+- MF-5：测试 #1 断言五族 `replay=PASS`、`cfets.rmb_index` 落盘、`checked_groups/hard_pass_groups`；#7 补 `fetched_at < first_seen_at`；#8 补 `safe_crossborder` 5.0 mn 失配与 `counts["pass"]`；#9 使用含 marker/103.77 的真实 CFETS HTML 并断言不泄露；#10 补成功多族 JSON/MD 双跑逐字节一致。
+- 本地冻结镜像（`--network none`、`:ro`）15 组：`7/24/39/71/12/19/19/18/16/20/12/14/10`；全量 `tests/test_rmb_fx_*.py` **428 passed in 577.92s**，全量 `tests/` **453 passed in 578.15s**。
+- 独立 CLI 负向：A1 删脚本 `EXIT=1, 10 failed`；B1 缺目录 `EXIT=2, CALIB_INPUT_DIR_MISSING`；B2 哈希篡改+0字节+伪PDF+大小不符 `EXIT=2`；B3 SAFE 负金额 `EXIT=1, overall_status=FAIL, blocked_records=[]`。
+- 本回填提交 `impl_sha_r3..HEAD` 仅改 `report.md`，零代码/测试 diff；AC-2 / AC-5 / AC-6 仍为 **BLOCKED / 未验证**。
