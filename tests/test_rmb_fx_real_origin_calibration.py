@@ -218,6 +218,30 @@ def test_d8_calib_partial_families_marks_missing_groups_unverified(tmp_path):
     md = (tmp_path / "out" / "calibration_summary.md").read_text(encoding="utf-8")
     assert "未验证" in md
 
+    # 多份 macro_series 合并 + 通用 M/E 回放
+    inp2 = _write_input(tmp_path / "in2", {
+        "macro/s1.csv": "series_id,label_zh,economy,theme,frequency,measure,unit,seasonal_adjustment,provider,definition,tenor,source_series_code\n"
+                        "custom_m_idx,自定义月频,CN,price,M,level,pct,NSA,TEST,自定义月频序列,,CM\n",
+        "macro/s2.csv": "series_id,label_zh,economy,theme,frequency,measure,unit,seasonal_adjustment,provider,definition,tenor,source_series_code\n"
+                        "custom_e_rate,自定义事件频,US,external,E,level,pct,NA,TEST,自定义事件序列,,CE\n",
+        "macro/o.csv": "series_id,period_start,period_end,observation_date,value,unit,status\n"
+                       "custom_m_idx,2026-10-01,2026-10-31,,0.4,pct,reported\n"
+                       "custom_e_rate,2026-10-15,2026-10-15,2026-10-15,4.25,pct,reported\n",
+    })
+    _manifest(inp2, [
+        _entry(inp2, "ms1", "macro_series", "macro/s1.csv"),
+        _entry(inp2, "ms2", "macro_series", "macro/s2.csv"),
+        _entry(inp2, "mo", "macro_observation", "macro/o.csv",
+               period_start="2026-10-01", period_end="2026-10-31"),
+    ])
+    r2 = c.run_calibration(inp2, output_dir=tmp_path / "out2")
+    assert r2["overall_status"] == "PASS" and r2["exit_code"] == 0, r2
+    assert r2["replay"]["macro"]["status"] == "PASS"
+    assert r2["replay"]["macro"]["queries_executed"] >= 2
+    assert r2["replay"]["macro"]["workspace_rows"] == 2
+    by2 = {f["group"]: f for f in r2["families"]}
+    assert all(by2[g]["status"] == "UNVERIFIED" for g in ("fx", "safe", "yield", "onoffshore"))
+
 
 def test_d8_calib_missing_dir_missing_manifest_empty_artifacts_blocked(tmp_path):
     c = _calib()
@@ -249,10 +273,12 @@ def test_d8_calib_symlink_escape_zero_byte_size_and_hash_mismatch_blocked(tmp_pa
     outside = _write_input(tmp_path / "outside", {"secret.txt": "synthetic"})
     inp.mkdir()
     (inp / "link.csv").symlink_to(outside / "secret.txt")
+    (inp / "mlink.csv").symlink_to(outside / "secret.txt")
     (inp / "empty.csv").write_bytes(b"")
     (inp / "good.csv").write_text("a,b\n1,2\n", encoding="utf-8")
     entries = [
         _entry(inp, "link", "fx_calendar", "link.csv", byte_size=9),
+        _entry(inp, "mlink", "macro_series", "mlink.csv", byte_size=8),
         _entry(inp, "empty", "fx_calendar", "empty.csv", byte_size=1, raw_sha256="0" * 64),
         _entry(inp, "size", "fx_calendar", "good.csv", byte_size=99),
         _entry(inp, "sha", "fx_calendar", "good.csv", raw_sha256="f" * 64),
@@ -264,6 +290,11 @@ def test_d8_calib_symlink_escape_zero_byte_size_and_hash_mismatch_blocked(tmp_pa
     assert {"CALIB_SYMLINK_ESCAPE", "CALIB_RAW_EMPTY", "CALIB_BYTE_SIZE_MISMATCH",
             "CALIB_RAW_HASH_MISMATCH", "CALIB_RAW_MISSING"} <= codes
     assert r["exit_code"] == 2
+    assert "CALIB_SYMLINK_ESCAPE" in {b["blocked_code"] for b in r["blocked_records"]}
+    for a in r["artifacts"]:
+        if a["status"] == "BLOCKED":
+            assert a.get("blocked_or_error_code")
+            assert isinstance(a["period_coverage"], str) and ".." in a["period_coverage"]
 
     # manifest.json 本身为逃出 input_dir 的符号链接
     real = _write_input(tmp_path / "manifest_outside", {"m.json": "{}"})
@@ -357,6 +388,28 @@ def test_d8_calib_availability_basis_mutual_exclusion_and_sanitized_raw_uri(tmp_
         r = c.run_calibration(inp, output_dir=tmp_path / ("out-" + ov["availability_basis"]))
         assert r["blocked_records"] == [] or all(b["blocked_code"] != "CALIB_MANIFEST_INVALID" for b in r["blocked_records"])
 
+    # verified_date_only 默认取 available_at，显式更早 as_of 必须显式为空
+    mf = {"macro/s.csv": "series_id,label_zh,economy,theme,frequency,measure,unit,seasonal_adjustment,provider,definition,tenor,source_series_code\n"
+                       "cn_cpi_yoy,居民消费价格同比,CN,price,M,yoy_pct,pct,NSA,NBS,国家统计局月度CPI同比,,CPI\n",
+          "macro/o.csv": "series_id,period_start,period_end,observation_date,value,unit,status\n"
+                       "cn_cpi_yoy,2026-10-01,2026-10-31,,0.4,pct,reported\n"}
+    im = _write_input(tmp_path / "in_asof", mf)
+    srel = _entry(im, "ms", "macro_series", "macro/s.csv",
+                  availability_basis="verified_date_only", published_date="2026-10-30")
+    srel.pop("published_at", None)
+    orel = _entry(im, "mo", "macro_observation", "macro/o.csv",
+                  availability_basis="verified_date_only", published_date="2026-10-30",
+                  period_start="2026-10-01", period_end="2026-10-31")
+    orel.pop("published_at", None)
+    _manifest(im, [srel, orel])
+    rdef = c.run_calibration(im, output_dir=tmp_path / "out_asof_def")
+    assert rdef["replay_as_of"] == "2026-10-31T00:00:00+08:00", rdef.get("replay_as_of")
+    assert rdef["replay"]["macro"]["workspace_rows"] == 1
+    rearly = c.run_calibration(im, output_dir=tmp_path / "out_asof_early",
+                               as_of=datetime.fromisoformat("2026-10-30T19:00:00+08:00"))
+    assert rearly["replay_as_of"] == "2026-10-30T19:00:00+08:00"
+    assert rearly["replay"]["macro"]["workspace_rows"] == 0
+
 
 def test_d8_calib_safe_explained_rounding_vs_hard_fail_without_relaxing_adapter(tmp_path):
     c = _calib()
@@ -409,6 +462,20 @@ def test_d8_calib_safe_explained_rounding_vs_hard_fail_without_relaxing_adapter(
     assert rcb["artifacts"][0]["blocked_or_error_code"] == "ADAPTER_RECONCILIATION_MISMATCH"
     assert rcb["blocked_records"] == []
 
+    cb_withdrawn = ("period_month,item,currency,scope,original_unit,income,expenditure,status\n"
+                    "2026-10,total,CNY,customer,亿元,51330.00,46160.00,reported\n"
+                    "2026-10,goods,CNY,customer,亿元,40000.00,36000.00,reported\n"
+                    "2026-10,services,CNY,customer,亿元,11330.00,10160.00,reported\n"
+                    "2026-09,total,CNY,customer,亿元,,,withdrawn\n"
+                    "2026-09,goods,CNY,customer,亿元,,,withdrawn\n"
+                    "2026-09,services,CNY,customer,亿元,,,withdrawn\n")
+    icw = _write_input(tmp_path / "in_cb_wd", {"safe/cb.csv": cb_withdrawn})
+    _manifest(icw, [_entry(icw, "cb-wd", "safe_crossborder", "safe/cb.csv",
+                           subitem_rules=[{"parent_item": "total", "child_items": ["goods", "services"]}])])
+    rcw = c.run_calibration(icw, output_dir=tmp_path / "out_cb_wd")
+    assert rcw["overall_status"] == "PASS" and rcw["exit_code"] == 0, rcw
+    assert rcw["artifacts"][0]["reconciliation_summary"]["checked_groups"] == 1
+
 
 def test_d8_calib_redistribution_false_minimal_evidence_zero_content_leak(tmp_path):
     c = _calib()
@@ -437,6 +504,71 @@ def test_d8_calib_redistribution_false_minimal_evidence_zero_content_leak(tmp_pa
     assert "summary_status" not in raw
     assert '"redistribution_allowed": false' in raw
     assert _ask_redaction(raw) == [] and _ask_redaction(md) == []
+
+    # FX 日历未覆盖
+    cal_old = ("calendar_version,series_id,calendar_date,expected_value,basis,coverage_start,coverage_end\n"
+               "cal-cny-2025,fx.usd_cny,2025-10-30,true,CFETS 官方交易日历 2025,2025-01-01,2025-12-31\n"
+               "cal-cnh-2025,fx.usd_cnh,2025-10-30,true,香港离岸交易日历 2025,2025-01-01,2025-12-31\n"
+               "cal-cfets-2025,cfets.rmb_index,2025-10-30,true,CFETS 2025 指数日历,2025-01-01,2025-12-31\n")
+    det = {"fx/b.csv": "series_id,observed_date,value,quote_direction,time_basis\n"
+                       "fx.usd_cny,2026-10-30,7.1200,cny_per_usd,16:30 CST closing\n"
+                       "fx.usd_cnh,2026-10-30,7.1265,cny_per_usd,17:00 HKT closing\n",
+           "fx/c.csv": cal_old}
+    iu = _write_input(tmp_path / "in_uncovered", det)
+    _manifest(iu, [_entry(iu, "bil-uncovered", "fx_bilateral", "fx/b.csv"),
+                   _entry(iu, "cal-uncovered", "fx_calendar", "fx/c.csv",
+                          period_start="2025-01-01", period_end="2025-12-31")])
+    ru = c.run_calibration(iu, output_dir=tmp_path / "out_uncovered")
+    assert "fx" in ru["replay"], ru["blocked_records"]
+    assert ru["replay"]["fx"]["status"] == "FAIL"
+    assert ru["replay"]["fx"]["error_code"] == "CALENDAR_UNCOVERED"
+    assert {f["group"]: f["status"] for f in ru["families"]}["fx"] == "FAIL"
+    assert ru["overall_status"] == "FAIL" and ru["exit_code"] == 1
+    assert _ask_redaction((tmp_path / "out_uncovered" / "calibration_summary.json").read_text(encoding="utf-8")) == []
+    # FX 同 available_at 载荷冲突
+    det2 = {"fx/b1.csv": "series_id,observed_date,value,quote_direction,time_basis\n"
+                         "fx.usd_cny,2026-10-30,7.1200,cny_per_usd,16:30 CST closing\n"
+                         "fx.usd_cnh,2026-10-30,7.1265,cny_per_usd,17:00 HKT closing\n",
+            "fx/b2.csv": "series_id,observed_date,value,quote_direction,time_basis\n"
+                         "fx.usd_cny,2026-10-30,7.1300,cny_per_usd,16:30 CST closing\n"
+                         "fx.usd_cnh,2026-10-30,7.1265,cny_per_usd,17:00 HKT closing\n",
+            "fx/c.csv": "calendar_version,series_id,calendar_date,expected_value,basis,coverage_start,coverage_end\n"
+                        "cal-cny-2026,fx.usd_cny,2026-10-30,true,CFETS 官方交易日历 2026 银行间市场公告版,2026-01-01,2026-12-31\n"
+                        "cal-cnh-2026,fx.usd_cnh,2026-10-30,true,香港离岸市场 2026 交易日历公告版,2026-01-01,2026-12-31\n"}
+    ia = _write_input(tmp_path / "in_ambig", det2)
+    _manifest(ia, [_entry(ia, "bil-ambig-1", "fx_bilateral", "fx/b1.csv", published_at=FETCH),
+                   _entry(ia, "bil-ambig-2", "fx_bilateral", "fx/b2.csv", published_at=FETCH),
+                   _entry(ia, "cal-ambig", "fx_calendar", "fx/c.csv")])
+    ram = c.run_calibration(ia, output_dir=tmp_path / "out_ambig")
+    assert ram["replay"]["fx"]["status"] == "FAIL"
+    assert ram["replay"]["fx"]["error_code"] == "FX_AVAILABLE_AT_AMBIGUOUS", ram.get("replay")
+    assert {f["group"]: f["status"] for f in ram["families"]}["fx"] == "FAIL"
+    assert ram["overall_status"] == "FAIL" and ram["exit_code"] == 1
+    # 回放异常零泄露
+    from src.domains.rmb_fx.workspace_views import WorkspaceViews
+    im = _write_input(tmp_path / "in_leak", {
+        "macro/s.csv": "series_id,label_zh,economy,theme,frequency,measure,unit,seasonal_adjustment,provider,definition,tenor,source_series_code\n"
+                       "cn_cpi_yoy,居民消费价格同比,CN,price,M,yoy_pct,pct,NSA,NBS,国家统计局月度CPI同比,,CPI\n",
+        "macro/o.csv": "series_id,period_start,period_end,observation_date,value,unit,status\n"
+                       "cn_cpi_yoy,2026-10-01,2026-10-31,,0.4,pct,reported\n"})
+    _manifest(im, [_entry(im, "macro-series-leak", "macro_series", "macro/s.csv"),
+                   _entry(im, "macro-obs-leak", "macro_observation", "macro/o.csv",
+                          period_start="2026-10-01", period_end="2026-10-31")])
+    orig = WorkspaceViews.query_macro_observations_as_of
+    token = "SECRET_LEAK_TOKEN_999"
+    def leak(self, *a, **k):
+        raise RuntimeError(token + " /home/private/secret/path")
+    WorkspaceViews.query_macro_observations_as_of = leak
+    try:
+        rl = c.run_calibration(im, output_dir=tmp_path / "out_leak")
+    finally:
+        WorkspaceViews.query_macro_observations_as_of = orig
+    assert rl["exit_code"] == 1
+    assert {f["group"]: f["status"] for f in rl["families"]}["macro"] == "FAIL"
+    js = (tmp_path / "out_leak" / "calibration_summary.json").read_text(encoding="utf-8")
+    md2 = (tmp_path / "out_leak" / "calibration_summary.md").read_text(encoding="utf-8")
+    assert token not in js and token not in md2
+    assert _ask_redaction(js) == [] and _ask_redaction(md2) == []
 
 
 def test_d8_calib_static_isolation_guards_and_output_dir_safety(tmp_path):
