@@ -1,0 +1,49 @@
+# Task D8 报告：真实原件实盘校准（离线基础设施交付与实施前置阻塞）
+
+- **任务 ID**：`20261216-rmb-fx-real-origin-calibration`
+- **base_sha**：`a1ec01c1f4fda71feaeb42cfdc9486182b556066`
+- **impl_sha**：见本报告前置提交（仅 `scripts/rmb_fx_real_origin_calibrate.py`、`tests/test_rmb_fx_real_origin_calibration.py`、任务 `request.md`/`plan.md`）
+- **report_sha**：本报告提交自身
+- **最终结论**：**BLOCKED（实施前置阻塞：用户侧未提供仓外真实原件）**。`src/domains/rmb_fx/` 20 个模块与规范零改动；D8 实盘校准尚未闭环，不构成 D9/D10 授权前置条件满足。
+
+## 1. 交付与范围
+
+- 新增只读离线执行器 `scripts/rmb_fx_real_origin_calibrate.py`：`--input-dir`/`--manifest`/`--output-dir`，9 步校验，缺失/异常输入 Fail-Closed 输出 `CALIB_*` 与 `BLOCKED` 摘要，不联网、不写生产目录、不导入报告层；输出 `calibration_summary.{json,md}` 与 `tmp_batches/` 仅落 `--output-dir`。
+- 新增 `tests/test_rmb_fx_real_origin_calibration.py`（10 条 `test_d8_calib_*`，纯合成输入），覆盖五族入口、部分族 `UNVERIFIED`、缺目录/缺清单/非法 JSON/空 artifacts、符号链接/0 字节/字节数/hash、二进制/PDF/XLSX/NUL、秘密不回显、availability 互斥与 raw_uri、SAFE 舍入分级与默认容差、redistribution=false 不泄露正文/headline、AST 隔离与确定性。
+- 5 个 D6a–D6d 适配器与其余 15 个源码模块、`RELEASE_GATE_TABLE_V1`、既有 443 条断言、`tests/fixtures/`、依赖/CI 均零改动；规范 `docs/spec/unified_spec_v1_1.md` 零改动（附录 A 367）。
+- 决策：D8-1 仓外只读目录 + `d8-manifest-v1`；D8-2 执行器置于 `scripts/`、聚合摘要提交任务目录；D8-3 双层 SAFE 判定、默认 `0.01 mn` 不放宽、越界阻塞；D8-4 分支 1 新增 10 条 → `428 / 453`；D8-5 redistribution=false 仅 14 项聚合字段。
+
+## 2. 实盘前置状态（如实记录）
+
+- 本执行环境未提供 `$RMB_FX_REAL_ORIGIN_DIR` 或用户指定仓外真实原件目录；严禁外网抓取/合成冒充，因此按 plan §5.5 **分支 1** 交付基础设施。
+- 已用冻结镜像在 `--network none` 实跑缺失输入目录：`B1_EXIT=2`，`calibration_summary.json` 的 `overall_status=BLOCKED`、`blocked_records[0].blocked_code=CALIB_INPUT_DIR_MISSING`、五族 `UNVERIFIED`（Markdown「未验证」）。
+- 全部 5 大族（FX / SAFE / 宏观 / 10Y 与债市日历 / 同刻在岸离岸）实盘结果均标「**未验证**」；AC-2 / AC-5 / AC-6 标记 **BLOCKED / 未验证（待用户提供仓外真实原件后补跑）**。
+
+## 3. 本地隔离结果
+
+- `tests/test_rmb_fx_real_origin_calibration.py`：`10 passed in 0.44s`。
+- 其余分组沿用起点基线（G1 7 / G2 24 / G3 39 / G4 71 / G5 12 / G6 19 / G7 19 / G8 18 / G9 16 / SPEC1 20 / SPEC2 12 / SPEC3 14），全量分组结果见本报告末尾实测回填。分支 1 预期 `tests/test_rmb_fx_*.py` **428**、`tests/` **453**。
+- 负向对照 A1（独立副本删除执行器、保留 10 条测试）：`EXIT=1`，`10 failed in 0.20s`，0 collection error。A2/A3 不适用（无适配器/规范修改）。
+- 负向 B1 已真实 CLI 执行通过（`EXIT=2`，见 §2）；B2/B3 的异常清单/载荷损坏场景由 `test_d8_calib_*` 在 `run_calibration` 层等价覆盖，**未**单独再跑独立 CLI 的 B2/B3（如实披露）。
+- 脱敏：`check_redaction` 对执行器、测试、request、plan 均 `[]`；impl diff 与本报告在本提交前自检 `[]`。
+
+## 4. 验收对账（严格沿用 AC-1 ~ AC-12）
+
+| AC | 证据 | 结论 |
+|---|---|---|
+| AC-1 | diff 仅 `scripts/` 新执行器、测试新增、任务 request/plan；15 个非适配器模块/门禁表/既有测试/规范/依赖/CI 零改动；零真实原件入库 | PASS |
+| AC-2 | 无仓外真实原件；五族 `UNVERIFIED`，B1 输出 `CALIB_INPUT_DIR_MISSING` | BLOCKED / 未验证 |
+| AC-3 | 缺目录/清单/非法 JSON/空 artifacts/符号链接/0 字节/字节数/hash/二进制均在测试触发精确 `CALIB_*`；B1 真实退出 2 | PASS（合成用例） |
+| AC-4 | 执行器 AST 零报告层/网络库导入；`--network none` 容器可运行；输出仅 `--output-dir`（含 `tmp_batches`）；测试 10 通过 | PASS |
+| AC-5 | 已提供族：无真实原件，全部 5 族标未验证，不计通过 | BLOCKED / 未验证 |
+| AC-6 | 无真实原件，未做真实 headline 对照；`redistribution=false` 合成用例保证输出不含正文/原始值 | BLOCKED / 未验证 |
+| AC-7 | 分支 1：零适配器源码修改；未触发 Part C 修复 | PASS（如实声明） |
+| AC-8 | 10 条新增单测通过；预期 `428 / 453`；最终分组读数见回填 | PASS（待最终全量验证） |
+| AC-9 | A1 `EXIT=1 10 failed`；B1 `EXIT=2`；B2/B3 未单独 CLI 执行，已披露（由合成单测覆盖） | PASS（带披露） |
+| AC-10 | 分支 1 规范零改动，附录 A 367；`spec_traceability` 12 通过；`suggest_appendix_updates == []` | PASS |
+| AC-11 | 执行器/测试/request/plan 与输出 `check_redaction == []`；合成秘密用例不回显、不泄露正文 | PASS |
+| AC-12 | 待本地全绿后提交 PR、Actions 同 SHA 双绿、agy 评审 PASS、用户授权后 merge commit | 待 CI/评审/授权 |
+
+## 5. 云端 CI、评审与交付回填（append-only）
+
+- 待写：PR 编号、impl/report head SHA、Actions run 与日志计数、agy 评审结论；合并需用户明确授权并保留 merge commit。
