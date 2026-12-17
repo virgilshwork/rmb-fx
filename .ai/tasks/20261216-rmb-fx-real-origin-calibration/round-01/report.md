@@ -47,3 +47,26 @@
 ## 5. 云端 CI、评审与交付回填（append-only）
 
 - 待写：PR 编号、impl/report head SHA、Actions run 与日志计数、agy 评审结论；合并需用户明确授权并保留 merge commit。
+
+
+## 6. 15 组实测与 CI 证据（append-only 回填，2026-12-17）
+
+本地冻结镜像 `local/finance-data-mcp:0.3.0-rmbfx-candidate-20261210`、`--network none`、只读卷逐组复跑结果：
+
+- G1 `policy_events`：7 passed，EXIT=0
+- G2 `renderer`：24 passed，EXIT=0
+- G3 `report_snapshot`：39 passed，EXIT=0
+- G4 `fx_monthly`+`monthly`+`parquet`：71 passed，EXIT=0
+- G5 `spec_traceability`：12 passed，EXIT=0
+- G6 `fx_adapter`：19 passed，EXIT=0
+- G7 `safe_adapter`：19 passed，EXIT=0
+- G8 `macro_adapter`：18 passed，EXIT=0
+- G9 `onoffshore_adapter`：16 passed，EXIT=0
+- SPEC1 `safe_monthly`：20 passed，EXIT=0
+- SPEC2 `workspace_views`：12 passed，EXIT=0
+- SPEC3 `13m_replay`：14 passed，EXIT=0
+- NEW `real_origin_calibration`：10 passed，EXIT=0
+- 全量 `tests/test_rmb_fx_*.py`：**428 passed in 578.16s**，EXIT=0
+- 全量 `tests/`：**453 passed in 569.22s**，EXIT=0
+
+云端 CI（提交 `0397da52d5eb88b75874393894faa8d692c8e7f9`）：GitHub Actions run **49977999517**，结论 **success**。本回填新增 commit 后，以最新 head 的同 SHA CI 绿为准。
