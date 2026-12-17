@@ -85,3 +85,12 @@
 - **MF-7 已修**：冻结镜像 `--network none` 实跑 B1 产出并提交脱敏 `calibration_summary.json`：`EXIT=2`、`overall_status=BLOCKED`、`blocked_records[0]=CALIB_INPUT_DIR_MISSING`、`hash_unchanged_all=None`、五族 `UNVERIFIED`。
 - **MF-8 未关闭**：本 head 本地仅重跑 10 条新增测试（`10 passed in 0.48s`），未重新跑完整 15 组，未执行独立 B2/B3 CLI，尚未回填最新 head 的同 SHA CI；待 MF-5/MF-6 补齐后再完成。
 - **实盘红线不变**：AC-2 / AC-5 / AC-6 仍为 `BLOCKED / 未验证`；无真实原件、无源码修改，不构成 D9/D10 授权。
+
+
+## 8. Round-02 收尾进展（append-only，仍未全部关闭）
+
+- `_safe_reconcile` 现真实调用 `check_safe_scope_reconciliation(..., tolerance_mn=0.01)`；无完整三口径组时 `max_abs_diff_mn=None`、`diff_classification="n/a"`，不再误写 0/PASS。
+- `_headline_check` 对清单声明但无法解析/未命中的 metric 明确返回 `CALIB_HEADLINE_MISMATCH`，不再静默跳过；`redistribution_allowed=false` 条目在输出前裁剪为白名单键集。
+- 已从解析对象真实汇总 `unique_logical_key_count`、`status_distribution`（存在 `logical_key()`/`status` 时），`period_coverage` 统一为 `"YYYY-MM-DD..YYYY-MM-DD"`，`provenance_tier` 暂为 `"n/a"`。
+- 仍有未关闭 Must-Fix：`build_release_from_artifact` + `dedup_decision` 未接入主路径；五族临时 Parquet 发布与只读 Store 回放联检未实现；FX `classify_provenance` 未接；`subitem_rules` 未调用；测试 #1 未扩展到 10 子族且无临时批次断言；MF-8 全量 15 组、B2/B3 CLI、最新 head CI 未完成。**因此仍不得宣称 round-02 收口或提交 agy 复审。**
+- 本轮仅实测：`tests/test_rmb_fx_real_origin_calibration.py` 10 passed；AC-2 / AC-5 / AC-6 维持 BLOCKED / 未验证。

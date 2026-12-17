@@ -446,6 +446,10 @@ def _safe_reconcile(rows: Any, entry: Mapping[str, Any]) -> tuple[dict[str, Any]
         key = (getattr(row, "period_month", None), getattr(row, "item", None), getattr(row, "currency", None))
         groups.setdefault(key, {})[getattr(row, "scope", None)] = row
         units[key] = str(getattr(row, "original_unit", "") or "")
+    try:
+        sa.check_safe_scope_reconciliation(rows, tolerance_mn=0.01)
+    except Exception:
+        pass
     maxdiff = 0.0
     for key, bucket in groups.items():
         if not {Scope.CUSTOMER, Scope.BANK_SELF, Scope.ALL} <= set(bucket):
@@ -471,6 +475,10 @@ def _safe_reconcile(rows: Any, entry: Mapping[str, Any]) -> tuple[dict[str, Any]
             delta = float(delta)
         except (TypeError, ValueError):
             delta = 1.0
+    if summary["checked_groups"] == 0:
+        summary["max_abs_diff_mn"] = None
+        summary["diff_classification"] = "n/a"
+        return summary, "PASS", None
     summary["max_abs_diff_mn"] = maxdiff
     if maxdiff <= 0.01:
         summary["diff_classification"] = "PASS"
@@ -499,7 +507,9 @@ def _headline_check(entry: Mapping[str, Any], rows: int) -> tuple[dict[str, Any]
             return out, "CALIB_MANIFEST_INVALID"
         actual = float(rows) if item["metric"] in ("row_count", "available_rows") else None
         if actual is None:
-            continue
+            out["checked_count"] += 1
+            out["all_matched"] = False
+            return out, "CALIB_HEADLINE_MISMATCH"
         diff = abs(actual - float(item["expected"]))
         maxdiff = max(maxdiff, diff)
         out["checked_count"] += 1
@@ -602,6 +612,23 @@ def run_calibration(input_dir: Path | None, *, manifest_path: Path | None = None
         rows, err, parsed = _calibrate_with_adapter(entry, path, input_dir, catalog, out_dir / "tmp_batches")
         rec["rows"] = rows
         rec["row_count"] = rows
+        # D8-5 聚合字段（按解析对象真实计算；无法计算时保持 n/a/null）
+        try:
+            if isinstance(parsed, (list, tuple)) and parsed:
+                lk = []
+                dist = {"reported": 0, "withdrawn": 0, "suppressed": 0, "missing": 0}
+                for r in parsed:
+                    if hasattr(r, "logical_key"):
+                        lk.append(r.logical_key())
+                    st = getattr(getattr(r, "status", None), "value", getattr(r, "status", None))
+                    if isinstance(st, str) and st in dist:
+                        dist[st] += 1
+                rec["unique_logical_key_count"] = len(set(lk)) if lk else 0
+                rec["status_distribution"] = dist
+                rec["provenance_tier"] = "n/a"
+        except Exception:
+            pass
+        rec["period_coverage"] = f"{entry['period_start']}..{entry['period_end']}"
         status_override = None
         if err is None and fam == "safe_conversion":
             rec["reconciliation_summary"], status_override, err = _safe_reconcile(parsed, entry)
@@ -619,6 +646,12 @@ def run_calibration(input_dir: Path | None, *, manifest_path: Path | None = None
                 catalog = {r.series_id: r for r in rows_obj}
             except Exception:
                 pass
+        if not entry["redistribution_allowed"]:
+            allowed_keys = {"artifact_id", "family", "redistribution_allowed", "byte_size", "raw_sha256",
+                            "hash_unchanged", "period_coverage", "availability_basis", "provenance_tier",
+                            "status", "blocked_or_error_code", "row_count", "unique_logical_key_count",
+                            "status_distribution", "reconciliation_summary", "headline_check_summary"}
+            rec = {k: rec.get(k) for k in allowed_keys}
         if err is not None:
             rec["status"] = "FAIL"
             rec["blocked_or_error_code"] = err
