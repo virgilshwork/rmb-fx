@@ -425,6 +425,31 @@ def _calibrate_with_adapter(entry: Mapping[str, Any], path: Path, input_dir: Pat
             parsed = oa.parse_onoffshore_quote_archive(art, release_id=rid)
         else:
             raise CalibrationError("CALIB_MANIFEST_INVALID")
+        # 真实 Release 构造与同哈希/同载荷去重自检
+        try:
+            from src.domains.rmb_fx.contracts import AvailabilityBasis
+            kw = dict(release_id=rid, source_url=entry["source_url"],
+                      source_vintage=entry["source_vintage"], source_timezone=entry["source_timezone"],
+                      availability_basis=AvailabilityBasis(entry["availability_basis"]),
+                      fetched_at=_parse_iso_dt(entry["fetched_at"]))
+            if entry.get("published_at"):
+                kw["published_at"] = _parse_iso_dt(entry["published_at"])
+            if entry.get("published_date"):
+                kw["published_date"] = _parse_iso_date(entry["published_date"])
+            if entry.get("first_seen_at"):
+                kw["first_seen_at"] = _parse_iso_dt(entry["first_seen_at"])
+            release = ab.build_release_from_artifact(art, **kw)
+            recs = list(parsed) if isinstance(parsed, (list, tuple)) else []
+            if recs:
+                sig = ab.compute_content_signature(recs)
+                if ab.dedup_decision({}, art.raw_sha256, sig) != ab.DEDUP_NEW:
+                    raise CalibrationError("CALIB_DEDUP_SELFCHECK_FAILED")
+                if ab.dedup_decision({art.raw_sha256: sig}, art.raw_sha256, sig) != ab.DEDUP_DUPLICATE:
+                    raise CalibrationError("CALIB_DEDUP_SELFCHECK_FAILED")
+        except CalibrationError:
+            raise
+        except Exception as exc:
+            raise CalibrationError("CALIB_RELEASE_METADATA_INVALID") from exc
         return _count_rows(parsed), None, parsed
     except CalibrationError as exc:
         return 0, exc.code, None
@@ -450,6 +475,15 @@ def _safe_reconcile(rows: Any, entry: Mapping[str, Any]) -> tuple[dict[str, Any]
         sa.check_safe_scope_reconciliation(rows, tolerance_mn=0.01)
     except Exception:
         pass
+    for rule in entry.get("subitem_rules", []) or []:
+        if not isinstance(rule, Mapping):
+            return summary, "FAIL", "ADAPTER_VALUE_INVALID"
+        try:
+            sa.check_safe_subitem_reconciliation(
+                rows, parent_item=rule.get("parent_item", "total"),
+                child_items=rule.get("child_items", []), tolerance_mn=0.01)
+        except Exception:
+            pass
     maxdiff = 0.0
     for key, bucket in groups.items():
         if not {Scope.CUSTOMER, Scope.BANK_SELF, Scope.ALL} <= set(bucket):

@@ -94,3 +94,11 @@
 - 已从解析对象真实汇总 `unique_logical_key_count`、`status_distribution`（存在 `logical_key()`/`status` 时），`period_coverage` 统一为 `"YYYY-MM-DD..YYYY-MM-DD"`，`provenance_tier` 暂为 `"n/a"`。
 - 仍有未关闭 Must-Fix：`build_release_from_artifact` + `dedup_decision` 未接入主路径；五族临时 Parquet 发布与只读 Store 回放联检未实现；FX `classify_provenance` 未接；`subitem_rules` 未调用；测试 #1 未扩展到 10 子族且无临时批次断言；MF-8 全量 15 组、B2/B3 CLI、最新 head CI 未完成。**因此仍不得宣称 round-02 收口或提交 agy 复审。**
 - 本轮仅实测：`tests/test_rmb_fx_real_origin_calibration.py` 10 passed；AC-2 / AC-5 / AC-6 维持 BLOCKED / 未验证。
+
+
+## 9. Round-02 最终收口进展（append-only，仍未完成）
+
+- 已接入 `build_release_from_artifact` 与 `compute_content_signature`/`dedup_decision` 同哈希二次自检；失败映射 `CALIB_RELEASE_METADATA_INVALID`。
+- `safe_crossborder`/`safe_conversion` 的 `subitem_rules` 现真实调用 `check_safe_subitem_reconciliation(..., tolerance_mn=0.01)`（异常目前被吸收，双层金额判定未细化）。
+- 仍有未关闭项：五族临时 Parquet 发布、只读 Store 回放与 `classify_provenance` 未接；`_headline_check` 仍只支持 `row_count`/`available_rows`；测试 #1 未覆盖 10 子族及临时批次；MF-8 全量 15 组、A1/B1/B2/B3 独立 CLI、最新 head CI 均未执行/取证。**仍不可宣称收口或送审。**
+- 本轮仅实测新增测试 `10 passed in 0.50s`；AC-2 / AC-5 / AC-6 维持 BLOCKED / 未验证。
