@@ -143,3 +143,37 @@
 - 本地冻结镜像（`--network none`、`:ro`）15 组：`7/24/39/71/12/19/19/18/16/20/12/14/10`；全量 `tests/test_rmb_fx_*.py` **428 passed in 577.14s**，全量 `tests/` **453 passed in 582.96s**。
 - 独立 CLI 负向：A1 删脚本 `EXIT=1, 10 failed`；B1 缺目录 `EXIT=2, CALIB_INPUT_DIR_MISSING`；B2 哈希篡改+0字节+伪PDF+大小不符 `EXIT=2`；B3 SAFE 负金额 `EXIT=1, overall_status=FAIL, blocked_records=[]`。
 - 本提交 `impl_sha_r4..HEAD` 仅改 `report.md`，零代码/test diff；AC-2 / AC-5 / AC-6 仍为 **BLOCKED / 未验证**。
+
+
+## 14. Round-05 整改闭环与最终验证证据（append-only）
+
+### 14.1 同 SHA 云端绿灯基线
+- `impl_sha_r5`（脚本+单测）：`18471ab45a8a5ff8caeabe62b1a9bc00636709bd`，云端 `run_impl`：**50092575047**，`completed / success`。
+- `impl_sha_r5b`（最终代码+完整补测）：`e314f034121773896f4b5082aa3d94dffebbf205`，云端 `run_impl`：**50096616355**，`completed / success`。
+- 脱敏插曲披露：中间提交 `78a26ce90b27a89daa4ebcf51b9864eb4f210f51` 的测试夹具含一处合成绝对路径示例，触发 `check_redaction` 敏感路径规则（非真实路径/凭据）；已在 `e314f03` 改为相对路径，当前树 `check_redaction == []`。因禁止 force-push，该字符串保留于 PR #23 中间提交历史。
+
+### 14.2 MF-1 ~ MF-6 闭环（对应本轮断言）
+- MF-1：`grant()` 合并 `func()` 返回字典，`replay["fx"]`（`series_checked`/`visible_count`）与 `replay["macro"]`（`queries_executed`/`workspace_rows`）不再丢失；测试 #1 锁定。
+- MF-2：`WorkspaceViews.query_macro_observations_as_of()` 统一使用 `replay_as_of`；测试 #7 验证 `verified_date_only` 默认取 `available_at`（`workspace_rows=1`），显式早于可用时间 `as_of` 时 `workspace_rows=0`。
+- MF-3：FX 回放逐 `series_id` 消费 `provenance_table()` 返回值，`uncovered` → `CALENDAR_UNCOVERED`，`blocked:*` 原样阻断；`compute_mom()` 非 `ok` 且非缺基期即阻断；测试 #9 覆盖日历未覆盖与同 `available_at` 冲突（`FX_AVAILABLE_AT_AMBIGUOUS`）。
+- MF-4：`families` 状态联动 `replay[group]["status"] == "FAIL"`，`overall_status` 同步纳入 `families` 的 FAIL；回放异常只写 `error_type`/受控 `error_code`，不写原始 `str(exc)`；测试 #9 monkeypatch 异常含敏感标记，JSON/MD 零泄露且 `check_redaction == []`。
+- MF-5：删除残留 `macro_series` 整表覆盖块，仅保留增量 `catalog` 合并；测试 #2 用两份自定义 `macro_series` + 共用 `macro_observation` 验证无冲突且 `workspace_rows=2`。
+- MF-6：补齐测试 #2/#4/#7/#8/#9 断言；#4 覆盖 `macro_series` 符号链接逃逸、BLOCKED 条目错误码与字符串 `period_coverage`；#8 覆盖含 `withdrawn` 行的 SAFE 分项勾稽 `checked_groups=1`。
+
+### 14.3 对 §13 的明确勘误
+- §13 所述「FX `series_checked` 与宏观 `queries_executed` 已写入报告」在 Round-04 时不成立：`grant()` 当时覆盖为裸 `PASS`，相关字段确实丢失；该缺陷已在 Round-05 修复，并由测试 #1 断言 `series_checked`、`visible_count`、`queries_executed`、`workspace_rows` 锁定。
+- §13 仅记录了 `impl_sha_r4` 的 `run_impl=50076214658`，未记录 `report_sha_r4`（`ba55fb8fba63be2deb6171182c43f70a759932b3`）的云端 run 状态；该 run 为 `50085829269`（`completed / success`）。
+- §13 关于 `macro_series` 合并的描述为时点性表述；Round-04 实际仍残留整表覆盖块，已在 Round-05 删除（见 14.2 MF-5）。
+
+### 14.4 本地冻结镜像与 CLI 实测（`e314f03`）
+- 15 组计数：`7/24/39/71/12/19/19/18/16/20/12/14/10`，全部 `EXIT=0`。
+- 全量 `tests/test_rmb_fx_*.py`：**428 passed in 579.73s**；全量 `tests/`：**453 passed in 582.61s**。
+- A1（删除执行器）：`EXIT=1`，`10 failed`。
+- B1（缺输入目录）：`EXIT=2`，`CALIB_INPUT_DIR_MISSING`；刷新结果与仓内 `calibration_summary.json` 逐字节一致。
+- B2（哈希篡改+0 字节+伪 PDF+大小不符）：`EXIT=2`，命中对应 4 个 `CALIB_*` 阻断码。
+- B3（SAFE 负金额）：`EXIT=1`，`overall_status=FAIL`，`blocked_records=[]`，`ADAPTER_VALUE_INVALID`。
+
+### 14.5 Diff 零代码声明与 CI 自指边界
+- 本提交相对 `e314f034121773896f4b5082aa3d94dffebbf205` 执行 `git diff --name-only e314f03..HEAD` 仅含 `.ai/tasks/20261216-rmb-fx-real-origin-calibration/round-01/report.md`，零代码/单测/规范 diff。
+- 受 Git SHA 自指约束，本报告提交自身的 `run_report` 编号需在推送后由 PR #23 Checks 实时核验，不再二次追加提交。
+- 重申：AC-2 / AC-5 / AC-6 仍为 **BLOCKED / 未验证**（无真实官方原件），不构成源码修复或 D9/D10 授权。
