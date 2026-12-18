@@ -282,8 +282,8 @@
 - D7a 完成 D6d 复审 3 条 Suggestion 收口：`gates.py` DST 回拨换取价偏移判定（`astimezone(tz)`）、`onoffshore_adapter.py` `OnOffshoreSpreadStore.load` 单次 `load_batch` 读取并原子替换状态与 `registry`、`parquet_batch.py` `REQUIRES_RELEASE` 注释同步为「五类」。
 - D7b 已完成 **Phase 1b 离线开发全部收官**：`build_report_snapshot` / `renderer.py` 可选接入 E 频阶梯与 1–2 月合并期（默认不启用时逐字节零回归；第四章 4.2 条件渲染「政策利率阶梯（E 频，按生效日）」与「1–2 月合并累计指标」并保留 `checklist["metrics"]` 精确原始值；`correction_notice` 仍不含 1–4 节数据表），`tests/test_rmb_fx_13m_replay.py` 经真实 D6a–D6c 适配器完成 2025-10..2026-10 连续 13 个月回填与五主线总验收。
 - 阶段闭环口径：**D6a–D6d（解析适配器）+ D7a–D7b（只读视图/报告层特例/13 月回填总验收）= Phase 1b 离线开发全部完成**。
-- 仍**未授权**：D8 真实原件实盘校准、D9 外网采集与生产落地、D10 定时调度与生产目录/镜像变更；所有生产动作均须另行立项明确授权。
-- Task D8 真实原件校准已由 PR #23 合并；Task D8b-1 按用户明确授权新增白名单官网只读下载器（`scripts/rmb_fx_official_fetch.py`），仅对 `home.treasury.gov` 与 `www.chinamoney.com.cn` 执行只读 HTTP GET，产物落仓外目录；新增 US Treasury 宽表 10Y CSV 解析与 CFETS 官方历史 JSON 最小字段映射，仍不构成 D9 生产采集或 D10 定时调度授权。
+- Phase 1b 历史基线未授权：D8 真实原件实盘校准、D9 外网采集与生产落地、D10 定时调度与生产目录/镜像变更；D8/D8b-1 已按用户授权推进，D9/D10 仍须另行立项。
+- Task D8 真实原件校准已由 PR #23 合并；Task D8b-1 按用户明确授权新增白名单官网只读下载器（`scripts/rmb_fx_official_fetch.py`），仅对 `home.treasury.gov` 与 `www.chinamoney.com.cn` 执行只读 HTTP GET，产物落仓外目录；新增 US Treasury 宽表 10Y CSV 解析与 CFETS 官方历史 JSON 最小字段映射，仍不构成 D9 生产采集或 D10 定时调度授权；Task D8b-2 已扩展 `www.safe.gov.cn` 白名单并新增标准库零依赖 `.xlsx` 解析与受控校准路由。
 
 ---
 
@@ -601,16 +601,18 @@
 | 公式与门禁 | §8 | `def parse_trading_calendar_archive` | 交易日历离线归档解析（CSV/JSON、覆盖窗与 `require_verifiable` 占位拦截） | `src/domains/rmb_fx/fx_adapter.py:694` |
 | 公式与门禁 | §8 | `def publish_fx_archive_batches` | 串联 `publish_parquet_batch` 依次原子发布 `core.release`、`ref.trading_calendar`、`fx.price_month_end` | `src/domains/rmb_fx/fx_adapter.py:767` |
 | 模块路径 | §2 | `src/domains/rmb_fx/safe_adapter.py` | SAFE 涉外收付款与银行结售汇纯离线归档解析、受控单位换算、分项/口径硬勾稽及标准 Parquet 批次发布 | `src/domains/rmb_fx/safe_adapter.py:1` |
-| 对象与字段 | §3 | `PublishedSafeBatches`（5 字段） | `release_manifest`、`crossborder_manifest`、`conversion_manifest`、`batch_dirs`、`out_dir` | `src/domains/rmb_fx/safe_adapter.py:640-647` |
-| 枚举与常量 | §4 | `SAFE_UNIT_FACTORS` | SAFE 受控原始单位换算表（`MappingProxyType`，亿元/亿美元/百万元/百万美元 14 别名 → 百万单位） | `src/domains/rmb_fx/safe_adapter.py:56` |
-| 枚举与常量 | §3 | `ALLOWED_CROSSBORDER_SCOPES` | `customer`、`bank_self`、`all`（涉外收付款受控口径集合，与 `Scope` 对齐） | `src/domains/rmb_fx/safe_adapter.py:73` |
+| 对象与字段 | §3 | `PublishedSafeBatches`（5 字段） | `release_manifest`、`crossborder_manifest`、`conversion_manifest`、`batch_dirs`、`out_dir` | `src/domains/rmb_fx/safe_adapter.py:1036-1044` |
+| 枚举与常量 | §4 | `SAFE_UNIT_FACTORS` | SAFE 受控原始单位换算表（`MappingProxyType`，亿元/亿美元/百万元/百万美元 14 别名 → 百万单位） | `src/domains/rmb_fx/safe_adapter.py:58` |
+| 枚举与常量 | §3 | `ALLOWED_CROSSBORDER_SCOPES` | `customer`、`bank_self`、`all`（涉外收付款受控口径集合，与 `Scope` 对齐） | `src/domains/rmb_fx/safe_adapter.py:75` |
 | 错码 | §7 | `CODE_ADAPTER_RECONCILIATION_MISMATCH` | `ADAPTER_RECONCILIATION_MISMATCH`（受控错码常量） | `src/domains/rmb_fx/adapter_base.py:45` |
-| 公式与门禁 | §8 | `def safe_amount_to_mn` | SAFE 原始单位受控换算至百万单位（币种一致性、非负有限性、`-0.0` 归零与 `conversion_basis` 留痕） | `src/domains/rmb_fx/safe_adapter.py:108` |
-| 公式与门禁 | §8 | `def parse_safe_crossborder_archive` | SAFE 涉外收付款离线归档解析（CSV 物理行号/JSON 逐条必填键、不落盘净额、经 `gates.check_safe_crossborder_row` 复核） | `src/domains/rmb_fx/safe_adapter.py:322` |
-| 公式与门禁 | §8 | `def parse_safe_conversion_archive` | SAFE 银行结售汇离线归档解析（`Scope` 枚举映射、双金额状态一致性、经 `gates.check_safe_conversion_row` 复核） | `src/domains/rmb_fx/safe_adapter.py:392` |
-| 公式与门禁 | §8 | `def check_safe_subitem_reconciliation` | SAFE 分项总分硬勾稽（按 `(period_month, scope, currency)` 分组；齐备全 `reported` 硬校验，缺项默认跳过、`require_complete=True` 阻断） | `src/domains/rmb_fx/safe_adapter.py:501` |
-| 公式与门禁 | §8 | `def check_safe_scope_reconciliation` | SAFE 银行结售汇三口径加总硬勾稽（`customer + bank_self == all` 双列校验；缺口径默认跳过、`require_complete=True` 阻断） | `src/domains/rmb_fx/safe_adapter.py:577` |
-| 公式与门禁 | §8 | `def publish_safe_archive_batches` | 串联 `publish_parquet_batch` 发布 `core.release` 及非空 `safe.crossborder_monthly` / `safe.fx_conversion_monthly` 批次 | `src/domains/rmb_fx/safe_adapter.py:650` |
+| 公式与门禁 | §8 | `def safe_amount_to_mn` | SAFE 原始单位受控换算至百万单位（币种一致性、非负有限性、`-0.0` 归零与 `conversion_basis` 留痕） | `src/domains/rmb_fx/safe_adapter.py:110` |
+| 公式与门禁 | §8 | `def parse_safe_crossborder_archive` | SAFE 涉外收付款离线归档解析（CSV 物理行号/JSON 逐条必填键、不落盘净额、经 `gates.check_safe_crossborder_row` 复核） | `src/domains/rmb_fx/safe_adapter.py:718` |
+| 公式与门禁 | §8 | `def parse_safe_conversion_archive` | SAFE 银行结售汇离线归档解析（`Scope` 枚举映射、双金额状态一致性、经 `gates.check_safe_conversion_row` 复核） | `src/domains/rmb_fx/safe_adapter.py:788` |
+| 公式与门禁 | §8 | `def parse_safe_conversion_xlsx` | SAFE 银行结售汇时间序列 OOXML .xlsx 解析（标准库 zipfile+xml、ZIP 安全门禁） | `src/domains/rmb_fx/safe_adapter.py:494` |
+| 公式与门禁 | §8 | `def parse_safe_crossborder_xlsx` | SAFE 涉外收付款时间序列 OOXML .xlsx 解析（标准库 zipfile+xml、ZIP 安全门禁） | `src/domains/rmb_fx/safe_adapter.py:565` |
+| 公式与门禁 | §8 | `def check_safe_subitem_reconciliation` | SAFE 分项总分硬勾稽（按 `(period_month, scope, currency)` 分组；齐备全 `reported` 硬校验，缺项默认跳过、`require_complete=True` 阻断） | `src/domains/rmb_fx/safe_adapter.py:897` |
+| 公式与门禁 | §8 | `def check_safe_scope_reconciliation` | SAFE 银行结售汇三口径加总硬勾稽（`customer + bank_self == all` 双列校验；缺口径默认跳过、`require_complete=True` 阻断） | `src/domains/rmb_fx/safe_adapter.py:973` |
+| 公式与门禁 | §8 | `def publish_safe_archive_batches` | 串联 `publish_parquet_batch` 发布 `core.release` 及非空 `safe.crossborder_monthly` / `safe.fx_conversion_monthly` 批次 | `src/domains/rmb_fx/safe_adapter.py:1046` |
 | 模块路径 | §2 | `src/domains/rmb_fx/macro_adapter.py` | 宏观序列元数据、宏观观测、中美 10Y 日频收益率与债市交易日历纯离线归档解析及标准 Parquet 批次发布 | `src/domains/rmb_fx/macro_adapter.py:1` |
 | 对象与字段 | §3 | `PublishedMacroBatches`（6 字段） | `release_manifest`、`series_manifest`、`calendar_manifest`、`observation_manifest`、`batch_dirs`、`out_dir` | `src/domains/rmb_fx/macro_adapter.py:665-673` |
 | 枚举与常量 | §3 | `DEFAULT_YIELD_SERIES` | `yield.cn_10y`、`yield.us_10y`（中美 10Y 收益率默认序列白名单） | `src/domains/rmb_fx/macro_adapter.py:59` |

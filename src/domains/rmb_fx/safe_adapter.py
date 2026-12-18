@@ -17,8 +17,10 @@ import io
 import json
 import math
 import re
+import zipfile
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
@@ -257,6 +259,400 @@ def _read_safe_tabular(artifact: RawArtifact) -> list[tuple[str, dict[str, Any]]
             out.append((f"json:records[{idx}]", item))
         return out
     raise AdapterError(CODE_ADAPTER_FORMAT_UNSUPPORTED, f"SAFE 归档 media_type 不支持: {artifact.media_type!r}")
+
+
+# --------------------------------------------------------------------------- #
+# 零依赖 OOXML .xlsx 解析（仅 Python 标准库）
+# --------------------------------------------------------------------------- #
+_XLSX_MEDIA = {"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}
+_XLSX_MAX_ENTRIES = 200
+_XLSX_MAX_BYTES = 50 * 1024 * 1024
+_XLSX_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+_XLSX_REL_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+
+
+def _xlsx_read_member(zf, name: str) -> bytes:
+    try:
+        with zf.open(name) as fh:
+            chunks = []
+            total = 0
+            while True:
+                chunk = fh.read(64 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > _XLSX_MAX_BYTES:
+                    raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLSX 解压总字节超过上限")
+                chunks.append(chunk)
+            data = b"".join(chunks)
+    except AdapterError:
+        raise
+    except (KeyError, zipfile.BadZipFile, OSError) as exc:
+        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, f"XLSX 成员读取失败: {name}") from exc
+    upper = data.upper()
+    if b"<!DOCTYPE" in upper or b"<!ENTITY" in upper:
+        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLSX XML 禁止 DOCTYPE/ENTITY")
+    return data
+
+
+def _xlsx_open(artifact: RawArtifact):
+    media = str(artifact.media_type).split(";", 1)[0].strip().lower()
+    if media not in _XLSX_MEDIA:
+        raise AdapterError(CODE_ADAPTER_FORMAT_UNSUPPORTED, f"SAFE XLSX 仅接受 OOXML media_type: {artifact.media_type!r}")
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(artifact.content_bytes))
+        infos = zf.infolist()
+    except (zipfile.BadZipFile, OSError) as exc:
+        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLSX ZIP 损坏或非法") from exc
+    try:
+        if len(infos) > _XLSX_MAX_ENTRIES:
+            raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLSX 条目数超过上限")
+        total = 0
+        for info in infos:
+            if info.file_size > _XLSX_MAX_BYTES:
+                raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLSX 解压总字节超过上限")
+            total += int(info.file_size or 0)
+            if total > _XLSX_MAX_BYTES:
+                raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLSX 解压总字节超过上限")
+            parts = info.filename.replace("\\", "/").split("/")
+            if info.filename.startswith("/") or ".." in parts:
+                raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLSX 条目存在路径穿越")
+        if "xl/workbook.xml" not in zf.namelist():
+            raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLSX 缺少 workbook.xml")
+        return zf
+    except Exception:
+        zf.close()
+        raise
+
+
+def _xlsx_shared_strings(zf) -> list[str]:
+    name = "xl/sharedStrings.xml"
+    if name not in zf.namelist():
+        return []
+    try:
+        root = ET.fromstring(_xlsx_read_member(zf, name))
+    except ET.ParseError as exc:
+        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLSX sharedStrings 损坏") from exc
+    out: list[str] = []
+    for si in root.findall(f".//{_XLSX_NS}si"):
+        out.append("".join(t.text or "" for t in si.iter() if t.tag.endswith("}t")))
+    return out
+
+
+def _xlsx_col(ref: str) -> int:
+    letters = "".join(ch for ch in ref if ch.isalpha()).upper()
+    if not letters:
+        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, f"XLSX 单元格引用非法: {ref!r}")
+    idx = 0
+    for ch in letters:
+        idx = idx * 26 + (ord(ch) - 64)
+    return idx
+
+
+def _xlsx_cell_text(cell, shared: list[str]) -> str:
+    t = cell.get("t")
+    if t == "inlineStr":
+        isel = cell.find(f"{_XLSX_NS}is")
+        return "".join(x.text or "" for x in isel.iter() if x.tag.endswith("}t")) if isel is not None else ""
+    v = cell.find(f"{_XLSX_NS}v")
+    if v is None or v.text is None:
+        return ""
+    if t == "s":
+        try:
+            return shared[int(v.text)]
+        except (ValueError, IndexError) as exc:
+            raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLSX sharedStrings 索引非法") from exc
+    return v.text
+
+
+def _xlsx_sheets(zf) -> list[tuple[str, str]]:
+    try:
+        wb = ET.fromstring(_xlsx_read_member(zf, "xl/workbook.xml"))
+        rels = ET.fromstring(_xlsx_read_member(zf, "xl/_rels/workbook.xml.rels"))
+    except ET.ParseError as exc:
+        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLSX workbook 损坏") from exc
+    targets = {}
+    for rel in rels:
+        rid = rel.get("Id")
+        target = rel.get("Target")
+        if rid and target:
+            target = target.lstrip("/")
+            path = target if target.startswith("xl/") else "xl/" + target
+            targets[rid] = path
+    out: list[tuple[str, str]] = []
+    for sh in wb.findall(f".//{_XLSX_NS}sheet"):
+        name = sh.get("name") or ""
+        rid = sh.get(f"{_XLSX_REL_NS}id")
+        path = targets.get(rid or "")
+        if not path or path not in zf.namelist():
+            raise AdapterError(CODE_ADAPTER_PARSE_FAILED, f"XLSX 工作表缺失: {name!r}")
+        out.append((name, path))
+    if not out:
+        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLSX 无工作表")
+    return out
+
+
+def _xlsx_grid(zf, path: str, shared: list[str]) -> dict[int, dict[int, str]]:
+    try:
+        root = ET.fromstring(_xlsx_read_member(zf, path))
+    except ET.ParseError as exc:
+        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLSX 工作表 XML 损坏") from exc
+    grid: dict[int, dict[int, str]] = {}
+    for row in root.findall(f".//{_XLSX_NS}sheetData/{_XLSX_NS}row"):
+        try:
+            rno = int(row.get("r") or 0)
+        except ValueError as exc:
+            raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLSX 行号非法") from exc
+        if rno <= 0:
+            raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLSX 行号缺失")
+        cells: dict[int, str] = {}
+        for cell in row.findall(f"{_XLSX_NS}c"):
+            ref = cell.get("r") or ""
+            cells[_xlsx_col(ref)] = _xlsx_cell_text(cell, shared)
+        grid[rno] = cells
+    return grid
+
+
+def _xlsx_date(raw: str) -> date | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if re.fullmatch(r"\d+(?:\.\d+)?", text):
+        try:
+            serial = float(text)
+        except ValueError:
+            return None
+        if serial < 1 or serial > 100000:
+            return None
+        return (date(1899, 12, 30) + timedelta(days=int(serial)))
+    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%Y-%m", "%Y/%m"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _xlsx_label(raw: str) -> str:
+    return re.sub(r"\s+", "", str(raw or "")).replace("（", "(").replace("）", ")").replace("：", ":").strip()
+
+
+def _xlsx_header(grid: dict[int, dict[int, str]]) -> tuple[int, dict[int, date]]:
+    for rno in sorted(grid):
+        cells = grid[rno]
+        if _xlsx_label(cells.get(1, "")) != "项目":
+            continue
+        dates = {c: _xlsx_date(v) for c, v in cells.items() if c > 1}
+        dates = {c: d.replace(day=1) for c, d in dates.items() if d is not None}
+        if not dates:
+            continue
+        if len(set(dates.values())) != len(dates.values()):
+            raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLSX 表头存在重复月份列")
+        return rno, dates
+    raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLSX 缺少项目/日期表头")
+
+
+def _xlsx_unit(grid: dict[int, dict[int, str]], header_row: int) -> tuple[str, str, str]:
+    for rno in sorted(grid):
+        if rno > header_row:
+            continue
+        for value in grid[rno].values():
+            text = str(value or "").strip()
+            if not text.startswith("单位"):
+                continue
+            unit = re.split(r"[：:]", text, maxsplit=1)[-1].strip()
+            if unit == "亿元人民币":
+                unit = "亿元"
+            expected, _factor, basis, unit_clean = _lookup_unit(unit)
+            return expected, unit_clean, basis
+    raise AdapterError(CODE_ADAPTER_BASIS_MISMATCH, "XLSX 缺少受控单位声明")
+
+
+def _xlsx_num(value: str | None, col: int, row: int) -> float | None:
+    if value is None or str(value).strip() == "":
+        return None
+    try:
+        num = float(str(value).strip())
+    except ValueError as exc:
+        raise AdapterError(CODE_ADAPTER_VALUE_INVALID, f"XLSX 金额非法 row={row} col={col}") from exc
+    if not math.isfinite(num) or num < 0:
+        raise AdapterError(CODE_ADAPTER_VALUE_INVALID, f"XLSX 金额非法 row={row} col={col}")
+    return num
+
+
+def _xlsx_find_row(grid: dict[int, dict[int, str]], label: str, start: int, end: int) -> int | None:
+    target = _xlsx_label(label)
+    for rno in sorted(grid):
+        if not (start <= rno < end):
+            continue
+        current = _xlsx_label(grid[rno].get(1, ""))
+        if current == target or (target in ("银行自身", "银行代客") and current.endswith(target)):
+            return rno
+    return None
+
+
+def parse_safe_conversion_xlsx(
+    artifact: RawArtifact,
+    *,
+    release_id: str,
+    default_original_unit: str | None = None,
+) -> tuple[SafeFxConversionMonthly, ...]:
+    """解析 SAFE 银行结售汇时间序列 .xlsx（月度 CN/ USD 工作表，仅保留 total 三口径）。"""
+    _require_artifact(artifact)
+    _require_release_id(release_id)
+    _check_default_unit(default_original_unit)
+    zf = _xlsx_open(artifact)
+    try:
+        shared = _xlsx_shared_strings(zf)
+        rows: list[SafeFxConversionMonthly] = []
+        seen: set[tuple[date, str, str, str]] = set()
+        for sheet_name, sheet_path in _xlsx_sheets(zf):
+            if "月度" not in sheet_name:
+                continue
+            grid = _xlsx_grid(zf, sheet_path, shared)
+            header_row, dates = _xlsx_header(grid)
+            currency, unit_clean, basis = _xlsx_unit(grid, header_row)
+            if default_original_unit is not None:
+                _unit_traces(default_original_unit, currency)
+            _unit_traces(unit_clean, currency)
+            all_s = _xlsx_find_row(grid, "一、结汇", header_row + 1, max(grid) + 1)
+            all_p = _xlsx_find_row(grid, "二、售汇", header_row + 1, max(grid) + 1)
+            if all_s is None or all_p is None or all_p <= all_s:
+                raise AdapterError(CODE_ADAPTER_PARSE_FAILED, f"XLSX 缺少结汇/售汇区块: {sheet_name}")
+            self_s = _xlsx_find_row(grid, "银行自身", all_s + 1, all_p)
+            self_p = _xlsx_find_row(grid, "银行自身", all_p + 1, max(grid) + 1)
+            cust_s = _xlsx_find_row(grid, "银行代客", all_s + 1, all_p)
+            cust_p = _xlsx_find_row(grid, "银行代客", all_p + 1, max(grid) + 1)
+            pairs = {
+                Scope.ALL: (all_s, all_p),
+                Scope.BANK_SELF: (self_s, self_p),
+                Scope.CUSTOMER: (cust_s, cust_p),
+            }
+            if any(s is None or p is None for s, p in pairs.values()):
+                raise AdapterError(CODE_ADAPTER_PARSE_FAILED, f"XLSX 三口径行不完整: {sheet_name}")
+            for col, month in sorted(dates.items()):
+                for scope, (srow, prow) in pairs.items():
+                    s_raw = grid.get(srow, {}).get(col, "")
+                    p_raw = grid.get(prow, {}).get(col, "")
+                    if str(s_raw).strip() == "" and str(p_raw).strip() == "":
+                        continue
+                    settlement = _safe_amount_cell(_xlsx_num(s_raw, col, srow), original_unit=unit_clean, currency=currency)
+                    sale = _safe_amount_cell(_xlsx_num(p_raw, col, prow), original_unit=unit_clean, currency=currency)
+                    key = (month, "total", scope.value, currency)
+                    if key in seen:
+                        raise AdapterError(CODE_ADAPTER_DUPLICATE_RECORD, f"XLSX 重复逻辑键: {key}")
+                    seen.add(key)
+                    row = SafeFxConversionMonthly(
+                        period_month=month, item="total", scope=scope, currency=currency,
+                        release_id=release_id, settlement_mn=settlement, sale_mn=sale,
+                        status=ObservationStatus.REPORTED,
+                        source_locator=f"xlsx:{sheet_name}:row={srow}",
+                        original_unit=unit_clean, conversion_basis=basis,
+                    )
+                    try:
+                        check_safe_conversion_row(row)
+                    except GateError as exc:
+                        raise AdapterError(CODE_ADAPTER_VALUE_INVALID, f"{exc.code}: {exc.message}") from exc
+                    rows.append(row)
+        if not rows:
+            raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLSX 无有效银行结售汇月度数据")
+        rows.sort(key=lambda row: row.business_key())
+        return tuple(rows)
+    finally:
+        zf.close()
+
+
+def parse_safe_crossborder_xlsx(
+    artifact: RawArtifact,
+    *,
+    release_id: str,
+    default_original_unit: str | None = None,
+) -> tuple[SafeCrossborderMonthly, ...]:
+    """解析 SAFE 涉外收付款时间序列 .xlsx（支持月度宽表：收入/支出行按口径配对）。"""
+    _require_artifact(artifact)
+    _require_release_id(release_id)
+    _check_default_unit(default_original_unit)
+    zf = _xlsx_open(artifact)
+    try:
+        shared = _xlsx_shared_strings(zf)
+        rows: list[SafeCrossborderMonthly] = []
+        seen: set[tuple[date, str, str, str]] = set()
+        for sheet_name, sheet_path in _xlsx_sheets(zf):
+            if "月度" not in sheet_name:
+                continue
+            grid = _xlsx_grid(zf, sheet_path, shared)
+            header_row, dates = _xlsx_header(grid)
+            currency, unit_clean, basis = _xlsx_unit(grid, header_row)
+            if default_original_unit is not None:
+                _unit_traces(default_original_unit, currency)
+            labels: list[tuple[int, str]] = []
+            for rno in sorted(grid):
+                if rno <= header_row:
+                    continue
+                label = _xlsx_label(grid[rno].get(1, ""))
+                if not label:
+                    continue
+                if "收入" in label and "支出" not in label:
+                    labels.append((rno, label))
+                elif "支出" in label and "收入" not in label:
+                    labels.append((rno, label))
+            if not labels:
+                raise AdapterError(CODE_ADAPTER_PARSE_FAILED, f"XLSX 缺少收入/支出行: {sheet_name}")
+            # 支持 “银行代客涉外收入/支出” 或 “一、收入/二、支出” 两类标签；只解析可唯一配对的行
+            income_rows = [(r, l) for r, l in labels if "收入" in l]
+            expense_rows = [(r, l) for r, l in labels if "支出" in l]
+            used: set[int] = set()
+            for irow, ilabel in income_rows:
+                if irow in used:
+                    continue
+                scope = "all"
+                if "代客" in ilabel:
+                    scope = "customer"
+                elif "自身" in ilabel:
+                    scope = "bank_self"
+                basis_label = re.sub(r"^[一二三四五六七八九十]+、", "", ilabel.replace("收入", ""))
+                # 配对同口径且同项目前缀的支出行
+                for erow, elabel in expense_rows:
+                    if erow in used:
+                        continue
+                    if "代客" in ilabel and "代客" not in elabel:
+                        continue
+                    if "自身" in ilabel and "自身" not in elabel:
+                        continue
+                    if re.sub(r"^[一二三四五六七八九十]+、", "", elabel.replace("支出", "")) != basis_label:
+                        continue
+                    used.add(irow); used.add(erow)
+                    item = "total"
+                    for col, month in sorted(dates.items()):
+                        inc_raw = grid.get(irow, {}).get(col, "")
+                        exp_raw = grid.get(erow, {}).get(col, "")
+                        if str(inc_raw).strip() == "" and str(exp_raw).strip() == "":
+                            continue
+                        income = _safe_amount_cell(_xlsx_num(inc_raw, col, irow), original_unit=unit_clean, currency=currency)
+                        expenditure = _safe_amount_cell(_xlsx_num(exp_raw, col, erow), original_unit=unit_clean, currency=currency)
+                        key = (month, item, scope, currency)
+                        if key in seen:
+                            raise AdapterError(CODE_ADAPTER_DUPLICATE_RECORD, f"XLSX 重复逻辑键: {key}")
+                        seen.add(key)
+                        row = SafeCrossborderMonthly(
+                            period_month=month, item=item, currency=currency, scope=scope,
+                            release_id=release_id, income_mn=income, expenditure_mn=expenditure,
+                            status=ObservationStatus.REPORTED,
+                            source_locator=f"xlsx:{sheet_name}:row={irow}",
+                            original_unit=unit_clean, conversion_basis=basis,
+                        )
+                        try:
+                            check_safe_crossborder_row(row)
+                        except GateError as exc:
+                            raise AdapterError(CODE_ADAPTER_VALUE_INVALID, f"{exc.code}: {exc.message}") from exc
+                        rows.append(row)
+                    break
+        if not rows:
+            raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLSX 无有效涉外收付款月度数据")
+        rows.sort(key=lambda row: row.business_key())
+        return tuple(rows)
+    finally:
+        zf.close()
 
 
 def _require_keys(records: Sequence[tuple[str, dict[str, Any]]], keys: Sequence[str]) -> None:
@@ -733,6 +1129,8 @@ __all__ = [
     "safe_amount_to_mn",
     "parse_safe_crossborder_archive",
     "parse_safe_conversion_archive",
+    "parse_safe_crossborder_xlsx",
+    "parse_safe_conversion_xlsx",
     "check_safe_subitem_reconciliation",
     "check_safe_scope_reconciliation",
     "PublishedSafeBatches",

@@ -343,6 +343,18 @@ def test_d8_calib_unsupported_binary_pdf_xlsx_and_nul_bytes_blocked(tmp_path):
     codes = {b["blocked_code"] for b in r["blocked_records"]}
     assert "CALIB_UNSUPPORTED_BINARY_FORMAT" in codes
     assert r["exit_code"] == 2
+    inp2 = _write_input(tmp_path / "in_safe_xlsx", {"s.xlsx": _d8b2_safe_xlsx()})
+    _manifest(inp2, [_entry(inp2, "safe-xlsx", "safe_conversion", "s.xlsx",
+                            media="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            parser_format="safe_conversion_xlsx", redistribution_allowed=False)])
+    r2 = c.run_calibration(inp2, output_dir=tmp_path / "out_safe_xlsx")
+    assert r2["hash_unchanged_all"] is True
+    assert r2["artifacts"][0]["status"] in ("PASS", "PASS_WITH_EXPLAINED_ROUNDING")
+    assert r2["artifacts"][0]["row_count"] == 3
+    js = (tmp_path / "out_safe_xlsx" / "calibration_summary.json").read_text(encoding="utf-8")
+    md = (tmp_path / "out_safe_xlsx" / "calibration_summary.md").read_text(encoding="utf-8")
+    assert "18162" not in js and "18162" not in md and "14500" not in js and "14500" not in md
+    assert _ask_redaction(js) == [] and _ask_redaction(md) == []
 
 
 def test_d8_calib_secret_and_private_path_in_manifest_blocked_without_echo(tmp_path):
@@ -613,3 +625,30 @@ def test_d8_calib_static_isolation_guards_and_output_dir_safety(tmp_path):
     c.run_calibration(det, output_dir=p2)
     assert (p1 / "calibration_summary.json").read_bytes() == (p2 / "calibration_summary.json").read_bytes()
     assert (p1 / "calibration_summary.md").read_bytes() == (p2 / "calibration_summary.md").read_bytes()
+
+
+def _d8b2_safe_xlsx():
+    import io, zipfile
+    serial = (date(2026, 10, 1) - date(1899, 12, 30)).days
+    rows = [["银行结售汇数据（以人民币计价）"], ["单位：亿元人民币"], ["项目", "", serial],
+            ["一、结汇", "", 18162], ["(一）银行自身", "", 3662], ["(二）银行代客", "", 14500],
+            ["二、售汇", "", 14465], ["(一）银行自身", "", 2965], ["(二）银行代客", "", 11500]]
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("xl/workbook.xml", '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="以人民币计价（月度）" sheetId="1" r:id="rId1"/></sheets></workbook>')
+        z.writestr("xl/_rels/workbook.xml.rels", '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>')
+        xml = ['<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>']
+        for rno, row in enumerate(rows, 1):
+            xml.append(f'<row r="{rno}">')
+            for cno, val in enumerate(row, 1):
+                if val == "":
+                    continue
+                col = chr(64 + cno)
+                if isinstance(val, (int, float)):
+                    xml.append(f'<c r="{col}{rno}"><v>{val}</v></c>')
+                else:
+                    xml.append(f'<c r="{col}{rno}" t="inlineStr"><is><t>{val}</t></is></c>')
+            xml.append("</row>")
+        xml.append("</sheetData></worksheet>")
+        z.writestr("xl/worksheets/sheet1.xml", "".join(xml))
+    return buf.getvalue()

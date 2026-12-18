@@ -137,3 +137,48 @@ def test_d8b1_fetch_empty_large_and_cli_guard(tmp_path, monkeypatch):
     assert mod.main(["--archive-dir", str(ROOT / "tmp"), "--targets", "us10y"]) == 2
     specs = mod._target_specs(2026, datetime(2026, 1, 15, tzinfo=timezone.utc))
     assert specs["cfets"]["period_start"] == "2026-01-01" and specs["cfets"]["period_end"] == "2026-01-31"
+
+
+def test_d8b2_fetch_self_contained_redaction_and_html_type_guard(tmp_path):
+    mod = _fetchmod()
+    assert "private_ip" in mod.scan_sensitive_text("192." + "168.1.1")
+    assert "email" in mod.scan_sensitive_text("u" + "ser@" + "example.com")
+    assert mod.scan_sensitive_text("ok") == []
+    code, res = mod.fetch_official(tmp_path / "html", ["us10y"], 2026,
+        transport=httpx.MockTransport(lambda r: httpx.Response(200, headers={"Content-Type": "text/html"}, content=b"<html>maintenance page</html>")), now=NOW)
+    assert code == 2 and res["failed"][0]["code"] == "FETCH_UNEXPECTED_CONTENT_TYPE"
+
+
+def test_d8b2_fetch_safe_discovery_xlsx_and_legacy_xls_fail_closed(tmp_path):
+    mod = _fetchmod()
+    def handler(request):
+        path = request.url.path
+        if request.url.host == "www.safe.gov.cn" and path.endswith("22329.html"):
+            return httpx.Response(200, headers={"Content-Type": "text/html"}, content=b'<a href="/safe/file/x.xlsx" title="\xe9\x93\xb6\xe8\xa1\x8c\xe7\xbb\x93\xe5\x94\xae\xe6\xb1\x87\xe6\x95\xb0\xe6\x8d\xae\xe6\x97\xb6\xe9\x97\xb4\xe5\xba\x8f\xe5\x88\x97">x</a>')
+        if request.url.host == "www.safe.gov.cn" and path.endswith("8806.html"):
+            return httpx.Response(200, headers={"Content-Type": "text/html"}, content=b'<a href="/safe/file/x.xls" title="\xe9\x93\xb6\xe8\xa1\x8c\xe4\xbb\xa3\xe5\xae\xa2\xe6\xb6\x89\xe5\xa4\x96\xe6\x94\xb6\xe4\xbb\x98\xe6\xac\xbe\xe6\x95\xb0\xe6\x8d\xae\xe6\x97\xb6\xe9\x97\xb4\xe5\xba\x8f\xe5\x88\x97">x</a>')
+        if request.url.host == "www.safe.gov.cn":
+            return httpx.Response(200, headers={"Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}, content=b"PK\x03\x04fake")
+        return httpx.Response(404)
+    code, res = mod.fetch_official(tmp_path / "safe", ["safe_conversion", "safe_crossborder"], 2026,
+                                   transport=httpx.MockTransport(handler), now=NOW)
+    assert code == 2
+    assert res["fetched"] == ["official-safe-conversion-2026"]
+    assert res["failed"][0]["code"] == "FETCH_UNSUPPORTED_LEGACY_XLS"
+    assert (tmp_path / "safe" / "manifest.json").is_file()
+    assert "www.safe.gov.cn" in mod.ALLOWED_HOSTS
+
+
+def test_d8b2_fetch_year_range_and_security_helpers(tmp_path):
+    mod = _fetchmod()
+    assert mod.main(["--archive-dir", str(tmp_path / "bad"), "--targets", "us10y", "--year", "1999"]) == 2
+    with pytest.raises(mod.FetchError) as ei:
+        mod.fetch_official(tmp_path / "bad2", ["us10y"], 2200, now=NOW)
+    assert ei.value.code == "FETCH_YEAR_INVALID"
+
+
+def test_d8b2_fetch_plain_text_html_body_rejected(tmp_path):
+    mod = _fetchmod()
+    code, res = mod.fetch_official(tmp_path / "plainhtml", ["us10y"], 2026,
+        transport=httpx.MockTransport(lambda r: httpx.Response(200, headers={"Content-Type": "text/plain"}, content=b"<html>error</html>")), now=NOW)
+    assert code == 2 and res["failed"][0]["code"] == "FETCH_UNEXPECTED_CONTENT_TYPE"
