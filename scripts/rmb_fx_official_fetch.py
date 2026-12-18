@@ -52,35 +52,48 @@ def _get(client: httpx.Client, url: str) -> tuple[bytes, dict[str, str], str]:
     for _ in range(MAX_REDIRECTS + 1):
         _check_url(current)
         try:
-            resp = client.get(current, headers={"User-Agent": _UA}, follow_redirects=False)
+            with client.stream("GET", current, headers={"User-Agent": _UA}, follow_redirects=False) as resp:
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    location = resp.headers.get("Location")
+                    if not location:
+                        raise FetchError("FETCH_HTTP_ERROR", str(resp.status_code))
+                    nxt = urljoin(current, location)
+                    parsed = urlparse(nxt)
+                    if parsed.scheme != "https" or parsed.hostname not in ALLOWED_HOSTS:
+                        raise FetchError("FETCH_REDIRECT_OUTSIDE_WHITELIST")
+                    current = nxt
+                    continue
+                if resp.status_code in (403, 429):
+                    raise FetchError("FETCH_BLOCKED_OR_CHALLENGE", str(resp.status_code))
+                if resp.status_code < 200 or resp.status_code >= 300:
+                    raise FetchError("FETCH_HTTP_ERROR", str(resp.status_code))
+                cl = resp.headers.get("Content-Length")
+                if cl is not None:
+                    try:
+                        if int(cl) > MAX_BYTES:
+                            raise FetchError("FETCH_RESPONSE_TOO_LARGE")
+                    except ValueError:
+                        pass
+                chunks = []
+                total = 0
+                for chunk in resp.iter_bytes():
+                    total += len(chunk)
+                    if total > MAX_BYTES:
+                        raise FetchError("FETCH_RESPONSE_TOO_LARGE")
+                    chunks.append(chunk)
+                body = b"".join(chunks)
+                if len(body) == 0:
+                    raise FetchError("FETCH_EMPTY_BODY")
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if ctype.startswith("text/html"):
+                    sample = body[:200000].decode("utf-8", "ignore").lower()
+                    if any(marker in sample for marker in CHALLENGE_MARKERS):
+                        raise FetchError("FETCH_BLOCKED_OR_CHALLENGE", "challenge_page")
+                headers = {k.lower(): v for k, v in resp.headers.items()}
+                return body, headers, current
         except httpx.HTTPError as exc:
             raise FetchError("FETCH_NETWORK_ERROR", type(exc).__name__) from exc
-        if resp.status_code in (301, 302, 303, 307, 308):
-            location = resp.headers.get("Location")
-            if not location:
-                raise FetchError("FETCH_HTTP_ERROR", str(resp.status_code))
-            nxt = urljoin(current, location)
-            parsed = urlparse(nxt)
-            if parsed.scheme != "https" or parsed.hostname not in ALLOWED_HOSTS:
-                raise FetchError("FETCH_REDIRECT_OUTSIDE_WHITELIST")
-            current = nxt
-            continue
-        if resp.status_code in (403, 429):
-            raise FetchError("FETCH_BLOCKED_OR_CHALLENGE", str(resp.status_code))
-        if resp.status_code < 200 or resp.status_code >= 300:
-            raise FetchError("FETCH_HTTP_ERROR", str(resp.status_code))
-        body = resp.content
-        if len(body) > MAX_BYTES:
-            raise FetchError("FETCH_RESPONSE_TOO_LARGE")
-        ctype = (resp.headers.get("Content-Type") or "").lower()
-        if ctype.startswith("text/html"):
-            sample = body[:200000].decode("utf-8", "ignore").lower()
-            if any(marker in sample for marker in CHALLENGE_MARKERS):
-                raise FetchError("FETCH_BLOCKED_OR_CHALLENGE", "challenge_page")
-        headers = {k.lower(): v for k, v in resp.headers.items()}
-        return body, headers, current
     raise FetchError("FETCH_HTTP_ERROR", "too_many_redirects")
-
 
 def _previous_month(now: datetime) -> tuple[date, date]:
     first = now.date().replace(day=1)
@@ -94,8 +107,10 @@ def _target_specs(year: int, now: datetime) -> dict[str, dict]:
               f"&field_tdr_date_value={year}&page&_format=csv")
     cf_url = ("https://www.chinamoney.com.cn/ags/ms/cm-u-bk-fx/RmbIdxHis"
               f"?lang=cn&startDate={year}-01-01&endDate={year}-12-31")
-    if year == now.year:
+    if year == now.year and now.month > 1:
         ps, pe = _previous_month(now)
+    elif year == now.year:
+        ps, pe = date(year, 1, 1), date(year, 1, 31)
     elif year < now.year:
         ps, pe = date(year, 12, 1), date(year, 12, 31)
     else:
@@ -163,8 +178,18 @@ def fetch_official(archive_dir: Path, targets: list[str], year: int, *,
         "operator": "d8b1-official-fetch", "artifacts": entries,
     }
     if entries:
-        (out / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-                                           encoding="utf-8")
+        manifest_text = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
+        try:
+            from tests.test_rmb_fx_spec_traceability import check_redaction
+            hits = check_redaction(manifest_text)
+        except Exception:
+            hits = []
+            lowered = manifest_text.lower()
+            if any(token in lowered for token in ("password=", "secret=", "bearer ")):
+                hits = ["sensitive"]
+        if hits:
+            raise FetchError("FETCH_MANIFEST_SENSITIVE")
+        (out / "manifest.json").write_text(manifest_text, encoding="utf-8")
     result = {"status": "PASS" if not failed else "PARTIAL_OR_BLOCKED", "archive_dir": str(out),
               "fetched": [e["artifact_id"] for e in entries], "failed": failed}
     return (0 if not failed else 2), result
@@ -177,7 +202,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--year", type=int, default=datetime.now(timezone.utc).year)
     args = parser.parse_args(argv)
     targets = [t.strip().lower() for t in args.targets.split(",") if t.strip()]
-    code, result = fetch_official(Path(args.archive_dir), targets, args.year)
+    try:
+        code, result = fetch_official(Path(args.archive_dir), targets, args.year)
+    except FetchError as exc:
+        print(json.dumps({"status": "BLOCKED", "code": exc.code}, ensure_ascii=False))
+        return 2
     print(json.dumps(result, ensure_ascii=False))
     return code
 

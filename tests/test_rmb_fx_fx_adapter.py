@@ -905,3 +905,19 @@ def test_d8b1_fx_cfets_official_history_json_selects_latest_in_month():
     assert row.value == 105.30 and row.observed_date == date(2026, 11, 30)
     assert row.report_month == date(2026, 11, 1)
     assert row.status.value == "reported" and row.source_locator.startswith("json:records[")
+
+
+def test_d8b1_fx_cfets_history_json_duplicate_and_month_guards():
+    fx = _mod("fx_adapter"); ab = _mod("adapter_base")
+    def parse(payload, month=None):
+        return fx.parse_cfets_index_announcement(_artifact(ab, json.dumps({"records": payload}), media_type="application/json"),
+                                                 release_id="cfets-d8b1", report_month=month)
+    with pytest.raises(Exception) as ei:
+        parse([{"showDate":"2026-11-30","cfetsIndexRate":105.3},{"showDate":"2026-11-30","cfetsIndexRate":105.4}], date(2026,11,1))
+    assert getattr(ei.value,"code","") == "ADAPTER_AMBIGUOUS_RECORD"
+    with pytest.raises(Exception) as ei:
+        parse([{"showDate":"2026-11-30","cfetsIndexRate":105.3},{"showDate":"2026-10-30","cfetsIndexRate":104.1}])
+    assert getattr(ei.value,"code","") == "ADAPTER_AMBIGUOUS_RECORD"
+    with pytest.raises(Exception) as ei:
+        parse([{"showDate":"2026-10-30","cfetsIndexRate":104.1}], date(2026,11,1))
+    assert getattr(ei.value,"code","") == "ADAPTER_PARSE_FAILED"

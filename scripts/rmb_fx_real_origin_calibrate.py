@@ -262,6 +262,11 @@ def _validate_entry(entry: Mapping[str, Any], seen_ids: set[str]) -> tuple[dict[
             raise ValueError("period")
         if type(entry.get("redistribution_allowed")) is not bool:
             raise ValueError("redistribution_allowed")
+        if "parser_format" in entry:
+            allowed = {"yield_daily": {"us_treasury_wide_csv"}, "fx_cfets": {"cfets_history_json"}}
+            fmt = entry.get("parser_format")
+            if not isinstance(fmt, str) or fmt not in allowed.get(family, set()):
+                raise ValueError("parser_format")
         return dict(entry), None
     except CalibrationError as exc:
         return None, exc.code

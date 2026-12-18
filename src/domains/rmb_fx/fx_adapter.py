@@ -403,14 +403,23 @@ def _cfets_from_json(
         raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "JSON 记录必须为对象")
     if all("showDate" in item and "cfetsIndexRate" in item for _, item in records):
         normalized = []
+        seen_dates = set()
         for idx, item in records:
             obs = _parse_iso_date(item.get("showDate"))
             if report_month is not None and (obs.year, obs.month) != (report_month.year, report_month.month):
                 continue
             normalized.append((idx, {"observed_date": obs.isoformat(), "value": item.get("cfetsIndexRate"),
                                      "status": "reported"}))
+            seen_dates.add(obs)
         if not normalized:
             raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "CFETS 官方历史 JSON 无目标月份记录")
+        if len(seen_dates) < len(normalized):
+            raise AdapterError(CODE_ADAPTER_AMBIGUOUS_RECORD, "CFETS 官方历史 JSON 存在重复观测日")
+        if report_month is None:
+            months = {(date.fromisoformat(it["observed_date"]).year, date.fromisoformat(it["observed_date"]).month)
+                      for _, it in normalized}
+            if len(months) > 1:
+                raise AdapterError(CODE_ADAPTER_AMBIGUOUS_RECORD, "CFETS 官方历史 JSON 含多个月份，必须指定 report_month")
         latest_idx, latest = max(normalized, key=lambda pair: pair[1]["observed_date"])
         records = [(latest_idx, latest)]
 

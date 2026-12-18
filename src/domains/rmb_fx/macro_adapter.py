@@ -471,6 +471,8 @@ def parse_us_treasury_yield_curve_csv(
 ) -> tuple[MacroObservation, ...]:
     """解析美国财政部 Daily Treasury Par Yield Curve Rates 宽表 CSV（仅取 10 Yr，单位 pct）。"""
     _require_artifact(artifact)
+    if str(artifact.media_type).split(";", 1)[0].strip().lower() not in _CSV_MEDIA:
+        raise AdapterError(CODE_ADAPTER_FORMAT_UNSUPPORTED, "US Treasury 解析仅支持 CSV")
     release_id = _require_text(release_id, "release_id")
     if _normalize_key(default_unit) not in YIELD_PCT_UNIT_ALIASES:
         raise AdapterError(CODE_ADAPTER_BASIS_MISMATCH, f"US Treasury 10Y 单位只接受 pct: {default_unit!r}")
@@ -482,6 +484,8 @@ def parse_us_treasury_yield_curve_csv(
     if reader.fieldnames is None:
         raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "US Treasury CSV 缺少表头")
     header = [(name or "").strip() for name in reader.fieldnames]
+    if len(set(header)) != len(header):
+        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "US Treasury CSV 表头存在重复列名")
     if "Date" not in header or "10 Yr" not in header:
         raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "US Treasury CSV 表头必须包含 Date 与 10 Yr")
     rows: list[MacroObservation] = []
@@ -494,8 +498,9 @@ def parse_us_treasury_yield_curve_csv(
         row_no = reader.line_num
         if not raw:
             continue
-        date_raw = (raw.get("Date") or "").strip()
-        value_raw = (raw.get("10 Yr") or "").strip()
+        cleaned = {((k or "").strip()): v for k, v in raw.items() if k is not None}
+        date_raw = (cleaned.get("Date") or "").strip()
+        value_raw = (cleaned.get("10 Yr") or "").strip()
         if not date_raw:
             continue
         if len(date_raw) == 10 and date_raw[4] == "-" and date_raw[7] == "-":
@@ -523,6 +528,8 @@ def parse_us_treasury_yield_curve_csv(
         except GateError as exc:
             raise AdapterError(CODE_ADAPTER_VALUE_INVALID, f"{exc.code}: {exc.message}") from exc
         rows.append(row)
+    if not rows:
+        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "US Treasury CSV 无有效 10 Yr 数据行")
     rows.sort(key=lambda row: row.business_key())
     return tuple(rows)
 
@@ -761,6 +768,7 @@ __all__ = [
     "parse_macro_series_archive",
     "parse_macro_observation_archive",
     "parse_yield_daily_archive",
+    "parse_us_treasury_yield_curve_csv",
     "parse_yield_calendar_archive",
     "PublishedMacroBatches",
     "publish_macro_archive_batches",

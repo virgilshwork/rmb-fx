@@ -239,6 +239,10 @@ def test_d8_calib_partial_families_marks_missing_groups_unverified(tmp_path):
     assert r2["replay"]["macro"]["status"] == "PASS"
     assert r2["replay"]["macro"]["queries_executed"] >= 2
     assert r2["replay"]["macro"]["workspace_rows"] == 2
+    bad_parser = _write_input(tmp_path / "in_bad_fmt", {"macro/s.csv": _macro_series_csv()})
+    _manifest(bad_parser, [_entry(bad_parser, "bad-fmt", "macro_series", "macro/s.csv", parser_format="evil")])
+    r_bad = c.run_calibration(bad_parser, output_dir=tmp_path / "out_bad_fmt")
+    assert any(b["blocked_code"] == "CALIB_MANIFEST_INVALID" for b in r_bad["blocked_records"])
     by2 = {f["group"]: f for f in r2["families"]}
     assert all(by2[g]["status"] == "UNVERIFIED" for g in ("fx", "safe", "yield", "onoffshore"))
 

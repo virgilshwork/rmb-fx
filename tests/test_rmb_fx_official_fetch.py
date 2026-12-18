@@ -123,3 +123,17 @@ def test_d8b1_fetch_success_manifest_and_real_origin_calibration_in_process(tmp_
     assert "105.30" not in js and "105.30" not in md
     from tests.test_rmb_fx_spec_traceability import check_redaction
     assert check_redaction(js) == [] and check_redaction(md) == []
+
+
+def test_d8b1_fetch_empty_large_and_cli_guard(tmp_path, monkeypatch):
+    mod = _fetchmod()
+    code, res = mod.fetch_official(tmp_path / "empty", ["us10y"], 2026,
+        transport=httpx.MockTransport(lambda r: httpx.Response(200, content=b"")), now=NOW)
+    assert code == 2 and res["failed"][0]["code"] == "FETCH_EMPTY_BODY"
+    monkeypatch.setattr(mod, "MAX_BYTES", 4)
+    code2, res2 = mod.fetch_official(tmp_path / "large", ["us10y"], 2026,
+        transport=httpx.MockTransport(lambda r: httpx.Response(200, content=b"123456789")), now=NOW)
+    assert code2 == 2 and res2["failed"][0]["code"] == "FETCH_RESPONSE_TOO_LARGE"
+    assert mod.main(["--archive-dir", str(ROOT / "tmp"), "--targets", "us10y"]) == 2
+    specs = mod._target_specs(2026, datetime(2026, 1, 15, tzinfo=timezone.utc))
+    assert specs["cfets"]["period_start"] == "2026-01-01" and specs["cfets"]["period_end"] == "2026-01-31"
