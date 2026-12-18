@@ -463,6 +463,69 @@ def _yield_unit(raw: object, default_unit: object) -> None:
         )
 
 
+def parse_us_treasury_yield_curve_csv(
+    artifact: RawArtifact,
+    *,
+    release_id: str,
+    default_unit: str = "pct",
+) -> tuple[MacroObservation, ...]:
+    """解析美国财政部 Daily Treasury Par Yield Curve Rates 宽表 CSV（仅取 10 Yr，单位 pct）。"""
+    _require_artifact(artifact)
+    release_id = _require_text(release_id, "release_id")
+    if _normalize_key(default_unit) not in YIELD_PCT_UNIT_ALIASES:
+        raise AdapterError(CODE_ADAPTER_BASIS_MISMATCH, f"US Treasury 10Y 单位只接受 pct: {default_unit!r}")
+    try:
+        text = artifact.content_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, f"US Treasury CSV UTF-8 解码失败: {exc}") from exc
+    reader = csv.DictReader(io.StringIO(text))
+    if reader.fieldnames is None:
+        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "US Treasury CSV 缺少表头")
+    header = [(name or "").strip() for name in reader.fieldnames]
+    if "Date" not in header or "10 Yr" not in header:
+        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "US Treasury CSV 表头必须包含 Date 与 10 Yr")
+    rows: list[MacroObservation] = []
+    seen: set[date] = set()
+    while True:
+        try:
+            raw = next(reader)
+        except StopIteration:
+            break
+        row_no = reader.line_num
+        if not raw:
+            continue
+        date_raw = (raw.get("Date") or "").strip()
+        value_raw = (raw.get("10 Yr") or "").strip()
+        if not date_raw:
+            continue
+        if len(date_raw) == 10 and date_raw[4] == "-" and date_raw[7] == "-":
+            obs = _parse_iso_date(date_raw, "Date")
+        else:
+            try:
+                obs = datetime.strptime(date_raw, "%m/%d/%Y").date()
+            except ValueError as exc:
+                raise AdapterError(CODE_ADAPTER_VALUE_INVALID, f"US Treasury Date 非法: {date_raw!r}") from exc
+        if value_raw == "" or value_raw.upper() == "N/A":
+            continue
+        if "%" in value_raw:
+            raise AdapterError(CODE_ADAPTER_VALUE_INVALID, f"US Treasury 10 Yr 不得带百分号: {value_raw!r}")
+        value = _parse_finite_float(value_raw, "10 Yr")
+        if obs in seen:
+            raise AdapterError(CODE_ADAPTER_DUPLICATE_RECORD, f"US Treasury 重复观测日: {obs.isoformat()}")
+        seen.add(obs)
+        row = MacroObservation(
+            series_id=US10Y, period_start=obs, period_end=obs, release_id=release_id,
+            status=ObservationStatus.REPORTED, source_locator=f"csv:row={row_no}",
+            value=value, observation_date=obs,
+        )
+        try:
+            check_macro_observation_row(row)
+        except GateError as exc:
+            raise AdapterError(CODE_ADAPTER_VALUE_INVALID, f"{exc.code}: {exc.message}") from exc
+        rows.append(row)
+    rows.sort(key=lambda row: row.business_key())
+    return tuple(rows)
+
 def parse_yield_daily_archive(
     artifact: RawArtifact,
     *,
