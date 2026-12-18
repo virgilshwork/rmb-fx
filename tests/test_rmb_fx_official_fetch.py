@@ -182,3 +182,14 @@ def test_d8b2_fetch_plain_text_html_body_rejected(tmp_path):
     code, res = mod.fetch_official(tmp_path / "plainhtml", ["us10y"], 2026,
         transport=httpx.MockTransport(lambda r: httpx.Response(200, headers={"Content-Type": "text/plain"}, content=b"<html>error</html>")), now=NOW)
     assert code == 2 and res["failed"][0]["code"] == "FETCH_UNEXPECTED_CONTENT_TYPE"
+
+def test_d8b3_fetch_target_specs_d8b3_whitelist_and_macro_catalog(tmp_path):
+    mod = _fetchmod()
+    assert "fred.stlouisfed.org" in mod.ALLOWED_HOSTS and "yield.chinabond.com.cn" in mod.ALLOWED_HOSTS
+    specs = mod._target_specs(2026, NOW)
+    for name in ("fred_fed_upper", "fred_us_cpi", "cfets_lpr", "cfets_usd_cny", "cn10y"):
+        assert name in specs
+    assert specs["fred_fed_upper"]["series_id"] == "us_fed_funds_upper"
+    assert specs["cfets_lpr"]["series_rows"][0]["series_id"] == "cn_lpr_1y"
+    code, res = mod.fetch_official(tmp_path / "unv", ["cfets_usd_cny", "cn10y"], 2026, now=NOW)
+    assert code == 2 and {f["code"] for f in res["failed"]} == {"FETCH_UNVERIFIED_SOURCE"}

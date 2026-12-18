@@ -15,7 +15,7 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 
-ALLOWED_HOSTS = frozenset({"home.treasury.gov", "www.chinamoney.com.cn", "www.safe.gov.cn"})
+ALLOWED_HOSTS = frozenset({"home.treasury.gov", "www.chinamoney.com.cn", "www.safe.gov.cn", "fred.stlouisfed.org", "yield.chinabond.com.cn"})
 MAX_BYTES = 20 * 1024 * 1024
 MAX_REDIRECTS = 3
 TIMEOUT = 30.0
@@ -221,6 +221,53 @@ def _target_specs(year: int, now: datetime) -> dict[str, dict]:
             "source_timezone": "Asia/Shanghai", "redistribution_allowed": False,
             "artifact_prefix": "official-safe-crossborder",
         },
+        "fred_fed_upper": {
+            "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DFEDTARU",
+            "file": f"macro/fred_dfedtaru_{year}.csv",
+            "family": "macro_observation", "media_type": "text/csv", "parser_format": "fred_macro_csv",
+            "period_start": "2000-01-01", "period_end": f"{year}-12-31",
+            "source_authority": "FRED", "source_vintage": "Federal Funds Target Range Upper Limit",
+            "source_timezone": "America/New_York", "redistribution_allowed": True,
+            "artifact_prefix": "official-fred-fed-upper", "series_id": "us_fed_funds_upper", "frequency": "E",
+            "series_rows": [{"series_id": "us_fed_funds_upper", "label_zh": "美联储联邦基金利率上限",
+                             "economy": "US", "theme": "policy_rate", "frequency": "E", "measure": "level",
+                             "unit": "pct", "seasonal_adjustment": "NSA", "provider": "FRED",
+                             "definition": "Federal Funds Target Range Upper Limit", "tenor": "", "source_series_code": "DFEDTARU"}],
+        },
+        "fred_us_cpi": {
+            "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=CPIAUCSL",
+            "file": f"macro/fred_cpiaucsl_{year}.csv",
+            "family": "macro_observation", "media_type": "text/csv", "parser_format": "fred_macro_csv",
+            "period_start": "2000-01-01", "period_end": f"{year}-12-31",
+            "source_authority": "FRED", "source_vintage": "Consumer Price Index for All Urban Consumers: All Items",
+            "source_timezone": "America/New_York", "redistribution_allowed": True,
+            "artifact_prefix": "official-fred-us-cpi", "series_id": "us_cpi_index", "frequency": "M",
+            "series_rows": [{"series_id": "us_cpi_index", "label_zh": "美国CPI指数",
+                             "economy": "US", "theme": "price", "frequency": "M", "measure": "level",
+                             "unit": "index_pt", "seasonal_adjustment": "SA", "provider": "FRED",
+                             "definition": "Consumer Price Index for All Urban Consumers: All Items",
+                             "tenor": "", "source_series_code": "CPIAUCSL"}],
+        },
+        "cfets_lpr": {
+            "url": ("https://www.chinamoney.com.cn/ags/ms/cm-u-bk-currency/LprHis"
+                    f"?lang=CN&strStartDate={year}-01-01&strEndDate={year}-12-31"),
+            "file": f"macro/cfets_lpr_{year}.json",
+            "family": "macro_observation", "media_type": "application/json", "parser_format": "cfets_lpr_json",
+            "period_start": f"{year}-01-01", "period_end": f"{year}-12-31",
+            "source_authority": "CFETS", "source_vintage": "CFETS LPR official history JSON",
+            "source_timezone": "Asia/Shanghai", "redistribution_allowed": False,
+            "artifact_prefix": "official-cfets-lpr",
+            "series_rows": [
+                {"series_id": "cn_lpr_1y", "label_zh": "中国1年期LPR", "economy": "CN", "theme": "policy_rate",
+                 "frequency": "E", "measure": "level", "unit": "pct", "seasonal_adjustment": "NSA", "provider": "CFETS",
+                 "definition": "Loan Prime Rate 1Y", "tenor": "1Y", "source_series_code": "LPR1Y"},
+                {"series_id": "cn_lpr_5y", "label_zh": "中国5年期LPR", "economy": "CN", "theme": "policy_rate",
+                 "frequency": "E", "measure": "level", "unit": "pct", "seasonal_adjustment": "NSA", "provider": "CFETS",
+                 "definition": "Loan Prime Rate 5Y", "tenor": "5Y", "source_series_code": "LPR5Y"},
+            ],
+        },
+        "cfets_usd_cny": {"unverified_reason": "no confirmed official 16:30 CST closing JSON/table; 9:15 parity not used"},
+        "cn10y": {"unverified_reason": "chinabond yield endpoint is interactive HTML/POST tree, no standard CSV/JSON/XLSX direct source"},
     }
 
 
@@ -264,6 +311,9 @@ def fetch_official(archive_dir: Path, targets: list[str], year: int, *,
             if spec is None:
                 failed.append({"target": name, "code": "FETCH_TARGET_UNKNOWN"})
                 continue
+            if spec.get("unverified_reason"):
+                failed.append({"target": name, "code": "FETCH_UNVERIFIED_SOURCE", "message": spec["unverified_reason"][:120]})
+                continue
             try:
                 if spec.get("discover_url"):
                     url = _discover_official_link(client, spec["discover_url"], spec["link_title"])
@@ -288,9 +338,38 @@ def fetch_official(archive_dir: Path, targets: list[str], year: int, *,
                     "fetched_at": fetched_at,
                     "period_start": spec["period_start"], "period_end": spec["period_end"],
                     "redistribution_allowed": spec["redistribution_allowed"],
+                    **({"series_id": spec["series_id"]} if spec.get("series_id") else {}),
+                    **({"frequency": spec["frequency"]} if spec.get("frequency") else {}),
                 })
             except FetchError as exc:
                 failed.append({"target": name, "code": exc.code, "message": str(exc)[:120]})
+    fetched_ids = {e["artifact_id"] for e in entries}
+    macro_rows = []
+    for name in targets:
+        spec = specs.get(name)
+        if spec and spec.get("series_rows") and f"{spec['artifact_prefix']}-{year}" in fetched_ids:
+            macro_rows.extend(spec["series_rows"])
+    if macro_rows:
+        rel = "macro/series_d8b3.csv"
+        dest = (out / rel).resolve()
+        if not dest.is_relative_to(out):
+            raise FetchError("FETCH_OUTPUT_PATH_ESCAPE")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        header = ["series_id", "label_zh", "economy", "theme", "frequency", "measure", "unit",
+                  "seasonal_adjustment", "provider", "definition", "tenor", "source_series_code"]
+        lines = [",".join(header)]
+        for row in macro_rows:
+            lines.append(",".join(str(row.get(k, "")) for k in header))
+        body = ("\n".join(lines) + "\n").encode("utf-8")
+        dest.write_bytes(body)
+        entries.append({
+            "artifact_id": f"macro-series-d8b3-{year}", "family": "macro_series", "file_name": rel,
+            "media_type": "text/csv", "byte_size": len(body), "raw_sha256": hashlib.sha256(body).hexdigest(),
+            "source_authority": "FRED/CFETS", "source_url": "https://fred.stlouisfed.org/",
+            "source_vintage": "D8b-3 derived macro series catalog", "source_timezone": "Asia/Shanghai",
+            "availability_basis": "first_seen", "first_seen_at": now.isoformat(), "fetched_at": now.isoformat(),
+            "period_start": f"{year}-01-01", "period_end": f"{year}-12-31", "redistribution_allowed": False,
+        })
     manifest = {
         "schema_version": "d8-manifest-v1", "generated_at": now.isoformat(),
         "operator": "d8b1-official-fetch", "artifacts": entries,
@@ -311,7 +390,7 @@ def fetch_official(archive_dir: Path, targets: list[str], year: int, *,
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="D8b-1/D8b-2 official read-only fetcher")
     parser.add_argument("--archive-dir", required=True)
-    parser.add_argument("--targets", default="us10y,cfets,safe_conversion,safe_crossborder")
+    parser.add_argument("--targets", default="us10y,cfets,safe_conversion,safe_crossborder,fred_fed_upper,fred_us_cpi,cfets_lpr,cfets_usd_cny,cn10y")
     parser.add_argument("--year", type=int, default=datetime.now(timezone.utc).year)
     args = parser.parse_args(argv)
     targets = [t.strip().lower() for t in args.targets.split(",") if t.strip()]

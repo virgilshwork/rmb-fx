@@ -1351,3 +1351,32 @@ def test_d8b1_us_treasury_whitespace_headers_and_format_errors():
         with pytest.raises(Exception) as ei:
             ma.parse_us_treasury_yield_curve_csv(_artifact(ab, text), release_id="us-treasury-d8b1")
         assert getattr(ei.value, "code", "") == "ADAPTER_PARSE_FAILED"
+def test_d8b3_parse_fred_macro_csv_monthly_and_step():
+    ma = _mod("macro_adapter"); ab = _mod("adapter_base")
+    m = _artifact(ab, "observation_date,CPIAUCSL\n2026-09-01,320.50\n2026-10-01,321.10\n")
+    rows = ma.parse_fred_macro_csv(m, release_id="fred", series_id="us_cpi_index", frequency="M")
+    assert len(rows) == 2 and rows[0].period_start == date(2026, 9, 1) and rows[0].period_end == date(2026, 9, 30)
+    assert rows[0].observation_date is None
+    e = _artifact(ab, "DATE,DFEDTARU\n2026-01-01,4.50\n2026-03-01,4.25\n")
+    rows = ma.parse_fred_macro_csv(e, release_id="fred", series_id="us_fed_funds_upper", frequency="E")
+    assert len(rows) == 2 and rows[0].observation_date == date(2026, 1, 1)
+    for text, code in (("observation_date,CPIAUCSL\n2026-10-01,1%\n", "ADAPTER_VALUE_INVALID"),
+                       ("observation_date,CPIAUCSL\n2026-10-01,1\n2026-10-01,2\n", "ADAPTER_DUPLICATE_RECORD"),
+                       ("observation_date,CPIAUCSL\n2026-10-01,.\n", "ADAPTER_PARSE_FAILED")):
+        with _expect(code):
+            ma.parse_fred_macro_csv(_artifact(ab, text), release_id="fred", series_id="us_cpi_index", frequency="M")
+
+
+def test_d8b3_parse_cfets_lpr_json_and_duplicate_guard():
+    ma = _mod("macro_adapter"); ab = _mod("adapter_base")
+    payload = json.dumps({"records": [{"showDateCN": "2026-10-20", "1Y": "3.00", "5Y": "3.50"},
+                                      {"showDateCN": "2026-09-20", "1Y": "3.00", "5Y": "3.50"}]})
+    rows = ma.parse_cfets_lpr_json(_artifact(ab, payload, media_type="application/json"), release_id="cfets")
+    assert len(rows) == 4 and {r.series_id for r in rows} == {"cn_lpr_1y", "cn_lpr_5y"}
+    assert all(r.period_start == r.period_end == r.observation_date for r in rows)
+    dup = json.dumps({"records": [{"showDateCN": "2026-10-20", "1Y": "3.00"},
+                                  {"showDateCN": "2026-10-20", "1Y": "3.00"}]})
+    with _expect("ADAPTER_DUPLICATE_RECORD"):
+        ma.parse_cfets_lpr_json(_artifact(ab, dup, media_type="application/json"), release_id="cfets")
+    with _expect("ADAPTER_PARSE_FAILED"):
+        ma.parse_cfets_lpr_json(_artifact(ab, json.dumps({"records": []}), media_type="application/json"), release_id="cfets")

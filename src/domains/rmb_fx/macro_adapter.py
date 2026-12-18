@@ -533,6 +533,143 @@ def parse_us_treasury_yield_curve_csv(
     rows.sort(key=lambda row: row.business_key())
     return tuple(rows)
 
+def parse_fred_macro_csv(
+    artifact: RawArtifact,
+    *,
+    release_id: str,
+    series_id: str,
+    frequency: str,
+) -> tuple[MacroObservation, ...]:
+    """解析 FRED fredgraph CSV（observation_date/DATE + 值列；E 阶梯 / M 月频）。"""
+    _require_artifact(artifact)
+    release_id = _require_text(release_id, "release_id")
+    series_id = _require_text(series_id, "series_id")
+    if frequency not in ("M", "E"):
+        raise AdapterError(CODE_ADAPTER_BASIS_MISMATCH, f"FRED frequency 仅支持 M/E: {frequency!r}")
+    if str(artifact.media_type).split(";", 1)[0].strip().lower() not in _CSV_MEDIA:
+        raise AdapterError(CODE_ADAPTER_FORMAT_UNSUPPORTED, "FRED 解析仅支持 CSV")
+    try:
+        text = artifact.content_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "FRED CSV UTF-8 解码失败") from exc
+    reader = csv.DictReader(io.StringIO(text))
+    if reader.fieldnames is None:
+        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "FRED CSV 缺少表头")
+    header = [(name or "").strip() for name in reader.fieldnames]
+    if len(set(header)) != len(header):
+        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "FRED CSV 表头存在重复列名")
+    lower = {name.lower(): name for name in header}
+    date_col = lower.get("observation_date") or lower.get("date")
+    value_candidates = [name for name in header if name not in (date_col, "")]
+    if date_col is None:
+        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "FRED CSV 表头缺少 observation_date/DATE")
+    if series_id in value_candidates:
+        value_col = series_id
+    elif "value" in lower:
+        value_col = lower["value"]
+    elif len(value_candidates) == 1:
+        value_col = value_candidates[0]
+    else:
+        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, f"FRED CSV 缺少值列: {series_id}")
+    rows: list[MacroObservation] = []
+    seen: set[tuple[date, date]] = set()
+    while True:
+        try:
+            raw = next(reader)
+        except StopIteration:
+            break
+        row_no = reader.line_num
+        if not raw:
+            continue
+        cleaned = {(k or "").strip(): v for k, v in raw.items() if k is not None}
+        date_raw = (cleaned.get(date_col) or "").strip()
+        value_raw = (cleaned.get(value_col) or "").strip()
+        if not date_raw:
+            continue
+        obs = _parse_iso_date(date_raw, "observation_date")
+        if value_raw == "" or value_raw == ".":
+            continue
+        if "%" in value_raw:
+            raise AdapterError(CODE_ADAPTER_VALUE_INVALID, "FRED 值不得带百分号")
+        value = _parse_finite_float(value_raw, "value")
+        if frequency == "E":
+            start = end = obs
+            observation_date = obs
+        else:
+            start = obs.replace(day=1)
+            end = _month_end(obs.year, obs.month)
+            observation_date = None
+        key = (start, end)
+        if key in seen:
+            raise AdapterError(CODE_ADAPTER_DUPLICATE_RECORD, f"FRED 重复观测期: {key}")
+        seen.add(key)
+        row = MacroObservation(
+            series_id=series_id, period_start=start, period_end=end,
+            release_id=release_id, status=ObservationStatus.REPORTED,
+            source_locator=f"csv:row={row_no}", value=value,
+            observation_date=observation_date,
+        )
+        try:
+            check_macro_observation_row(row)
+        except GateError as exc:
+            raise AdapterError(CODE_ADAPTER_VALUE_INVALID, f"{exc.code}: {exc.message}") from exc
+        rows.append(row)
+    if not rows:
+        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "FRED CSV 无有效观测行")
+    rows.sort(key=lambda row: row.business_key())
+    return tuple(rows)
+
+
+def parse_cfets_lpr_json(
+    artifact: RawArtifact,
+    *,
+    release_id: str,
+) -> tuple[MacroObservation, ...]:
+    """解析 CFETS LPR 官方历史 JSON（1Y/5Y，E 频阶梯观测）。"""
+    _require_artifact(artifact)
+    release_id = _require_text(release_id, "release_id")
+    if str(artifact.media_type).split(";", 1)[0].strip().lower() not in _JSON_MEDIA:
+        raise AdapterError(CODE_ADAPTER_FORMAT_UNSUPPORTED, "CFETS LPR 解析仅支持 JSON")
+    try:
+        payload = json.loads(artifact.content_bytes.decode("utf-8-sig"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "CFETS LPR JSON 解析失败") from exc
+    if not isinstance(payload, Mapping) or not isinstance(payload.get("records"), list):
+        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "CFETS LPR JSON 缺少 records")
+    rows: list[MacroObservation] = []
+    seen: set[tuple[str, date]] = set()
+    for idx, item in enumerate(payload["records"]):
+        if not isinstance(item, Mapping):
+            raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "CFETS LPR records 条目非法")
+        date_raw = item.get("showDateCN")
+        obs = _parse_iso_date(date_raw, "showDateCN")
+        for key, sid in (("1Y", "cn_lpr_1y"), ("5Y", "cn_lpr_5y")):
+            raw = item.get(key)
+            if raw is None or (isinstance(raw, str) and not raw.strip()):
+                continue
+            if isinstance(raw, str) and "%" in raw:
+                raise AdapterError(CODE_ADAPTER_VALUE_INVALID, "LPR 值不得带百分号")
+            value = _parse_finite_float(raw, key)
+            logical = (sid, obs)
+            if logical in seen:
+                raise AdapterError(CODE_ADAPTER_DUPLICATE_RECORD, f"CFETS LPR 重复观测日: {logical}")
+            seen.add(logical)
+            row = MacroObservation(
+                series_id=sid, period_start=obs, period_end=obs,
+                release_id=release_id, status=ObservationStatus.REPORTED,
+                source_locator=f"json:row={idx}", value=value, observation_date=obs,
+            )
+            try:
+                check_macro_observation_row(row)
+            except GateError as exc:
+                raise AdapterError(CODE_ADAPTER_VALUE_INVALID, f"{exc.code}: {exc.message}") from exc
+            rows.append(row)
+    if not rows:
+        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "CFETS LPR JSON 无有效观测行")
+    rows.sort(key=lambda row: row.business_key())
+    return tuple(rows)
+
+
 def parse_yield_daily_archive(
     artifact: RawArtifact,
     *,
@@ -769,6 +906,8 @@ __all__ = [
     "parse_macro_observation_archive",
     "parse_yield_daily_archive",
     "parse_us_treasury_yield_curve_csv",
+    "parse_fred_macro_csv",
+    "parse_cfets_lpr_json",
     "parse_yield_calendar_archive",
     "PublishedMacroBatches",
     "publish_macro_archive_batches",
