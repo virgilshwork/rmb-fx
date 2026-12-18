@@ -1,26 +1,38 @@
 #!/usr/bin/env python3
-"""D8b-1 白名单官网只读下载器（GET only；不写仓库/生产目录）。"""
+"""D8b-1/D8b-2 白名单官网只读下载器（GET only；不写仓库/生产目录）。"""
 from __future__ import annotations
 
 import argparse
 import calendar
 import hashlib
 import json
+import re
 import sys
 from datetime import date, datetime, timedelta, timezone
+from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
 import httpx
 
-ALLOWED_HOSTS = frozenset({"home.treasury.gov", "www.chinamoney.com.cn"})
+ALLOWED_HOSTS = frozenset({"home.treasury.gov", "www.chinamoney.com.cn", "www.safe.gov.cn"})
 MAX_BYTES = 20 * 1024 * 1024
 MAX_REDIRECTS = 3
 TIMEOUT = 30.0
 REPO_ROOT = Path(__file__).resolve().parents[1]
-FORBIDDEN_DIRS = (Path("/data/canonical"), Path("/data/raw"), REPO_ROOT)
+FORBIDDEN_DIRS = (Path("/data/canonical").resolve(strict=False), Path("/data/raw").resolve(strict=False), REPO_ROOT.resolve())
 CHALLENGE_MARKERS = ("captcha", "cloudflare", "challenge", "人机验证", "验证码", "访问过于频繁")
 _UA = "rmb-fx-official-fetch/1.0 (read-only public data)"
+_XLSX_MEDIA = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+_SAFE_CONVERSION_PAGE = "https://www.safe.gov.cn/safe/2023/0215/22329.html"
+_SAFE_CROSSBORDER_PAGE = "https://www.safe.gov.cn/safe/2018/0419/8806.html"
+_MANIFEST_SENSITIVE_PATTERNS = (
+    ("private_ip", re.compile(r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b")),
+    ("private_path", re.compile("(?:^|(?<=[\\s`'\"(\\[,=]))/" + "(?:ho" + "me|Users|ro" + "ot|sr" + "v)/")),
+    ("email", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+")),
+    ("token", re.compile("ghp" + "_[A-Za-z0-9]{20,}|github_pat" + "_[A-Za-z0-9_]{20,}|sk" + "-[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16}")),
+    ("legacy_path", re.compile("finance-" + "data/domains/rmb_fx/")),
+)
 
 
 class FetchError(RuntimeError):
@@ -29,14 +41,56 @@ class FetchError(RuntimeError):
         self.code = code
 
 
+class _LinkParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.links: list[tuple[str, str, str]] = []
+        self._href: str | None = None
+        self._title = ""
+        self._text = ""
+
+    def handle_starttag(self, tag, attrs):
+        if tag.lower() == "a":
+            d = {k.lower(): (v or "") for k, v in attrs}
+            self._href = d.get("href")
+            self._title = d.get("title", "")
+            self._text = ""
+
+    def handle_data(self, data):
+        if self._href is not None:
+            self._text += data
+
+    def handle_endtag(self, tag):
+        if tag.lower() == "a" and self._href is not None:
+            self.links.append((self._href, self._title, self._text))
+            self._href = None
+            self._title = ""
+            self._text = ""
+
+
+def scan_sensitive_text(text: str) -> list[str]:
+    """自包含脱敏扫描（返回命中类别，不回显内容）。"""
+    if not isinstance(text, str):
+        return []
+    hits: list[str] = []
+    for kind, rx in _MANIFEST_SENSITIVE_PATTERNS:
+        for match in rx.finditer(text):
+            if kind == "email" and match.group(0).endswith("@local"):
+                continue
+            hits.append(kind)
+            break
+    if re.search(r"(?i)authorization\s*:\s*bearer\b", text):
+        hits.append("bearer")
+    if "PRIVATE KEY" in text:
+        hits.append("private_key")
+    return sorted(set(hits))
+
+
 def _check_dir(archive_dir: Path) -> Path:
     out = Path(archive_dir).resolve()
     for bad in FORBIDDEN_DIRS:
-        try:
-            if out == bad or out.is_relative_to(bad):
-                raise FetchError("FETCH_OUTPUT_DIR_FORBIDDEN")
-        except OSError:
-            continue
+        if out == bad or out.is_relative_to(bad):
+            raise FetchError("FETCH_OUTPUT_DIR_FORBIDDEN")
     out.mkdir(parents=True, exist_ok=True)
     return out
 
@@ -47,7 +101,7 @@ def _check_url(url: str) -> None:
         raise FetchError("FETCH_DOMAIN_NOT_WHITELISTED")
 
 
-def _get(client: httpx.Client, url: str) -> tuple[bytes, dict[str, str], str]:
+def _get(client: httpx.Client, url: str, *, expected_media: str | None = None) -> tuple[bytes, dict[str, str], str]:
     current = url
     for _ in range(MAX_REDIRECTS + 1):
         _check_url(current)
@@ -67,6 +121,9 @@ def _get(client: httpx.Client, url: str) -> tuple[bytes, dict[str, str], str]:
                     raise FetchError("FETCH_BLOCKED_OR_CHALLENGE", str(resp.status_code))
                 if resp.status_code < 200 or resp.status_code >= 300:
                     raise FetchError("FETCH_HTTP_ERROR", str(resp.status_code))
+                ctype = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if expected_media == _XLSX_MEDIA and ctype.startswith("application/vnd.ms-excel"):
+                    raise FetchError("FETCH_UNSUPPORTED_LEGACY_XLS")
                 cl = resp.headers.get("Content-Length")
                 if cl is not None:
                     try:
@@ -84,16 +141,23 @@ def _get(client: httpx.Client, url: str) -> tuple[bytes, dict[str, str], str]:
                 body = b"".join(chunks)
                 if len(body) == 0:
                     raise FetchError("FETCH_EMPTY_BODY")
-                ctype = (resp.headers.get("Content-Type") or "").lower()
                 if ctype.startswith("text/html"):
                     sample = body[:200000].decode("utf-8", "ignore").lower()
                     if any(marker in sample for marker in CHALLENGE_MARKERS):
                         raise FetchError("FETCH_BLOCKED_OR_CHALLENGE", "challenge_page")
+                    if expected_media and expected_media != "text/html":
+                        raise FetchError("FETCH_UNEXPECTED_CONTENT_TYPE")
+                if expected_media == _XLSX_MEDIA:
+                    if body.startswith(b"\xd0\xcf\x11\xe0"):
+                        raise FetchError("FETCH_UNSUPPORTED_LEGACY_XLS")
+                    if not body.startswith(b"PK\x03\x04"):
+                        raise FetchError("FETCH_UNEXPECTED_CONTENT_TYPE")
                 headers = {k.lower(): v for k, v in resp.headers.items()}
                 return body, headers, current
         except httpx.HTTPError as exc:
             raise FetchError("FETCH_NETWORK_ERROR", type(exc).__name__) from exc
     raise FetchError("FETCH_HTTP_ERROR", "too_many_redirects")
+
 
 def _previous_month(now: datetime) -> tuple[date, date]:
     first = now.date().replace(day=1)
@@ -132,13 +196,56 @@ def _target_specs(year: int, now: datetime) -> dict[str, dict]:
             "source_timezone": "Asia/Shanghai", "redistribution_allowed": False,
             "artifact_prefix": "official-cfets-rmbidx",
         },
+        "safe_conversion": {
+            "discover_url": _SAFE_CONVERSION_PAGE, "link_title": "银行结售汇数据时间序列",
+            "file": f"safe/bank_fx_settlement_conversion_{year}.xlsx",
+            "family": "safe_conversion", "media_type": _XLSX_MEDIA, "parser_format": "safe_conversion_xlsx",
+            "period_start": "2010-01-01", "period_end": f"{year}-12-31",
+            "source_authority": "SAFE", "source_vintage": "SAFE bank FX settlement/sale time series",
+            "source_timezone": "Asia/Shanghai", "redistribution_allowed": False,
+            "artifact_prefix": "official-safe-conversion",
+        },
+        "safe_crossborder": {
+            "discover_url": _SAFE_CROSSBORDER_PAGE, "link_title": "银行代客涉外收付款数据时间序列",
+            "file": f"safe/bank_crossborder_receipts_payments_{year}.xlsx",
+            "family": "safe_crossborder", "media_type": _XLSX_MEDIA, "parser_format": "safe_crossborder_xlsx",
+            "period_start": "2010-01-01", "period_end": f"{year}-12-31",
+            "source_authority": "SAFE", "source_vintage": "SAFE cross-border receipts/payments time series",
+            "source_timezone": "Asia/Shanghai", "redistribution_allowed": False,
+            "artifact_prefix": "official-safe-crossborder",
+        },
     }
+
+
+def _discover_official_link(client: httpx.Client, page_url: str, title: str) -> str:
+    body, _headers, final_url = _get(client, page_url, expected_media="text/html")
+    parser = _LinkParser()
+    try:
+        parser.feed(body.decode("utf-8", "ignore"))
+    except Exception as exc:
+        raise FetchError("FETCH_HTTP_ERROR", "html_parse_failed") from exc
+    for href, link_title, link_text in parser.links:
+        if link_title.strip() != title and link_text.strip() != title:
+            continue
+        url = urljoin(final_url, href)
+        parsed = urlparse(url)
+        if parsed.scheme != "https" or parsed.hostname != "www.safe.gov.cn":
+            raise FetchError("FETCH_REDIRECT_OUTSIDE_WHITELIST")
+        suffix = Path(parsed.path).suffix.lower()
+        if suffix == ".xls":
+            raise FetchError("FETCH_UNSUPPORTED_LEGACY_XLS")
+        if suffix != ".xlsx":
+            raise FetchError("FETCH_UNEXPECTED_CONTENT_TYPE")
+        return url
+    raise FetchError("FETCH_LINK_NOT_FOUND")
 
 
 def fetch_official(archive_dir: Path, targets: list[str], year: int, *,
                    transport: httpx.BaseTransport | None = None,
                    now: datetime | None = None) -> tuple[int, dict]:
     """下载白名单公开官网原件到仓外目录，并生成 d8-manifest-v1。"""
+    if not isinstance(year, int) or year < 2000 or year > 2100:
+        raise FetchError("FETCH_YEAR_INVALID")
     now = now or datetime.now(timezone.utc)
     out = _check_dir(Path(archive_dir))
     specs = _target_specs(year, now)
@@ -151,7 +258,11 @@ def fetch_official(archive_dir: Path, targets: list[str], year: int, *,
                 failed.append({"target": name, "code": "FETCH_TARGET_UNKNOWN"})
                 continue
             try:
-                body, headers, final_url = _get(client, spec["url"])
+                if spec.get("discover_url"):
+                    url = _discover_official_link(client, spec["discover_url"], spec["link_title"])
+                else:
+                    url = spec["url"]
+                body, headers, final_url = _get(client, url, expected_media=spec["media_type"])
                 fetched_at = now.isoformat()
                 rel = spec["file"]
                 dest = (out / rel).resolve()
@@ -179,26 +290,21 @@ def fetch_official(archive_dir: Path, targets: list[str], year: int, *,
     }
     if entries:
         manifest_text = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
-        try:
-            from tests.test_rmb_fx_spec_traceability import check_redaction
-            hits = check_redaction(manifest_text)
-        except Exception:
-            hits = []
-            lowered = manifest_text.lower()
-            if any(token in lowered for token in ("password=", "secret=", "bearer ")):
-                hits = ["sensitive"]
-        if hits:
+        if scan_sensitive_text(manifest_text):
             raise FetchError("FETCH_MANIFEST_SENSITIVE")
-        (out / "manifest.json").write_text(manifest_text, encoding="utf-8")
+        manifest_path = (out / "manifest.json").resolve(strict=False)
+        if not manifest_path.is_relative_to(out):
+            raise FetchError("FETCH_OUTPUT_PATH_ESCAPE")
+        manifest_path.write_text(manifest_text, encoding="utf-8")
     result = {"status": "PASS" if not failed else "PARTIAL_OR_BLOCKED", "archive_dir": str(out),
               "fetched": [e["artifact_id"] for e in entries], "failed": failed}
     return (0 if not failed else 2), result
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="D8b-1 official read-only fetcher")
+    parser = argparse.ArgumentParser(description="D8b-1/D8b-2 official read-only fetcher")
     parser.add_argument("--archive-dir", required=True)
-    parser.add_argument("--targets", default="us10y,cfets")
+    parser.add_argument("--targets", default="us10y,cfets,safe_conversion,safe_crossborder")
     parser.add_argument("--year", type=int, default=datetime.now(timezone.utc).year)
     args = parser.parse_args(argv)
     targets = [t.strip().lower() for t in args.targets.split(",") if t.strip()]

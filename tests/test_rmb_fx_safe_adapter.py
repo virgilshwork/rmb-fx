@@ -926,3 +926,85 @@ def test_d6d_s1_safe_section_has_top_level_status_and_fx_uses_flash_status(tmp_p
     assert "status" not in sections["fx"] and "flash_status" in sections["fx"]
     assert sections["safe"]["status"] == "ok"
     assert isinstance(sections["safe"]["metrics"], dict) and sections["safe"]["metrics"]
+
+
+def _make_xlsx(sheets):
+    import io, zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("xl/workbook.xml", '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>' + "".join(f'<sheet name="{n}" sheetId="{i}" r:id="rId{i}"/>' for i, (n, _rows) in enumerate(sheets, 1)) + '</sheets></workbook>')
+        z.writestr("xl/_rels/workbook.xml.rels", '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' + "".join(f'<Relationship Id="rId{i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{i}.xml"/>' for i, _ in enumerate(sheets, 1)) + '</Relationships>')
+        for i, (_name, rows) in enumerate(sheets, 1):
+            xml = ['<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>']
+            for rno, row in enumerate(rows, 1):
+                xml.append(f'<row r="{rno}">')
+                for cno, val in enumerate(row, 1):
+                    col = chr(64 + cno)
+                    if val == "":
+                        continue
+                    if isinstance(val, (int, float)):
+                        xml.append(f'<c r="{col}{rno}"><v>{val}</v></c>')
+                    else:
+                        text = str(val).replace("&", "&amp;").replace("<", "&lt;")
+                        xml.append(f'<c r="{col}{rno}" t="inlineStr"><is><t>{text}</t></is></c>')
+                xml.append('</row>')
+            xml.append('</sheetData></worksheet>')
+            z.writestr(f"xl/worksheets/sheet{i}.xml", "".join(xml))
+    return buf.getvalue()
+
+
+def _safe_conversion_xlsx_bytes():
+    serial = (date(2026, 10, 1) - date(1899, 12, 30)).days
+    rows = [
+        ["银行结售汇数据（以人民币计价）"],
+        ["单位：亿元人民币"],
+        ["项目", "", serial],
+        ["一、结汇", "", 18162],
+        ["(一）银行自身", "", 3662],
+        ["(二）银行代客", "", 14500],
+        ["二、售汇", "", 14465],
+        ["(一）银行自身", "", 2965],
+        ["(二）银行代客", "", 11500],
+    ]
+    return _make_xlsx([("以人民币计价（月度）", rows)])
+
+
+def test_d8b2_parse_safe_conversion_xlsx_in_memory_and_scope_reconciliation():
+    ab = _mod("adapter_base")
+    fa = _mod("safe_adapter")
+    art = _artifact(ab, _safe_conversion_xlsx_bytes(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    rows = fa.parse_safe_conversion_xlsx(art, release_id="d8b2-safe-cv")
+    assert len(rows) == 3
+    by_scope = {r.scope.value: r for r in rows}
+    assert by_scope["all"].settlement_mn == 1816200.0 and by_scope["all"].sale_mn == 1446500.0
+    assert by_scope["customer"].settlement_mn == 1450000.0
+    assert rows[0].source_locator.startswith("xlsx:以人民币计价（月度）:row=")
+    assert rows[0].original_unit == "亿元" and rows[0].conversion_basis == "1 亿元 = 100 百万 CNY"
+    fa.check_safe_scope_reconciliation(rows, require_complete=True)
+
+
+def test_d8b2_xlsx_zip_guard_media_and_corrupt_rejected():
+    ab = _mod("adapter_base")
+    fa = _mod("safe_adapter")
+    art = _artifact(ab, _safe_conversion_xlsx_bytes(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    with _expect("ADAPTER_FORMAT_UNSUPPORTED"):
+        fa.parse_safe_conversion_xlsx(_artifact(ab, "a,b\n"), release_id="r")
+    with _expect("ADAPTER_PARSE_FAILED"):
+        fa.parse_safe_conversion_xlsx(_artifact(ab, b"PK\x03\x04broken", media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"), release_id="r")
+
+
+def test_d8b2_parse_safe_crossborder_xlsx_in_memory():
+    ab = _mod("adapter_base")
+    fa = _mod("safe_adapter")
+    serial = (date(2026, 10, 1) - date(1899, 12, 30)).days
+    rows = [
+        ["银行代客涉外收付款数据（以人民币计价）"],
+        ["单位：亿元人民币"],
+        ["项目", "", serial],
+        ["银行代客涉外收入", "", 25000],
+        ["银行代客涉外支出", "", 20500],
+    ]
+    art = _artifact(ab, _make_xlsx([("以人民币计价（月度）", rows)]), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    parsed = fa.parse_safe_crossborder_xlsx(art, release_id="d8b2-safe-cb")
+    assert len(parsed) == 1 and parsed[0].income_mn == 2500000.0 and parsed[0].expenditure_mn == 2050000.0
+    assert parsed[0].scope == "customer" and parsed[0].item == "total"
