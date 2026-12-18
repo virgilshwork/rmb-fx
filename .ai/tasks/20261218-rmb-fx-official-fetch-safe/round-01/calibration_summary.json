@@ -1,0 +1,111 @@
+{
+  "artifacts": [
+    {
+      "artifact_id": "official-safe-conversion-2026",
+      "availability_basis": "first_seen",
+      "blocked_or_error_code": null,
+      "byte_size": 265425,
+      "family": "safe_conversion",
+      "hash_unchanged": true,
+      "headline_check_summary": {
+        "all_matched": null,
+        "checked_count": 0,
+        "matched_count": 0,
+        "max_abs_diff": null
+      },
+      "period_coverage": "2010-01-01..2026-12-31",
+      "provenance_tier": "n/a",
+      "raw_sha256": "72dbe199aead26a15b8f6d3567df11219e323b9386865f01353ccc9a8e6e55e6",
+      "reconciliation_summary": {
+        "checked_groups": 406,
+        "diff_classification": "PASS_WITH_EXPLAINED_ROUNDING",
+        "hard_pass_groups": 405,
+        "max_abs_diff_mn": 0.9999999999708962
+      },
+      "redistribution_allowed": false,
+      "row_count": 1218,
+      "status": "PASS_WITH_EXPLAINED_ROUNDING",
+      "status_distribution": {
+        "missing": 0,
+        "reported": 1218,
+        "suppressed": 0,
+        "withdrawn": 0
+      },
+      "unique_logical_key_count": 1218
+    }
+  ],
+  "blocked_records": [],
+  "counts": {
+    "blocked": 0,
+    "fail": 0,
+    "failed": 0,
+    "pass": 1,
+    "provided": 1,
+    "unverified": 4
+  },
+  "exit_code": 0,
+  "failed_records": [],
+  "families": [
+    {
+      "group": "fx",
+      "mode": "offline_real_origin",
+      "rows": 0,
+      "status": "UNVERIFIED",
+      "subfamilies": [
+        "fx_cfets",
+        "fx_bilateral",
+        "fx_calendar"
+      ]
+    },
+    {
+      "group": "safe",
+      "mode": "offline_real_origin",
+      "rows": 1218,
+      "status": "PASS",
+      "subfamilies": [
+        "safe_crossborder",
+        "safe_conversion"
+      ]
+    },
+    {
+      "group": "macro",
+      "mode": "offline_real_origin",
+      "rows": 0,
+      "status": "UNVERIFIED",
+      "subfamilies": [
+        "macro_series",
+        "macro_observation"
+      ]
+    },
+    {
+      "group": "yield",
+      "mode": "offline_real_origin",
+      "rows": 0,
+      "status": "UNVERIFIED",
+      "subfamilies": [
+        "yield_daily",
+        "yield_calendar"
+      ]
+    },
+    {
+      "group": "onoffshore",
+      "mode": "offline_real_origin",
+      "rows": 0,
+      "status": "UNVERIFIED",
+      "subfamilies": [
+        "onoffshore_quote"
+      ]
+    }
+  ],
+  "hash_unchanged_all": true,
+  "input_provided": true,
+  "overall_status": "PASS",
+  "replay": {
+    "safe": {
+      "status": "PASS",
+      "tables_checked": 1
+    }
+  },
+  "replay_as_of": "2026-12-18T15:00:54.515090+00:00",
+  "schema_version": "d8-calibration-v1"
+}
