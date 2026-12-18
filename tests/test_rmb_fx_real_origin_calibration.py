@@ -346,11 +346,15 @@ def test_d8_calib_unsupported_binary_pdf_xlsx_and_nul_bytes_blocked(tmp_path):
     inp2 = _write_input(tmp_path / "in_safe_xlsx", {"s.xlsx": _d8b2_safe_xlsx()})
     _manifest(inp2, [_entry(inp2, "safe-xlsx", "safe_conversion", "s.xlsx",
                             media="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                            parser_format="safe_conversion_xlsx")])
+                            parser_format="safe_conversion_xlsx", redistribution_allowed=False)])
     r2 = c.run_calibration(inp2, output_dir=tmp_path / "out_safe_xlsx")
     assert r2["hash_unchanged_all"] is True
     assert r2["artifacts"][0]["status"] in ("PASS", "PASS_WITH_EXPLAINED_ROUNDING")
     assert r2["artifacts"][0]["row_count"] == 3
+    js = (tmp_path / "out_safe_xlsx" / "calibration_summary.json").read_text(encoding="utf-8")
+    md = (tmp_path / "out_safe_xlsx" / "calibration_summary.md").read_text(encoding="utf-8")
+    assert "18162" not in js and "18162" not in md and "14500" not in js and "14500" not in md
+    assert _ask_redaction(js) == [] and _ask_redaction(md) == []
 
 
 def test_d8_calib_secret_and_private_path_in_manifest_blocked_without_echo(tmp_path):

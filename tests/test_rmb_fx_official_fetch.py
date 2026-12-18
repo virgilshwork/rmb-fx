@@ -175,3 +175,10 @@ def test_d8b2_fetch_year_range_and_security_helpers(tmp_path):
     with pytest.raises(mod.FetchError) as ei:
         mod.fetch_official(tmp_path / "bad2", ["us10y"], 2200, now=NOW)
     assert ei.value.code == "FETCH_YEAR_INVALID"
+
+
+def test_d8b2_fetch_plain_text_html_body_rejected(tmp_path):
+    mod = _fetchmod()
+    code, res = mod.fetch_official(tmp_path / "plainhtml", ["us10y"], 2026,
+        transport=httpx.MockTransport(lambda r: httpx.Response(200, headers={"Content-Type": "text/plain"}, content=b"<html>error</html>")), now=NOW)
+    assert code == 2 and res["failed"][0]["code"] == "FETCH_UNEXPECTED_CONTENT_TYPE"

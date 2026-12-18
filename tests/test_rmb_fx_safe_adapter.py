@@ -983,14 +983,27 @@ def test_d8b2_parse_safe_conversion_xlsx_in_memory_and_scope_reconciliation():
     fa.check_safe_scope_reconciliation(rows, require_complete=True)
 
 
-def test_d8b2_xlsx_zip_guard_media_and_corrupt_rejected():
+def test_d8b2_xlsx_zip_guard_media_and_corrupt_rejected(monkeypatch):
     ab = _mod("adapter_base")
     fa = _mod("safe_adapter")
-    art = _artifact(ab, _safe_conversion_xlsx_bytes(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    media = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     with _expect("ADAPTER_FORMAT_UNSUPPORTED"):
         fa.parse_safe_conversion_xlsx(_artifact(ab, "a,b\n"), release_id="r")
     with _expect("ADAPTER_PARSE_FAILED"):
-        fa.parse_safe_conversion_xlsx(_artifact(ab, b"PK\x03\x04broken", media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"), release_id="r")
+        fa.parse_safe_conversion_xlsx(_artifact(ab, b"PK\x03\x04broken", media_type=media), release_id="r")
+    import io, zipfile
+    buf = io.BytesIO(_safe_conversion_xlsx_bytes())
+    with zipfile.ZipFile(buf, "a") as z:
+        z.writestr("../evil.xml", b"x")
+    with _expect("ADAPTER_PARSE_FAILED"):
+        fa.parse_safe_conversion_xlsx(_artifact(ab, buf.getvalue(), media_type=media), release_id="r")
+    monkeypatch.setattr(fa, "_XLSX_MAX_ENTRIES", 2)
+    with _expect("ADAPTER_PARSE_FAILED"):
+        fa.parse_safe_conversion_xlsx(_artifact(ab, _safe_conversion_xlsx_bytes(), media_type=media), release_id="r")
+    monkeypatch.setattr(fa, "_XLSX_MAX_ENTRIES", 200)
+    monkeypatch.setattr(fa, "_XLSX_MAX_BYTES", 64)
+    with _expect("ADAPTER_PARSE_FAILED"):
+        fa.parse_safe_conversion_xlsx(_artifact(ab, _safe_conversion_xlsx_bytes(), media_type=media), release_id="r")
 
 
 def test_d8b2_parse_safe_crossborder_xlsx_in_memory():
@@ -1008,3 +1021,26 @@ def test_d8b2_parse_safe_crossborder_xlsx_in_memory():
     parsed = fa.parse_safe_crossborder_xlsx(art, release_id="d8b2-safe-cb")
     assert len(parsed) == 1 and parsed[0].income_mn == 2500000.0 and parsed[0].expenditure_mn == 2050000.0
     assert parsed[0].scope == "customer" and parsed[0].item == "total"
+
+
+def test_d8b2_xlsx_negative_amount_rejected():
+    ab = _mod("adapter_base")
+    fa = _mod("safe_adapter")
+    serial = (date(2026, 10, 1) - date(1899, 12, 30)).days
+    rows = [["银行结售汇数据（以人民币计价）"], ["单位：亿元人民币"], ["项目", "", serial],
+            ["一、结汇", "", -1], ["(一）银行自身", "", 1], ["(二）银行代客", "", 2],
+            ["二、售汇", "", 3], ["(一）银行自身", "", 1], ["(二）银行代客", "", 2]]
+    art = _artifact(ab, _make_xlsx([("以人民币计价（月度）", rows)]), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    with _expect("ADAPTER_VALUE_INVALID"):
+        fa.parse_safe_conversion_xlsx(art, release_id="r")
+
+
+def test_d8b2_crossborder_xlsx_chinese_ordinal_pairing():
+    ab = _mod("adapter_base")
+    fa = _mod("safe_adapter")
+    serial = (date(2026, 10, 1) - date(1899, 12, 30)).days
+    rows = [["银行代客涉外收付款数据（以人民币计价）"], ["单位：亿元人民币"], ["项目", "", serial],
+            ["一、收入", "", 25000], ["二、支出", "", 20500]]
+    art = _artifact(ab, _make_xlsx([("以人民币计价（月度）", rows)]), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    parsed = fa.parse_safe_crossborder_xlsx(art, release_id="r")
+    assert len(parsed) == 1 and parsed[0].income_mn == 2500000.0 and parsed[0].expenditure_mn == 2050000.0

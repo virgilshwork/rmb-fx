@@ -147,6 +147,13 @@ def _get(client: httpx.Client, url: str, *, expected_media: str | None = None) -
                         raise FetchError("FETCH_BLOCKED_OR_CHALLENGE", "challenge_page")
                     if expected_media and expected_media != "text/html":
                         raise FetchError("FETCH_UNEXPECTED_CONTENT_TYPE")
+                if expected_media and expected_media != "text/html":
+                    sniff = body[:200000].lstrip().lower()
+                    if sniff.startswith(b"<!doctype html") or sniff.startswith(b"<html"):
+                        sample = sniff.decode("utf-8", "ignore")
+                        if any(marker in sample for marker in CHALLENGE_MARKERS):
+                            raise FetchError("FETCH_BLOCKED_OR_CHALLENGE", "challenge_page")
+                        raise FetchError("FETCH_UNEXPECTED_CONTENT_TYPE")
                 if expected_media == _XLSX_MEDIA:
                     if body.startswith(b"\xd0\xcf\x11\xe0"):
                         raise FetchError("FETCH_UNSUPPORTED_LEGACY_XLS")

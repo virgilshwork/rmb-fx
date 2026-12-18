@@ -271,6 +271,30 @@ _XLSX_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 _XLSX_REL_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 
 
+def _xlsx_read_member(zf, name: str) -> bytes:
+    try:
+        with zf.open(name) as fh:
+            chunks = []
+            total = 0
+            while True:
+                chunk = fh.read(64 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > _XLSX_MAX_BYTES:
+                    raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLSX 解压总字节超过上限")
+                chunks.append(chunk)
+            data = b"".join(chunks)
+    except AdapterError:
+        raise
+    except (KeyError, zipfile.BadZipFile, OSError) as exc:
+        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, f"XLSX 成员读取失败: {name}") from exc
+    upper = data.upper()
+    if b"<!DOCTYPE" in upper or b"<!ENTITY" in upper:
+        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLSX XML 禁止 DOCTYPE/ENTITY")
+    return data
+
+
 def _xlsx_open(artifact: RawArtifact):
     media = str(artifact.media_type).split(";", 1)[0].strip().lower()
     if media not in _XLSX_MEDIA:
@@ -280,21 +304,25 @@ def _xlsx_open(artifact: RawArtifact):
         infos = zf.infolist()
     except (zipfile.BadZipFile, OSError) as exc:
         raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLSX ZIP 损坏或非法") from exc
-    if len(infos) > _XLSX_MAX_ENTRIES:
-        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLSX 条目数超过上限")
-    total = 0
-    for info in infos:
-        if info.file_size > _XLSX_MAX_BYTES:
-            raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLSX 解压总字节超过上限")
-        total += int(info.file_size or 0)
-        if total > _XLSX_MAX_BYTES:
-            raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLSX 解压总字节超过上限")
-        parts = info.filename.replace("\\", "/").split("/")
-        if info.filename.startswith("/") or ".." in parts:
-            raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLSX 条目存在路径穿越")
-    if "xl/workbook.xml" not in zf.namelist():
-        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLSX 缺少 workbook.xml")
-    return zf
+    try:
+        if len(infos) > _XLSX_MAX_ENTRIES:
+            raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLSX 条目数超过上限")
+        total = 0
+        for info in infos:
+            if info.file_size > _XLSX_MAX_BYTES:
+                raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLSX 解压总字节超过上限")
+            total += int(info.file_size or 0)
+            if total > _XLSX_MAX_BYTES:
+                raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLSX 解压总字节超过上限")
+            parts = info.filename.replace("\\", "/").split("/")
+            if info.filename.startswith("/") or ".." in parts:
+                raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLSX 条目存在路径穿越")
+        if "xl/workbook.xml" not in zf.namelist():
+            raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLSX 缺少 workbook.xml")
+        return zf
+    except Exception:
+        zf.close()
+        raise
 
 
 def _xlsx_shared_strings(zf) -> list[str]:
@@ -302,8 +330,8 @@ def _xlsx_shared_strings(zf) -> list[str]:
     if name not in zf.namelist():
         return []
     try:
-        root = ET.fromstring(zf.read(name))
-    except (ET.ParseError, KeyError) as exc:
+        root = ET.fromstring(_xlsx_read_member(zf, name))
+    except ET.ParseError as exc:
         raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLSX sharedStrings 损坏") from exc
     out: list[str] = []
     for si in root.findall(f".//{_XLSX_NS}si"):
@@ -339,9 +367,9 @@ def _xlsx_cell_text(cell, shared: list[str]) -> str:
 
 def _xlsx_sheets(zf) -> list[tuple[str, str]]:
     try:
-        wb = ET.fromstring(zf.read("xl/workbook.xml"))
-        rels = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
-    except (ET.ParseError, KeyError) as exc:
+        wb = ET.fromstring(_xlsx_read_member(zf, "xl/workbook.xml"))
+        rels = ET.fromstring(_xlsx_read_member(zf, "xl/_rels/workbook.xml.rels"))
+    except ET.ParseError as exc:
         raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLSX workbook 损坏") from exc
     targets = {}
     for rel in rels:
@@ -366,8 +394,8 @@ def _xlsx_sheets(zf) -> list[tuple[str, str]]:
 
 def _xlsx_grid(zf, path: str, shared: list[str]) -> dict[int, dict[int, str]]:
     try:
-        root = ET.fromstring(zf.read(path))
-    except (ET.ParseError, KeyError) as exc:
+        root = ET.fromstring(_xlsx_read_member(zf, path))
+    except ET.ParseError as exc:
         raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLSX 工作表 XML 损坏") from exc
     grid: dict[int, dict[int, str]] = {}
     for row in root.findall(f".//{_XLSX_NS}sheetData/{_XLSX_NS}row"):
@@ -426,6 +454,8 @@ def _xlsx_header(grid: dict[int, dict[int, str]]) -> tuple[int, dict[int, date]]
 
 def _xlsx_unit(grid: dict[int, dict[int, str]], header_row: int) -> tuple[str, str, str]:
     for rno in sorted(grid):
+        if rno > header_row:
+            continue
         for value in grid[rno].values():
             text = str(value or "").strip()
             if not text.startswith("单位"):
@@ -580,7 +610,7 @@ def parse_safe_crossborder_xlsx(
                     scope = "customer"
                 elif "自身" in ilabel:
                     scope = "bank_self"
-                basis_label = ilabel.replace("收入", "")
+                basis_label = re.sub(r"^[一二三四五六七八九十]+、", "", ilabel.replace("收入", ""))
                 # 配对同口径且同项目前缀的支出行
                 for erow, elabel in expense_rows:
                     if erow in used:
@@ -589,7 +619,7 @@ def parse_safe_crossborder_xlsx(
                         continue
                     if "自身" in ilabel and "自身" not in elabel:
                         continue
-                    if elabel.replace("支出", "") != basis_label:
+                    if re.sub(r"^[一二三四五六七八九十]+、", "", elabel.replace("支出", "")) != basis_label:
                         continue
                     used.add(irow); used.add(erow)
                     item = "total"
