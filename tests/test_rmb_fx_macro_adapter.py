@@ -1299,3 +1299,55 @@ def test_d6d_s2_yield_withdrawn_supersedes_earlier_reported_without_resurrection
     assert section["monthly_spread"]["spread_bp"] is None
     assert any(item["code"] == "OBSERVATION_WITHDRAWN"
                for item in built.advisories if item["section"] == "yield_spread")
+
+
+def test_d8b1_us_treasury_wide_csv_parses_10y_and_skips_na():
+    ma = _mod("macro_adapter")
+    ab = _mod("adapter_base")
+    csv_text = ("Date,\"1 Mo\",\"2 Yr\",\"10 Yr\"\n"
+                "12/17/2026,4.31,4.81,4.99\n"
+                "12/16/2026,4.30,4.71,\n"
+                "12/15/2026,4.29,4.70,N/A\n"
+                "2026-12-14,4.28,4.69,4.88\n")
+    rows = ma.parse_us_treasury_yield_curve_csv(_artifact(ab, csv_text), release_id="us-treasury-d8b1")
+    assert len(rows) == 2
+    assert rows[0].series_id == "yield.us_10y" and rows[0].value == 4.88
+    assert rows[0].observation_date == date(2026, 12, 14)
+    assert rows[0].period_start == rows[0].period_end == rows[0].observation_date
+    assert rows[0].status.value == "reported"
+    assert rows[0].source_locator == "csv:row=5"
+    assert rows[1].observation_date == date(2026, 12, 17) and rows[1].value == 4.99
+    assert rows[1].source_locator == "csv:row=2"
+
+
+def test_d8b1_us_treasury_wide_csv_rejects_invalid_and_duplicate():
+    ma = _mod("macro_adapter")
+    ab = _mod("adapter_base")
+    cases = [
+        ("Date,10 Yr\n12/17/2026,4.99%\n", "ADAPTER_VALUE_INVALID"),
+        ("Date,10 Yr\n12/17/2026,abc\n", "ADAPTER_VALUE_INVALID"),
+        ("Date,10 Yr\n12/17/2026,4.99\n12/17/2026,4.98\n", "ADAPTER_DUPLICATE_RECORD"),
+        ("Date,10 Yr\nnot-a-date,4.99\n", "ADAPTER_VALUE_INVALID"),
+    ]
+    for text, code in cases:
+        with pytest.raises(Exception) as ei:
+            ma.parse_us_treasury_yield_curve_csv(_artifact(ab, text), release_id="us-treasury-d8b1")
+        assert getattr(ei.value, "code", "") == code
+    with pytest.raises(Exception) as ei:
+        ma.parse_us_treasury_yield_curve_csv(_artifact(ab, "Date,2 Yr\n12/17/2026,4.8\n"),
+                                             release_id="us-treasury-d8b1")
+    assert getattr(ei.value, "code", "") == "ADAPTER_PARSE_FAILED"
+
+
+def test_d8b1_us_treasury_whitespace_headers_and_format_errors():
+    ma = _mod("macro_adapter"); ab = _mod("adapter_base")
+    good = " Date , 10 Yr \n12/17/2026,4.99\n"
+    rows = ma.parse_us_treasury_yield_curve_csv(_artifact(ab, good), release_id="us-treasury-d8b1")
+    assert len(rows) == 1 and rows[0].value == 4.99
+    with pytest.raises(Exception) as ei:
+        ma.parse_us_treasury_yield_curve_csv(_artifact(ab, "Date,10 Yr\n12/17/2026,4.99\n", media_type="application/json"), release_id="us-treasury-d8b1")
+    assert getattr(ei.value, "code", "") == "ADAPTER_FORMAT_UNSUPPORTED"
+    for text in ("Date,10 Yr\n12/17/2026,N/A\n", "Date,10 Yr,10 Yr\n12/17/2026,4.99,4.99\n"):
+        with pytest.raises(Exception) as ei:
+            ma.parse_us_treasury_yield_curve_csv(_artifact(ab, text), release_id="us-treasury-d8b1")
+        assert getattr(ei.value, "code", "") == "ADAPTER_PARSE_FAILED"

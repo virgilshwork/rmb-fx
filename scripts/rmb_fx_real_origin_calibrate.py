@@ -262,6 +262,11 @@ def _validate_entry(entry: Mapping[str, Any], seen_ids: set[str]) -> tuple[dict[
             raise ValueError("period")
         if type(entry.get("redistribution_allowed")) is not bool:
             raise ValueError("redistribution_allowed")
+        if "parser_format" in entry:
+            allowed = {"yield_daily": {"us_treasury_wide_csv"}, "fx_cfets": {"cfets_history_json"}}
+            fmt = entry.get("parser_format")
+            if not isinstance(fmt, str) or fmt not in allowed.get(family, set()):
+                raise ValueError("parser_format")
         return dict(entry), None
     except CalibrationError as exc:
         return None, exc.code
@@ -417,8 +422,11 @@ def _calibrate_with_adapter(entry: Mapping[str, Any], path: Path, input_dir: Pat
         elif fam == "macro_observation":
             parsed = ma.parse_macro_observation_archive(art, release_id=rid, series_catalog=catalog)
         elif fam == "yield_daily":
-            kw = {"default_unit": entry["default_unit"]} if entry.get("default_unit") else {}
-            parsed = ma.parse_yield_daily_archive(art, release_id=rid, **kw)
+            if entry.get("parser_format") == "us_treasury_wide_csv":
+                parsed = ma.parse_us_treasury_yield_curve_csv(art, release_id=rid)
+            else:
+                kw = {"default_unit": entry["default_unit"]} if entry.get("default_unit") else {}
+                parsed = ma.parse_yield_daily_archive(art, release_id=rid, **kw)
         elif fam == "yield_calendar":
             parsed = ma.parse_yield_calendar_archive(art, require_verifiable=True)
         elif fam == "onoffshore_quote":

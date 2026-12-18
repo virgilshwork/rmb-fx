@@ -1,0 +1,139 @@
+"""D8b-1 官网只读下载器纯离线测试（httpx.MockTransport，零真实联网）。"""
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+import httpx
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _fetchmod():
+    path = ROOT / "scripts" / "rmb_fx_official_fetch.py"
+    spec = importlib.util.spec_from_file_location("rmb_fx_official_fetch", path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _calib():
+    path = ROOT / "scripts" / "rmb_fx_real_origin_calibrate.py"
+    spec = importlib.util.spec_from_file_location("rmb_fx_real_origin_calibrate_d8b1", path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+    return mod
+
+
+US_CSV = ("Date,\"1 Mo\",\"1 Yr\",\"10 Yr\"\n"
+          "12/17/2026,4.31,4.73,4.99\n"
+          "12/16/2026,4.30,4.69,4.90\n")
+CFETS_JSON = json.dumps({
+    "head": {"rep_code": "200"},
+    "records": [
+        {"showDate": "2026-11-30", "cfetsIndexRate": 105.30},
+        {"showDate": "2026-11-06", "cfetsIndexRate": 103.65},
+    ],
+}, ensure_ascii=False, indent=2)
+NOW = datetime(2026, 12, 18, 6, 0, tzinfo=timezone.utc)
+
+
+def _handler(request: httpx.Request) -> httpx.Response:
+    if request.url.host == "home.treasury.gov":
+        return httpx.Response(200, headers={"Content-Type": "text/csv"}, content=US_CSV.encode())
+    if request.url.host == "www.chinamoney.com.cn":
+        return httpx.Response(200, headers={"Content-Type": "application/json"}, content=CFETS_JSON.encode())
+    return httpx.Response(404)
+
+
+def test_d8b1_fetch_whitelist_and_output_dir_guard(tmp_path):
+    mod = _fetchmod()
+    for bad in ("http://home.treasury.gov/x", "https://evil.example/x",
+                "https://home.treasury.gov.evil.example/x"):
+        with pytest.raises(mod.FetchError) as ei:
+            mod._check_url(bad)
+        assert ei.value.code == "FETCH_DOMAIN_NOT_WHITELISTED"
+    with pytest.raises(mod.FetchError) as ei:
+        mod.fetch_official(ROOT / "tmp", ["us10y"], 2026, transport=httpx.MockTransport(_handler), now=NOW)
+    assert ei.value.code == "FETCH_OUTPUT_DIR_FORBIDDEN"
+
+
+def test_d8b1_fetch_redirect_outside_whitelist(tmp_path):
+    mod = _fetchmod()
+    def redirect(request):
+        return httpx.Response(302, headers={"Location": "https://evil.example/a.csv"})
+    code, result = mod.fetch_official(tmp_path / "out", ["us10y"], 2026,
+                                      transport=httpx.MockTransport(redirect), now=NOW)
+    assert code == 2
+    assert result["failed"][0]["code"] == "FETCH_REDIRECT_OUTSIDE_WHITELIST"
+    assert not (tmp_path / "out" / "manifest.json").exists()
+
+
+def test_d8b1_fetch_403_and_challenge_fail_closed(tmp_path):
+    mod = _fetchmod()
+    code, result = mod.fetch_official(
+        tmp_path / "out403", ["us10y"], 2026,
+        transport=httpx.MockTransport(lambda r: httpx.Response(403)), now=NOW)
+    assert code == 2 and result["failed"][0]["code"] == "FETCH_BLOCKED_OR_CHALLENGE"
+
+    html = b"<html><body>Please complete captcha challenge</body></html>"
+    code2, result2 = mod.fetch_official(
+        tmp_path / "outhtml", ["us10y"], 2026,
+        transport=httpx.MockTransport(
+            lambda r: httpx.Response(200, headers={"Content-Type": "text/html"}, content=html)), now=NOW)
+    assert code2 == 2 and result2["failed"][0]["code"] == "FETCH_BLOCKED_OR_CHALLENGE"
+
+
+def test_d8b1_fetch_success_manifest_and_real_origin_calibration_in_process(tmp_path):
+    mod = _fetchmod()
+    archive = tmp_path / "archive"
+    code, result = mod.fetch_official(archive, ["us10y", "cfets"], 2026,
+                                      transport=httpx.MockTransport(_handler), now=NOW)
+    assert code == 0 and result["failed"] == []
+    manifest = json.loads((archive / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["schema_version"] == "d8-manifest-v1"
+    assert len(manifest["artifacts"]) == 2
+    by_fam = {a["family"]: a for a in manifest["artifacts"]}
+    assert by_fam["yield_daily"]["parser_format"] == "us_treasury_wide_csv"
+    assert by_fam["yield_daily"]["redistribution_allowed"] is True
+    assert by_fam["fx_cfets"]["redistribution_allowed"] is False
+    for art in manifest["artifacts"]:
+        raw = (archive / art["file_name"]).read_bytes()
+        assert art["byte_size"] == len(raw)
+        assert art["raw_sha256"] == hashlib.sha256(raw).hexdigest()
+        assert art["availability_basis"] == "first_seen"
+        assert art["first_seen_at"].endswith("+00:00")
+
+    c = _calib()
+    out = tmp_path / "calib_out"
+    report = c.run_calibration(archive, output_dir=out)
+    assert report["overall_status"] == "PASS", report
+    assert report["exit_code"] == 0
+    assert report["hash_unchanged_all"] is True
+    assert {a["family"]: a["status"] for a in report["artifacts"]} == {
+        "yield_daily": "PASS", "fx_cfets": "PASS"}
+    js = (out / "calibration_summary.json").read_text(encoding="utf-8")
+    md = (out / "calibration_summary.md").read_text(encoding="utf-8")
+    assert "105.30" not in js and "105.30" not in md
+    from tests.test_rmb_fx_spec_traceability import check_redaction
+    assert check_redaction(js) == [] and check_redaction(md) == []
+
+
+def test_d8b1_fetch_empty_large_and_cli_guard(tmp_path, monkeypatch):
+    mod = _fetchmod()
+    code, res = mod.fetch_official(tmp_path / "empty", ["us10y"], 2026,
+        transport=httpx.MockTransport(lambda r: httpx.Response(200, content=b"")), now=NOW)
+    assert code == 2 and res["failed"][0]["code"] == "FETCH_EMPTY_BODY"
+    monkeypatch.setattr(mod, "MAX_BYTES", 4)
+    code2, res2 = mod.fetch_official(tmp_path / "large", ["us10y"], 2026,
+        transport=httpx.MockTransport(lambda r: httpx.Response(200, content=b"123456789")), now=NOW)
+    assert code2 == 2 and res2["failed"][0]["code"] == "FETCH_RESPONSE_TOO_LARGE"
+    assert mod.main(["--archive-dir", str(ROOT / "tmp"), "--targets", "us10y"]) == 2
+    specs = mod._target_specs(2026, datetime(2026, 1, 15, tzinfo=timezone.utc))
+    assert specs["cfets"]["period_start"] == "2026-01-01" and specs["cfets"]["period_end"] == "2026-01-31"

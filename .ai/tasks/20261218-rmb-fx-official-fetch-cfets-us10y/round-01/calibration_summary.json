@@ -1,0 +1,140 @@
+{
+  "artifacts": [
+    {
+      "artifact_id": "official-cfets-rmbidx-2026",
+      "availability_basis": "first_seen",
+      "blocked_or_error_code": null,
+      "byte_size": 11986,
+      "family": "fx_cfets",
+      "hash_unchanged": true,
+      "headline_check_summary": {
+        "all_matched": null,
+        "checked_count": 0,
+        "matched_count": 0,
+        "max_abs_diff": null
+      },
+      "period_coverage": "2026-11-01..2026-11-30",
+      "provenance_tier": "synthetic_fixture",
+      "raw_sha256": "511410f3c9418ef2b9498adb82301d5372293ed79290a5bebe17488aa125ab84",
+      "reconciliation_summary": {
+        "checked_groups": 0,
+        "diff_classification": null,
+        "hard_pass_groups": 0,
+        "max_abs_diff_mn": null
+      },
+      "redistribution_allowed": false,
+      "row_count": 1,
+      "status": "PASS",
+      "status_distribution": {
+        "missing": 0,
+        "reported": 1,
+        "suppressed": 0,
+        "withdrawn": 0
+      },
+      "unique_logical_key_count": 1
+    },
+    {
+      "artifact_id": "official-us10y-2026",
+      "availability_basis": "first_seen",
+      "blocked_or_error_code": null,
+      "byte_size": 19631,
+      "family": "yield_daily",
+      "file_name": "us10y/us_treasury_yield_curve_2026.csv",
+      "hash_unchanged": true,
+      "headline_check_summary": {
+        "all_matched": null,
+        "checked_count": 0,
+        "matched_count": 0,
+        "max_abs_diff": null
+      },
+      "period_coverage": "2026-01-01..2026-12-31",
+      "provenance_tier": "n/a",
+      "raw_sha256": "7910299e8b2dbbdb2b76e7d205ce6f496d45d3f61745c587088f62caa69771e8",
+      "reconciliation_summary": {
+        "checked_groups": 0,
+        "diff_classification": null,
+        "hard_pass_groups": 0,
+        "max_abs_diff_mn": null
+      },
+      "redistribution_allowed": true,
+      "row_count": 241,
+      "status": "PASS",
+      "status_distribution": {
+        "missing": 0,
+        "reported": 241,
+        "suppressed": 0,
+        "withdrawn": 0
+      },
+      "unique_logical_key_count": 241
+    }
+  ],
+  "blocked_records": [],
+  "counts": {
+    "blocked": 0,
+    "fail": 0,
+    "failed": 0,
+    "pass": 2,
+    "provided": 2,
+    "unverified": 3
+  },
+  "exit_code": 0,
+  "failed_records": [],
+  "families": [
+    {
+      "group": "fx",
+      "mode": "offline_real_origin",
+      "rows": 1,
+      "status": "PASS",
+      "subfamilies": [
+        "fx_cfets",
+        "fx_bilateral",
+        "fx_calendar"
+      ]
+    },
+    {
+      "group": "safe",
+      "mode": "offline_real_origin",
+      "rows": 0,
+      "status": "UNVERIFIED",
+      "subfamilies": [
+        "safe_crossborder",
+        "safe_conversion"
+      ]
+    },
+    {
+      "group": "macro",
+      "mode": "offline_real_origin",
+      "rows": 0,
+      "status": "UNVERIFIED",
+      "subfamilies": [
+        "macro_series",
+        "macro_observation"
+      ]
+    },
+    {
+      "group": "yield",
+      "mode": "offline_real_origin",
+      "rows": 241,
+      "status": "PASS",
+      "subfamilies": [
+        "yield_daily",
+        "yield_calendar"
+      ]
+    },
+    {
+      "group": "onoffshore",
+      "mode": "offline_real_origin",
+      "rows": 0,
+      "status": "UNVERIFIED",
+      "subfamilies": [
+        "onoffshore_quote"
+      ]
+    }
+  ],
+  "hash_unchanged_all": true,
+  "input_provided": true,
+  "overall_status": "PASS",
+  "replay": {},
+  "replay_as_of": "2026-12-18T05:46:36.482401+00:00",
+  "schema_version": "d8-calibration-v1"
+}
