@@ -1,0 +1,81 @@
+{
+  "artifacts": [],
+  "blocked_records": [
+    {
+      "artifact_id": null,
+      "blocked_code": "CALIB_INPUT_DIR_MISSING",
+      "family": null,
+      "hash_unchanged": null,
+      "post_sha256": null,
+      "pre_sha256": null,
+      "reason_summary": "输入目录缺失或不可读",
+      "scope": "run",
+      "status": "BLOCKED"
+    }
+  ],
+  "counts": {
+    "blocked": 0,
+    "fail": 0,
+    "pass": 0,
+    "provided": 0,
+    "unverified": 5
+  },
+  "exit_code": 2,
+  "failed_records": [],
+  "families": [
+    {
+      "group": "fx",
+      "mode": "offline_real_origin",
+      "rows": 0,
+      "status": "UNVERIFIED",
+      "subfamilies": [
+        "fx_cfets",
+        "fx_bilateral",
+        "fx_calendar"
+      ]
+    },
+    {
+      "group": "safe",
+      "mode": "offline_real_origin",
+      "rows": 0,
+      "status": "UNVERIFIED",
+      "subfamilies": [
+        "safe_crossborder",
+        "safe_conversion"
+      ]
+    },
+    {
+      "group": "macro",
+      "mode": "offline_real_origin",
+      "rows": 0,
+      "status": "UNVERIFIED",
+      "subfamilies": [
+        "macro_series",
+        "macro_observation"
+      ]
+    },
+    {
+      "group": "yield",
+      "mode": "offline_real_origin",
+      "rows": 0,
+      "status": "UNVERIFIED",
+      "subfamilies": [
+        "yield_daily",
+        "yield_calendar"
+      ]
+    },
+    {
+      "group": "onoffshore",
+      "mode": "offline_real_origin",
+      "rows": 0,
+      "status": "UNVERIFIED",
+      "subfamilies": [
+        "onoffshore_quote"
+      ]
+    }
+  ],
+  "hash_unchanged_all": null,
+  "input_provided": false,
+  "overall_status": "BLOCKED",
+  "schema_version": "d8-calibration-v1"
+}
