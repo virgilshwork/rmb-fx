@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import html
 import json
+import math
 import os
 import re
 import sys
@@ -14,6 +15,7 @@ from typing import Any
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 from src.domains.rmb_fx.report_snapshot import load_report_snapshot, ViewError  # noqa: E402
+from src.domains.rmb_fx.policy_events import parse_policy_events_dict  # noqa: E402
 
 LABELS = {
     "cfets.rmb_index": "CFETS 人民币汇率指数", "fx.usd_cny": "美元兑人民币（在岸 16:30）",
@@ -21,6 +23,7 @@ LABELS = {
     "fx_conversion_customer_cny": "银行代客结售汇", "fx_conversion_all_cny": "银行结售汇（全口径）",
     "us_cpi_index": "美国 CPI 指数", "cn_lpr_1y": "中国 1 年期 LPR", "cn_lpr_5y": "中国 5 年期 LPR",
     "us_fed_funds_upper": "美联储联邦基金目标上限",
+    "yield.cn_10y": "中债 10Y 国债", "yield.us_10y": "美债 10Y 国债",
 }
 _CSS = """
 *{box-sizing:border-box}body{margin:0;background:#F7F5F0;color:#1F2937;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;line-height:1.55}
@@ -46,16 +49,16 @@ def label(k: str) -> str:
     return f"{esc(cn)} <span class='sub'>({esc(k)})</span>"
 
 def num(v: Any, digits: int = 2) -> str:
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
         return "—"
     return f"{v:,.{digits}f}"
 
 def delta(v: Any, unit: str = "", digits: int = 2) -> str:
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
         return "<span class='flat'>—</span>"
     cls = "pos" if v > 0 else "neg" if v < 0 else "flat"
-    mark = "▲" if v > 0 else "▼" if v < 0 else "—"
-    return f"<span class='{cls}'>{mark} {num(abs(v), digits)}{esc(unit)}</span>"
+    mark = "▲ +" if v > 0 else "▼ -" if v < 0 else "— "
+    return f"<span class='{cls}'>{mark}{num(abs(v), digits)}{esc(unit)}</span>"
 
 def state_text(s: str) -> str:
     return {"missing": "缺失", "suppressed": "屏蔽", "withdrawn": "撤回", "value": "已公布"}.get(s, s)
@@ -68,16 +71,14 @@ def table(headers: list[str], rows: list[list[str]], numeric: set[int] | None = 
         body.append("<tr>" + "".join(f"<td class='{'num' if i in numeric else ''}'>{c}</td>" for i, c in enumerate(row)) + "</tr>")
     return f"<div style='overflow-x:auto'><table><thead><tr>{th}</tr></thead><tbody>{''.join(body)}</tbody></table></div>"
 
-def svg_safe(metrics: dict[str, Any]) -> str:
+def svg_safe(safe_summary: dict[str, Any]) -> str:
     vals: list[tuple[str, float, float]] = []
-    for k, m in metrics.items():
+    for k, m in safe_summary.items():
         if not isinstance(m, dict):
             continue
-        net = m.get("monthly_net") or {}
-        ch = m.get("net_change") or {}
-        cur, base = net.get("net_mn"), ch.get("base_net_mn")
-        if isinstance(cur, (int, float)) and isinstance(base, (int, float)) and not isinstance(cur, bool) and not isinstance(base, bool):
-            vals.append((str(k), float(base), float(cur)))
+        cur, base = m.get("net_mn"), m.get("base_net_mn")
+        if isinstance(cur, (int, float)) and isinstance(base, (int, float)) and not isinstance(cur, bool) and not isinstance(base, bool) and math.isfinite(cur) and math.isfinite(base):
+            vals.append((str(k), float(base) / 100.0, float(cur) / 100.0))
     if not vals:
         return ""
     lo, hi = min(0.0, *(min(a, b) for _, a, b in vals)), max(0.0, *(max(a, b) for _, a, b in vals))
@@ -97,18 +98,18 @@ def svg_safe(metrics: dict[str, Any]) -> str:
             xx = bx + j * (bw + 5)
             parts.append(f"<rect x='{xx:.2f}' y='{min(yy, zero):.2f}' width='{bw}' height='{hh:.2f}' fill='{color}' rx='2'><title>{esc(k)} {tag} {num(v)}</title></rect>")
         parts.append(f"<text x='{bx + bw + 2:.2f}' y='{height-28}' font-size='11' fill='#57534E' text-anchor='middle'>{esc(LABELS.get(k,k))}</text>")
-        parts.append(f"<text x='{bx + bw + 2:.2f}' y='{height-14}' font-size='10' fill='#6B7280' text-anchor='middle'>基期 {num(base,0)} / 当期 {num(cur,0)}</text>")
+        parts.append(f"<text x='{bx + bw + 2:.2f}' y='{height-14}' font-size='10' fill='#6B7280' text-anchor='middle'>基期 {num(base,0)} / 当期 {num(cur,0)} 亿元</text>")
     parts.append("</svg>")
     return "".join(parts)
 
-def svg_rates(macro: dict[str, Any], spread: dict[str, Any]) -> str:
+def svg_rates(macro: dict[str, Any], spread_summary: dict[str, Any]) -> str:
     rows: list[tuple[str, float, str]] = []
     for k, v in (macro.get("step_rates") or {}).get("items", {}).items():
         if isinstance(v, dict) and isinstance(v.get("value"), (int, float)) and not isinstance(v.get("value"), bool):
             rows.append((str(k), float(v["value"]), "#1E3A5F" if k.startswith("cn_") else "#B45309"))
-    ms = spread.get("monthly_spread") or {}
+    ms = spread_summary
     for k, v, color in (("yield.cn_10y", ms.get("cn_yield_pct"), "#1E3A5F"), ("yield.us_10y", ms.get("us_yield_pct"), "#B45309")):
-        if isinstance(v, (int, float)) and not isinstance(v, bool):
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
             rows.append((k, float(v), color))
     if not rows:
         return ""
@@ -128,6 +129,10 @@ def _scan_self_contained(text: str) -> bool:
            r"url\(\s*['\"]?https?://", r"@import\s+(?:url\()?['\"]?https?://")
     return not any(re.search(p, text, re.I) for p in bad)
 
+def _scan_unsafe(text: str) -> bool:
+    patterns = (r"/home/", r"/Users/", r"/root/", r"/srv/", r"\b(?:10|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b", r"PRIVATE KEY", r"Authorization:\s*Bearer", r"\b(?:ghp|github_pat|sk)-[A-Za-z0-9_]{10,}")
+    return any(re.search(p, text) for p in patterns)
+
 def render_html_from_snapshot(snapshot_dir: Path, out_html: Path) -> dict[str, Any]:
     snap_dir = Path(snapshot_dir).resolve(); out = Path(out_html).resolve()
     if out.is_relative_to(REPO) or out.is_relative_to(snap_dir) or out.is_relative_to(Path("/data/canonical")) or out.is_relative_to(Path("/data/raw")):
@@ -139,25 +144,30 @@ def render_html_from_snapshot(snapshot_dir: Path, out_html: Path) -> dict[str, A
     kind = str(payload.get("report_kind", ""))
     if kind not in ("flash", "official"):
         raise ValueError("HTML_REPORT_KIND_INVALID")
-    if payload.get("advisories") and any(isinstance(a, dict) and a.get("code") == "correction_notice" for a in payload.get("advisories", [])):
-        raise ValueError("HTML_CORRECTION_NOTICE")
-    pointer = json.loads(loaded.pointer_path.read_text(encoding="utf-8"))
-    manifest_sha = str(pointer.get("manifest_sha256", ""))
+    advisories = tuple(loaded.advisories or ())
+    if any(isinstance(a, dict) and a.get("code") == "correction_notice" for a in advisories):
+        raise ValueError("HTML_REPORT_KIND_INVALID")
+    manifest_sha = str(loaded.snapshot.manifest_sha256)
     sections = payload.get("sections") or {}; fx = sections.get("fx") or {}; safe = sections.get("safe") or {}
-    macro = sections.get("macro") or {}; spread = sections.get("yield_spread") or {}
+    macro = sections.get("macro") or {}
     metrics = safe.get("metrics") or {}; fx_items = fx.get("items") or {}
-    step_items = (macro.get("step_rates") or {}).get("items") or {}; ms = spread.get("monthly_spread") or {}; sc = spread.get("spread_change") or {}
+    summary = loaded.summary or {}; sum_fx = summary.get("fx") or {}; sum_safe = summary.get("safe") or {}
+    sum_macro = summary.get("macro") or {}; ms = summary.get("yield_spread") or {}; sc = ms
+    step_items = (macro.get("step_rates") or {}).get("items") or {}
     synth = (fx.get("provenance") or {}).get("synthetic_fixture") or []
     is_synth = bool(synth) or any(a.get("code") == "synthetic_fixture" for a in payload.get("advisories", []) if isinstance(a, dict))
     kpis: list[str] = []
     cf = fx_items.get("cfets.rmb_index")
     if isinstance(cf, dict):
-        kpis.append(f"<div class='kpi'><div class='lbl'>{label('cfets.rmb_index')}</div><div class='val'>{num(cf.get('current_value'))}</div><div class='num'>{delta(cf.get('self_mom_pct'), '%')}</div></div>")
+        meta = sum_fx.get("cfets.rmb_index") if isinstance(sum_fx.get("cfets.rmb_index"), dict) else {}
+        mom = meta.get("official_mom_pct") if meta.get("official_mom_pct") is not None else meta.get("self_mom_pct")
+        kpis.append(f"<div class='kpi'><div class='lbl'>{label('cfets.rmb_index')}</div><div class='val'>{num(cf.get('current_value'))}</div><div class='num'>{delta(mom, '%')}</div></div>")
     for key in ("crossborder_customer_cny", "fx_conversion_customer_cny"):
         m = metrics.get(key)
         if isinstance(m, dict) and isinstance((m.get("monthly_net") or {}).get("net_mn"), (int, float)):
-            net = m["monthly_net"]["net_mn"]; ch = (m.get("net_change") or {}).get("net_change_mn")
-            kpis.append(f"<div class='kpi'><div class='lbl'>{label(key)} 净额（亿元）</div><div class='val'>{num(net / 100.0)}</div><div class='num'>{delta(None if ch is None else ch / 100.0, ' 亿元')}</div></div>")
+            sm = sum_safe.get(key) if isinstance(sum_safe.get(key), dict) else {}
+            net = sm.get("net_mn"); ch = sm.get("net_change_mn")
+            kpis.append(f"<div class='kpi'><div class='lbl'>{label(key)} 净额（亿元）</div><div class='val'>{num(None if net is None else net / 100.0)}</div><div class='num'>{delta(None if ch is None else ch / 100.0, ' 亿元')}</div></div>")
     if isinstance(ms.get("spread_bp"), (int, float)):
         kpis.append(f"<div class='kpi'><div class='lbl'>中美 10Y 国债利差</div><div class='val'>{num(ms.get('spread_bp'))} <span class='sub'>bp</span></div><div class='num'>{delta(sc.get('spread_change_bp'), ' bp')}</div></div>")
     # 一、汇率
@@ -165,53 +175,57 @@ def render_html_from_snapshot(snapshot_dir: Path, out_html: Path) -> dict[str, A
     for k, v in fx_items.items():
         if not isinstance(v, dict):
             continue
-        mom = v.get("self_mom_pct") if v.get("self_mom_pct") is not None else v.get("official_mom_pct")
-        fx_rows.append([label(k), esc(state_text(str(v.get("base_state", "missing")))), num(v.get("base_value"), 4), num(v.get("current_value"), 4), delta(mom, "%"), esc(v.get("quote_direction") or v.get("instrument_kind") or "—")])
+        meta = sum_fx.get(k) if isinstance(sum_fx.get(k), dict) else {}
+        if str(k).startswith("fx."):
+            mom = meta.get("rmb_appreciation_pct")
+        else:
+            mom = meta.get("official_mom_pct") if meta.get("official_mom_pct") is not None else meta.get("self_mom_pct")
+        fx_rows.append([label(k), esc(state_text(str(v.get("base_state", "missing")))), num(v.get("base_value"), 4), num(v.get("current_value"), 4), delta(mom, "%"), esc(meta.get("quote_direction") or v.get("quote_direction") or v.get("instrument_kind") or "—")])
     fx_html = table(["指标", "基期状态", "基期", "当期", "变动", "口径"], fx_rows, {2, 3}) if fx_rows else "<p class='note'>本期无双边汇率序列或汇率指数数据。</p>"
     # 二、三、SAFE
     def safe_table(prefixes: tuple[str, ...], title: str) -> str:
         rows = []
         for k, m in metrics.items():
-            if not (str(k).startswith(prefixes)):
+            if not (str(k).startswith(prefixes)) or not isinstance(m, dict):
                 continue
-            if not isinstance(m, dict): continue
-            net = m.get("monthly_net") or {}; ch = m.get("net_change") or {}
-            grp = net.get("group") or {}; scp = grp.get("scope", "—")
+            spec = m.get("spec") or {}; sm = sum_safe.get(k) or {}; net = m.get("monthly_net") or {}
+            scp = str(spec.get("scope") or "—"); cur = str(spec.get("currency") or "—")
             tag = "主体" if scp == "customer" else "对照"
-            inc, exp, nv = net.get("income_or_settlement_mn"), net.get("expenditure_or_sale_mn"), net.get("net_mn")
-            chg = ch.get("net_change_mn")
-            rows.append([label(str(k)) + f" <span class='tag'>{tag}</span>", esc(scp), num(None if inc is None else inc / 100.0), num(None if exp is None else exp / 100.0), num(None if nv is None else nv / 100.0), num(None if ch.get("base_net_mn") is None else ch["base_net_mn"]/100.0), delta(None if chg is None else chg / 100.0, " 亿元"),
-                         f"<span class='mn'>收入 {num(inc,2)} mn / 支出 {num(exp,2)} mn / 净额 {num(nv,2)} mn</span>"])
+            inc, exp, nv = net.get("income_or_settlement_mn"), net.get("expenditure_or_sale_mn"), sm.get("net_mn")
+            base, chg = sm.get("base_net_mn"), sm.get("net_change_mn")
+            rows.append([label(str(k)) + f" <span class='tag'>{tag}</span>", esc(scp), esc(cur), num(None if inc is None else inc / 100.0), num(None if exp is None else exp / 100.0), num(None if nv is None else nv / 100.0), num(None if base is None else base / 100.0), delta(None if chg is None else chg / 100.0, " 亿元"), f"<span class='mn'>收入 {num(inc,2)} mn / 支出 {num(exp,2)} mn / 净额 {num(nv,2)} mn</span>"])
         if not rows: return f"<p class='note'>{esc(title)}：本期未提供。</p>"
-        return table(["指标", "口径", "收入/结汇（亿元）", "支出/售汇（亿元）", "净额（亿元）", "上期净额（亿元）", "净额变动", "百万原值"], rows, {2, 3, 4, 5, 6})
+        return table(["指标", "口径", "币种", "收入/结汇（亿元）", "支出/售汇（亿元）", "净额（亿元）", "上期净额（亿元）", "净额变动", "百万原值"], rows, {3, 4, 5, 6, 7})
     safe2 = safe_table(("crossborder_",), "涉外收付款")
     safe3 = safe_table(("fx_conversion_",), "结售汇")
-    chart_safe = svg_safe(metrics); chart_rates = svg_rates(macro, spread)
+    chart_safe = svg_safe(sum_safe); chart_rates = svg_rates(macro, ms)
     # 四、宏观
     macro_rows = []
-    for k, v in (macro.get("items") or {}).items():
-        if isinstance(v, dict):
-            macro_rows.append([label(str(k)), esc(state_text(str(v.get("state", "missing")))), num(v.get("value"), 4), esc(v.get("release_id") or "—"), esc(v.get("available_at") or "—"), esc(v.get("prior_reference") or "—")])
+    for k in macro.get("series_ids", []):
+        v = sum_macro.get(k) if isinstance(sum_macro.get(k), dict) else {}
+        if v:
+            macro_rows.append([label(str(k)), esc(state_text(str(v.get("display_status") or v.get("state") or "missing"))), num(v.get("value"), 2), esc(v.get("release_id") or "—"), esc(v.get("available_at") or "—"), esc(v.get("prior_reference") or "—")])
     step_rows = []
     for k, v in step_items.items():
         if isinstance(v, dict):
             step_rows.append([label(str(k)), esc(v.get("effective_date") or "—"), num(v.get("value"), 4) if v.get("state") == "value" else esc(state_text(str(v.get("state", "missing")))), esc(v.get("release_id") or "—"), esc(v.get("available_at") or "—")])
     yield_html = "<p class='note'>本期未提供中美 10Y 利差。</p>"
     if isinstance(ms.get("spread_bp"), (int, float)):
-        yield_html = table(["共同观测日", "中债 10Y", "美债 10Y", "利差", "较基期变动"], [[esc(ms.get("common_observation_date") or "—"), f"{num(ms.get('cn_yield_pct'),4)}%", f"{num(ms.get('us_yield_pct'),4)}%", f"{num(ms.get('spread_bp'))} bp", delta(sc.get("spread_change_bp"), " bp")]], {1, 2, 3, 4}) + f"<p class='note'>公式 {esc(ms.get('spread_formula') or 'cn_10y - us_10y')}；仅在同一共同观测日计算，不跨日拼接。基期观测日 {esc(sc.get('base_common_observation_date') or '—')}。</p>"
-    policy = sections.get("policy_events") or {}
-    policy_rows = []
-    for item in (policy.get("items") or []) if isinstance(policy, dict) else []:
-        if isinstance(item, dict):
-            policy_rows.append([esc(item.get("title") or item.get("id") or "—"), esc(item.get("date") or item.get("effective_date") or "—"), esc(item.get("summary") or item.get("description") or "—")])
+        yield_html = table(["共同观测日", "中债 10Y", "美债 10Y", "利差", "较基期变动"], [[esc(ms.get("common_observation_date") or "—"), f"{num(ms.get('cn_yield_pct'),4)}%", f"{num(ms.get('us_yield_pct'),4)}%", f"{num(ms.get('spread_bp'))} bp", delta(ms.get("spread_change_bp"), " bp")]], {1, 2, 3, 4}) + f"<p class='note'>公式 {esc(ms.get('spread_formula') or 'cn_10y - us_10y')}；仅在同一共同观测日计算，不跨日拼接。基期观测日 {esc(ms.get('base_common_observation_date') or '—')}（基期 {num(ms.get('base_spread_bp'))} bp）。</p>"
+    policy_raw = sections.get("policy_events"); policy_sha = "无"; policy_rows = []
+    if isinstance(policy_raw, dict):
+        manifest = parse_policy_events_dict(policy_raw); policy_sha = manifest.manifest_sha256
+        for ev in manifest.events:
+            d = ev.to_dict()
+            policy_rows.append([esc(d.get("summary") or "—"), esc(d.get("economy") or "—"), esc(d.get("event_type") or "—"), esc(d.get("announced_date") or "—"), esc(d.get("effective_date") or "—"), esc(d.get("raw_source") or "—")])
     # 五、审计
     prov = fx.get("provenance") or {}; tr_rows = []
     for typ in ("verifiable_source", "synthetic_fixture"):
         for p in prov.get(typ, []) if isinstance(prov.get(typ), list) else []:
             if isinstance(p, dict):
                 tr_rows.append([esc(typ), esc(p.get("series_id") or "—"), esc(p.get("month") or "—"), esc(p.get("release_id") or "—"), esc(p.get("raw_uri") or "—")])
-    batch_rows = [[esc(b.get("dataset") or "—"), esc(b.get("batch_id") or "—"), esc(b.get("manifest_sha256") or "—")] for b in payload.get("input_batches", []) if isinstance(b, dict)]
-    disclosure_rows = [[esc(a.get("code") or "—"), esc(a.get("message") or "")] for a in payload.get("advisories", []) if isinstance(a, dict)] or [["—", "无披露项"]]
+    batch_rows = [[esc(str(x)), "", ""] for x in (loaded.snapshot.inputs or ())]
+    disclosure_rows = [[esc(a.get("section") or "—"), esc(a.get("key") or "—"), esc(a.get("code") or "—"), esc(a.get("detail") or "")] for a in advisories if isinstance(a, dict)] or [["—", "—", "—", "无披露项"]]
     title = "人民币汇率与外汇供求月报"
     header = f"""<div class='actions'><button type='button' onclick="document.body.classList.toggle('show-mn')">显示/隐藏百万原值 (mn)</button><button type='button' onclick='window.print()'>打印 / 导出 A4 PDF</button></div>
 <span class='badge'>{esc(kind.upper())} · v{esc(payload.get('report_version'))}</span><h1>{title}（{esc(str(payload.get('report_month',''))[:7])}）</h1>
@@ -224,11 +238,13 @@ def render_html_from_snapshot(snapshot_dir: Path, out_html: Path) -> dict[str, A
 <section class='card'><h2>图表</h2><div class='grid2'><div><h3>外汇供求净额对照（亿元）</h3>{chart_safe or "<p class='note'>本期无 SAFE 净额数据。</p>"}</div><div><h3>中美政策利率与 10Y 收益率（%）</h3>{chart_rates or "<p class='note'>本期无利率数据。</p>"}</div></div></section>
 <section class='card'><h2>一、汇率结果</h2>{fx_html}</section>
 <section class='card'><h2>二、跨境资金流（SAFE 涉外收付款）</h2>{safe2}<p class='note'>涉外收付款含人民币，不得用净收款减净结汇估算未结汇资金。</p><h3>三、实际换汇（SAFE 结售汇）</h3>{safe3}</section>
-<section class='card'><h2>四、宏观基本面与中美 10Y 利差</h2><h3>4.1 中美 10Y 利差（仅共同观测日）</h3>{yield_html}<h3>4.2 宏观基本面指标</h3>{table(["指标","展示态","当期值","发布版本","可用时刻","上期参考"], macro_rows, {2}) if macro_rows else "<p class='note'>本期无宏观基本面指标。</p>"}<h3>政策利率阶梯（E 频，按生效日）</h3>{table(["序列","生效日","当期生效值 / 状态","发布版本","可用时刻"], step_rows, {2}) if step_rows else "<p class='note'>本期无政策利率阶梯。</p>"}<h3>4.3 已冻结人工政策事件清单</h3>{table(["事件","日期","说明"], policy_rows) if policy_rows else "<p class='note'>本期未绑定冻结政策事件清单。</p>"}</section>
-<section class='card'><details><summary>五、可折叠审计与溯源附录</summary><h3>5.1 披露项</h3>{table(["代码","说明"], disclosure_rows)}<h3>5.2 溯源分类</h3>{table(["分类","序列","月份","发布版本","原始 URI"], tr_rows) if tr_rows else "<p class='note'>本期无可核验来源条目。</p>"}<h3>5.3 输入批次</h3>{table(["数据集","批次","清单哈希"], batch_rows)}<h3>5.4 声明与哈希</h3><p>snapshot_manifest_sha256：<code>{esc(manifest_sha)}</code></p><p class='note'>本产物为离线只读核对件，不重算金融公式，不做自动因果归因，不代表自动对外发送。</p></details></section>
+<section class='card'><h2>四、宏观基本面与中美 10Y 利差</h2><h3>4.1 中美 10Y 利差（仅共同观测日）</h3>{yield_html}<h3>4.2 宏观基本面指标</h3>{table(["指标","展示态","当期值","发布版本","可用时刻","上期参考"], macro_rows, {2}) if macro_rows else "<p class='note'>本期无宏观基本面指标。</p>"}<h3>政策利率阶梯（E 频，按生效日）</h3>{table(["序列","生效日","当期生效值 / 状态","发布版本","可用时刻"], step_rows, {2}) if step_rows else "<p class='note'>本期无政策利率阶梯。</p>"}<h3>4.3 已冻结人工政策事件清单</h3>{table(["概要","经济体","类型","公布日","生效日","来源"], policy_rows) if policy_rows else "<p class='note'>本期未绑定冻结政策事件清单。</p>"}</section>
+<section class='card'><details><summary>五、可折叠审计与溯源附录</summary><h3>5.1 披露项</h3>{table(["区段","键","代码","说明"], disclosure_rows)}<h3>5.2 溯源分类</h3>{table(["分类","序列","月份","发布版本","原始 URI"], tr_rows) if tr_rows else "<p class='note'>本期无可核验来源条目。</p>"}<h3>5.3 输入批次</h3>{table(["输入批次（dataset/batch@manifest_sha256）"], batch_rows)}<h3>5.4 声明与哈希</h3><p>snapshot_manifest_sha256：<code>{esc(manifest_sha)}</code></p><p>policy_events_sha256：<code>{esc(policy_sha)}</code></p><p class='note'>本产物为离线只读核对件，不重算金融公式，不做自动因果归因，不代表自动对外发送。</p></details></section>
 </div><script>document.addEventListener('DOMContentLoaded',function(){{}});</script></body></html>"""
     if not _scan_self_contained(body):
         raise ValueError("HTML_EXTERNAL_DEPENDENCY_FORBIDDEN")
+    if _scan_unsafe(body):
+        raise ValueError("HTML_OUTPUT_UNSAFE")
     out.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{out.name}.", suffix=".tmp", dir=str(out.parent))
     try:
@@ -246,8 +262,9 @@ def main(argv: list[str] | None = None) -> int:
         res = render_html_from_snapshot(Path(args.snapshot_dir), Path(args.out_html)); res.pop("html_path", None)
         print(json.dumps(res, ensure_ascii=False, sort_keys=True)); return 0
     except Exception as exc:
-        code = getattr(exc, "code", str(exc) if isinstance(exc, ValueError) else type(exc).__name__)
-        print(json.dumps({"status": "ERROR", "code": str(code)}, ensure_ascii=False)); return 2
+        raw = getattr(exc, "code", str(exc) if isinstance(exc, ValueError) else type(exc).__name__)
+        code = str(raw) if re.fullmatch(r"[A-Z0-9_]{1,80}", str(raw)) else "HTML_RENDER_FAILED"
+        print(json.dumps({"status": "ERROR", "code": code}, ensure_ascii=False)); return 2
 
 if __name__ == "__main__":
     raise SystemExit(main())

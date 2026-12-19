@@ -1,4 +1,5 @@
-import hashlib, json
+import hashlib, json, re
+from dataclasses import replace
 from pathlib import Path
 import pytest
 from scripts import rmb_fx_render_html as hr
@@ -23,7 +24,9 @@ def _flash(tmp_path):
 def test_d13_official_self_contained(tmp_path):
     out = tmp_path / "r.html"; res = hr.render_html_from_snapshot(_official(tmp_path), out); text = out.read_text(encoding="utf-8")
     assert res["status"] == "PASS" and "#B91C1C" in text and "#15803D" in text and "#F7F5F0" in text
-    assert "CFETS 人民币汇率指数" in text and "<svg" in text and "<details" in text and "@media print" in text
+    assert "CFETS 人民币汇率指数" in text and re.search(r"\d+\.\d+%", text) and "主体" in text and re.search(r"\d{1,3}(?:,\d{3})+\.\d{2}", text)
+    assert "美国 CPI 指数" in text and "中债 10Y 国债" in text and "美债 10Y 国债" in text and "-" in text and "bp" in text
+    assert "fx.price_month_end/d9-fx-fx@" in text and "<svg" in text and "<details" in text and "@media print" in text
     assert res["snapshot_manifest_sha256"] in text and not any(x in text for x in ("<script src=\"http", "<link href=\"http"))
 
 
@@ -33,19 +36,34 @@ def test_d13_flash_renders(tmp_path):
 
 
 def test_d13_negative_svg_zero_axis():
-    svg = hr.svg_safe({"x": {"monthly_net": {"net_mn": -50000.0}, "net_change": {"base_net_mn": 20000.0}}})
-    assert "<svg" in svg and "NaN" not in svg and "height='-" not in svg
+    svg = hr.svg_safe({"x": {"net_mn": -5000000.0, "base_net_mn": 2000000.0}})
+    assert "<svg" in svg and "NaN" not in svg and "height='-" not in svg and "-50,000" in svg
 
 
-def test_d13_xss_escaped(tmp_path):
-    assert hr.esc("<script>alert(1)</script>") == "&lt;script&gt;alert(1)&lt;/script&gt;"
-    text = (tmp_path / "x.html"); hr.render_html_from_snapshot(_official(tmp_path), text)
-    assert "<script>alert(1)</script>" not in text.read_text(encoding="utf-8")
+def test_d13_xss_escaped(tmp_path, monkeypatch):
+    orig = hr.load_report_snapshot
+    class Ev:
+        def to_dict(self): return {"summary": "<script>alert(1)</script>", "economy": "CN", "event_type": "rate", "announced_date": "2026-11-01", "effective_date": "2026-11-01", "raw_source": "manual"}
+    class Man:
+        manifest_sha256 = "a" * 64; events = [Ev()]
+    snap = _official(tmp_path)
+    def fake_load(d):
+        l = orig(d); sec = dict(l.payload["sections"]); sec["policy_events"] = {"x": 1}; return replace(l, payload={**l.payload, "sections": sec})
+    monkeypatch.setattr(hr, "load_report_snapshot", fake_load); monkeypatch.setattr(hr, "parse_policy_events_dict", lambda raw: Man())
+    out = tmp_path / "x.html"; hr.render_html_from_snapshot(snap, out); text = out.read_text(encoding="utf-8")
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in text and "<script>alert(1)</script>" not in text
 
-
-def test_d13_reject_not_ready(tmp_path):
+def test_d13_reject_not_ready(tmp_path, capsys, monkeypatch):
     with pytest.raises(Exception):
         hr.render_html_from_snapshot(tmp_path / "missing", tmp_path / "o.html")
+    assert hr.main(["--snapshot-dir", str(tmp_path / "missing"), "--out-html", str(tmp_path / "o.html")]) == 2
+    assert json.loads(capsys.readouterr().out)["status"] == "ERROR"
+    snap = _official(tmp_path); orig = hr.load_report_snapshot
+    def fake(d):
+        return replace(orig(d), advisories=({"code": "correction_notice"},))
+    monkeypatch.setattr(hr, "load_report_snapshot", fake)
+    with pytest.raises(ValueError, match="HTML_REPORT_KIND_INVALID"):
+        hr.render_html_from_snapshot(snap, tmp_path / "o2.html")
 
 
 def test_d13_path_safety(tmp_path):
