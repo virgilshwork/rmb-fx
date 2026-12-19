@@ -12,11 +12,13 @@ from src.domains.rmb_fx import fx_adapter as fa
 from src.domains.rmb_fx import macro_adapter as ma
 from src.domains.rmb_fx import renderer as rr
 from src.domains.rmb_fx import report_snapshot as rs
+from src.domains.rmb_fx import policy_events as pe
 from src.domains.rmb_fx import safe_adapter as sa
 from src.domains.rmb_fx.adapter_base import AdapterError, RawArtifact, build_release_from_artifact
 from src.domains.rmb_fx.contracts import AvailabilityBasis, MacroSeries, Release, TradingCalendarEntry
 from src.domains.rmb_fx.fx_monthly import RULES
 from src.domains.rmb_fx.gates import GateError
+from src.domains.rmb_fx.yield_spread import YieldSpreadStore
 REPO = Path(__file__).resolve().parents[1]
 CODE_CAL_MISSING = "BUILD_FX_CALENDAR_MISSING"
 CODE_SAFE_MISSING = "BUILD_SAFE_MISSING"
@@ -132,19 +134,30 @@ def _calendar_from_file(path: Path) -> tuple[TradingCalendarEntry, ...]:
     art = RawArtifact(raw_uri=f"file://local-calendar/{path.name}", raw_sha256=_sha(body),
                       byte_size=len(body), content_bytes=body, media_type=media)
     try:
-        return fa.parse_trading_calendar_archive(art, require_verifiable=True, allowed_series=("cfets.rmb_index",))
+        return fa.parse_trading_calendar_archive(art, require_verifiable=True, allowed_series=tuple(RULES.keys()))
+    except AdapterError as exc: raise BuildError(exc.code) from exc
+
+def _yield_calendar_from_file(path: Path) -> tuple[TradingCalendarEntry, ...]:
+    if not path.is_file() or path.is_symlink():
+        raise BuildError("YIELD_CALENDAR_INVALID")
+    body = path.read_bytes(); media = "application/json" if path.suffix.lower() == ".json" else "text/csv"
+    art = RawArtifact(raw_uri=f"file://local-calendar/{path.name}", raw_sha256=_sha(body),
+                      byte_size=len(body), content_bytes=body, media_type=media)
+    try: return ma.parse_yield_calendar_archive(art, require_verifiable=True)
     except AdapterError as exc: raise BuildError(exc.code) from exc
 
 def _derive_calendar(rows: tuple, report_month: date, base_month: date) -> tuple[TradingCalendarEntry, ...]:
-    cal_ver = RULES["cfets.rmb_index"].calendar_version
     start = base_month.replace(day=1)
     end = (report_month.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
-    days = sorted({r.observed_date for r in rows if r.observed_date})
-    if not days:
+    entries = []
+    for sid in sorted({r.series_id for r in rows}):
+        days = sorted({r.observed_date for r in rows if r.series_id == sid and r.observed_date})
+        cal_ver = RULES[sid].calendar_version
+        entries.extend(TradingCalendarEntry(calendar_version=cal_ver, series_id=sid, calendar_date=d,
+                       expected_value=True, basis=_BASIS_TRIAL, coverage_start=start, coverage_end=end) for d in days)
+    if not entries:
         raise BuildError("FX_CALENDAR_INVALID")
-    return tuple(TradingCalendarEntry(calendar_version=cal_ver, series_id="cfets.rmb_index",
-                                      calendar_date=d, expected_value=True, basis=_BASIS_TRIAL,
-                                      coverage_start=start, coverage_end=end) for d in days)
+    return tuple(entries)
 
 def _safe_specs(has_crossborder: bool):
     specs = [rs.SafeMetricSpec("fx_conversion_customer_cny", "safe.fx_conversion_monthly", "total", "customer", "CNY"),
@@ -179,11 +192,22 @@ def _build(args) -> int:
     summary = {"schema_version": "d9-build-v1", "report_month": report_month.isoformat(), "base_month": base_month.isoformat(),
                "report_kind": args.report_kind, "report_version": args.report_version, "rules_version": args.rules_version,
                "as_of": as_of.isoformat(), "snapshot_status": "blocked", "exit_code": 2, "verified_inputs_ok": False,
-               "verified_render_ok": False, "fx_calendar_mode": "provided" if args.fx_calendar else "derived_trial",
+               "verified_render_ok": False, "fx_calendar_mode": "provided" if (args.fx_calendar or any(a.get("family") == "fx_calendar" for a in by_id.values())) else "derived_trial",
+               "yield_mode": "omitted", "policy_events_sha256": None, "policy_events_count": 0,
                "advisories": [], "blockers": []}
     batch_dirs: list[Path] = []
-    fx_store = safe_store = macro_store = None
+    fx_store = safe_store = macro_store = yield_store = None
+    policy_manifest = None
     try:
+        if args.policy_events:
+            if args.report_kind == "flash":
+                raise BuildError("POLICY_EVENTS_NOT_ALLOWED_FOR_FLASH")
+            try: policy_manifest = pe.load_policy_events_manifest(Path(args.policy_events))
+            except pe.PolicyEventsError as exc: raise BuildError(exc.code) from exc
+            if policy_manifest.report_month != report_month:
+                raise BuildError("POLICY_EVENTS_MONTH_MISMATCH")
+            summary["policy_events_sha256"] = policy_manifest.manifest_sha256
+            summary["policy_events_count"] = len(policy_manifest.events)
         # 1) FX
         cfets_meta = next((a for a in by_id.values() if a.get("family") == "fx_cfets"), None)
         if cfets_meta is None:
@@ -193,15 +217,24 @@ def _build(args) -> int:
             base_row = fa.parse_cfets_index_announcement(cfets_art, release_id=cfets_rel.release_id, report_month=base_month)
             curr_row = fa.parse_cfets_index_announcement(cfets_art, release_id=cfets_rel.release_id, report_month=report_month)
         except AdapterError as exc: raise BuildError(exc.code) from exc
+        fx_rows = [base_row, curr_row]; fx_releases = [cfets_rel]
+        for meta in [a for a in by_id.values() if a.get("family") == "fx_bilateral"]:
+            try: brows = fa.parse_fx_bilateral_archive(meta["_artifact"], release_id=meta["_release"].release_id, report_month=None)
+            except AdapterError as exc: raise BuildError(exc.code) from exc
+            fx_rows.extend(brows); fx_releases.append(meta["_release"])
+        fx_cal_meta = next((a for a in by_id.values() if a.get("family") == "fx_calendar"), None)
         if args.fx_calendar:
             calendar_entries = _calendar_from_file(Path(args.fx_calendar))
+        elif fx_cal_meta is not None:
+            try: calendar_entries = fa.parse_trading_calendar_archive(fx_cal_meta["_artifact"], require_verifiable=True, allowed_series=tuple(RULES.keys()))
+            except AdapterError as exc: raise BuildError(exc.code) from exc
         elif args.allow_derived_calendar_for_trial:
-            calendar_entries = _derive_calendar((base_row, curr_row), report_month, base_month)
+            calendar_entries = _derive_calendar(tuple(fx_rows), report_month, base_month)
         else:
             raise BuildError(CODE_CAL_MISSING)
         fx_pub = fa.publish_fx_archive_batches(
-            out / "batches" / "fx", batch_prefix="d9-fx", releases=[cfets_rel],
-            calendar_entries=calendar_entries, fx_rows=[base_row, curr_row], published_at=generated_at)
+            out / "batches" / "fx", batch_prefix="d9-fx", releases=fx_releases,
+            calendar_entries=calendar_entries, fx_rows=fx_rows, published_at=generated_at)
         batch_dirs.extend(fx_pub.batch_dirs)
         # 2) SAFE
         safe_conv = [a for a in by_id.values() if a.get("family") == "safe_conversion"]
@@ -273,22 +306,50 @@ def _build(args) -> int:
                 out / "batches" / "macro", batch_prefix="d9-macro", releases=macro_releases,
                 series_rows=series_rows, observations=obs_rows, published_at=generated_at)
             batch_dirs.extend(macro_pub.batch_dirs)
-        # 4) Stores (read-only load)
+        # 4) Yield 10Y
+        yield_metas = [a for a in by_id.values() if a.get("family") == "yield_daily"]
+        y_rows = []; y_releases = []
+        for meta in yield_metas:
+            art, rel = meta["_artifact"], meta["_release"]; y_releases.append(rel)
+            try:
+                rows = (ma.parse_us_treasury_yield_curve_csv(art, release_id=rel.release_id)
+                        if meta.get("parser_format") == "us_treasury_wide_csv"
+                        else ma.parse_yield_daily_archive(art, release_id=rel.release_id))
+            except AdapterError as exc: raise BuildError(exc.code) from exc
+            y_rows.extend(rows)
+        y_ids = {r.series_id for r in y_rows}; y_cal = None
+        if args.yield_calendar:
+            y_cal = _yield_calendar_from_file(Path(args.yield_calendar))
+        else:
+            y_cal_meta = next((a for a in by_id.values() if a.get("family") == "yield_calendar"), None)
+            if y_cal_meta is not None and {"yield.cn_10y", "yield.us_10y"} <= y_ids:
+                try: y_cal = ma.parse_yield_calendar_archive(y_cal_meta["_artifact"], require_verifiable=True)
+                except AdapterError as exc: raise BuildError(exc.code) from exc
+        if {"yield.cn_10y", "yield.us_10y"} <= y_ids and y_cal:
+            yield_pub = ma.publish_macro_archive_batches(
+                out / "batches" / "yield", batch_prefix="d9-yield", releases=y_releases,
+                calendar_entries=y_cal, observations=y_rows, published_at=generated_at)
+            batch_dirs.extend(yield_pub.batch_dirs)
+            yield_store = YieldSpreadStore()
+            yield_store.load([m.path for m in (yield_pub.observation_manifest, yield_pub.calendar_manifest) if m is not None])
+            summary["yield_mode"] = "enabled"
+        # 5) Stores (read-only load)
         fx_store = rs.FxStore(); fx_store.load([fx_pub.calendar_manifest.path, fx_pub.fx_manifest.path])
         if safe_conv:
             safe_store = rs.SafeStore(); safe_store.load([m.path for m in (safe_pub.crossborder_manifest, safe_pub.conversion_manifest) if m is not None])
         if series_rows and obs_rows:
             macro_store = rs.ViewStore(); macro_store.load([macro_pub.observation_manifest.path])
-        fx_series = ("cfets.rmb_index",)
+        fx_present = {r.series_id for r in fx_rows}
+        fx_series = tuple(s for s in ("fx.usd_cny", "fx.usd_cnh", "cfets.rmb_index") if s in fx_present)
         specs = _safe_specs(bool(safe_cross)) if safe_store else ()
         m_freq = [s.series_id for s in series_rows if s.frequency.value == "M"]
         e_freq = [s.series_id for s in series_rows if s.frequency.value == "E"]
         built = rs.build_report_snapshot(
             report_month=report_month, base_month=base_month, report_kind=args.report_kind,
             report_version=args.report_version, rules_version=args.rules_version,
-            fx_store=fx_store, safe_store=safe_store, yield_store=None, macro_store=macro_store,
+            fx_store=fx_store, safe_store=safe_store, yield_store=yield_store, macro_store=macro_store,
             as_of=as_of, generated_at=generated_at, fx_series=fx_series, safe_specs=specs,
-            macro_series=tuple(m_freq), macro_step_rate_series=tuple(e_freq))
+            macro_series=tuple(m_freq), macro_step_rate_series=tuple(e_freq), policy_events=policy_manifest)
         summary["snapshot_status"] = built.snapshot_status
         summary["advisories"] = sorted({a.get("code", "") for a in built.advisories if a.get("code")})
         if built.snapshot_status != "ready":
@@ -324,7 +385,7 @@ def _build(args) -> int:
         _write_summary(out, summary)
         return 2
     finally:
-        for store in (fx_store, safe_store, macro_store):
+        for store in (fx_store, safe_store, macro_store, yield_store):
             if store is not None:
                 try: store.conn.close()
                 except Exception: pass
@@ -335,6 +396,7 @@ def main(argv=None) -> int:
     parser.add_argument("--report-month", required=True); parser.add_argument("--report-kind", choices=("flash", "official"), default="official")
     parser.add_argument("--report-version", type=int, default=1); parser.add_argument("--rules-version", default="v1.1")
     parser.add_argument("--as-of", default=None); parser.add_argument("--fx-calendar", default=None)
+    parser.add_argument("--yield-calendar", default=None); parser.add_argument("--policy-events", default=None)
     parser.add_argument("--allow-derived-calendar-for-trial", action="store_true")
     args = parser.parse_args(argv)
     try:
