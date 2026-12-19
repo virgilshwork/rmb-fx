@@ -37,8 +37,10 @@ SUPPORTED_MEDIA = (
     "text/html", "application/xhtml+xml", "text/plain", "text/csv",
     "application/csv", "application/json", "text/json",
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.ms-excel",
 )
 XLSX_MEDIA = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+XLS_MEDIA = "application/vnd.ms-excel"
 BINARY_SUFFIXES = (".pdf", ".xlsx", ".xls", ".docx", ".zip")
 BLOCKED_CODES = (
     "CALIB_INPUT_DIR_MISSING", "CALIB_MANIFEST_MISSING", "CALIB_MANIFEST_INVALID",
@@ -93,10 +95,15 @@ def scan_sensitive_text(text: str) -> list[str]:
 
 
 def detect_unsupported_binary(path: Path, media_type: str, sample_bytes: bytes, *,
-                              allow_controlled_xlsx: bool = False) -> str | None:
+                              allow_controlled_xlsx: bool = False,
+                              allow_controlled_xls: bool = False) -> str | None:
     base_media = media_type.split(";", 1)[0].strip().lower()
     if base_media not in SUPPORTED_MEDIA:
         return "unsupported_media_type"
+    if base_media == XLS_MEDIA:
+        if not (allow_controlled_xls and path.suffix.lower() == ".xls" and sample_bytes.startswith(b"\xd0\xcf\x11\xe0")):
+            return "binary_magic"
+        return None
     if path.suffix.lower() in BINARY_SUFFIXES:
         if not (allow_controlled_xlsx and path.suffix.lower() == ".xlsx" and base_media == XLSX_MEDIA):
             return "unsupported_extension"
@@ -270,8 +277,8 @@ def _validate_entry(entry: Mapping[str, Any], seen_ids: set[str]) -> tuple[dict[
         if type(entry.get("redistribution_allowed")) is not bool:
             raise ValueError("redistribution_allowed")
         if "parser_format" in entry:
-            allowed = {"yield_daily": {"us_treasury_wide_csv"}, "fx_cfets": {"cfets_history_json"},
-                       "safe_conversion": {"safe_conversion_xlsx"}, "safe_crossborder": {"safe_crossborder_xlsx"},
+            allowed = {"yield_daily": {"us_treasury_wide_csv", "chinabond_yield_html"}, "fx_cfets": {"cfets_history_json"},
+                       "safe_conversion": {"safe_conversion_xlsx"}, "safe_crossborder": {"safe_crossborder_xlsx", "safe_crossborder_xls"},
                        "macro_observation": {"fred_macro_csv", "cfets_lpr_json"}}
             fmt = entry.get("parser_format")
             if not isinstance(fmt, str) or fmt not in allowed.get(family, set()):
@@ -428,6 +435,8 @@ def _calibrate_with_adapter(entry: Mapping[str, Any], path: Path, input_dir: Pat
         elif fam == "safe_crossborder":
             if entry.get("parser_format") == "safe_crossborder_xlsx":
                 parsed = sa.parse_safe_crossborder_xlsx(art, release_id=rid)
+            elif entry.get("parser_format") == "safe_crossborder_xls":
+                parsed = sa.parse_safe_crossborder_xls(art, release_id=rid)
             else:
                 kw = {"default_original_unit": entry["default_original_unit"]} if entry.get("default_original_unit") else {}
                 parsed = sa.parse_safe_crossborder_archive(art, release_id=rid, **kw)
@@ -449,6 +458,8 @@ def _calibrate_with_adapter(entry: Mapping[str, Any], path: Path, input_dir: Pat
         elif fam == "yield_daily":
             if entry.get("parser_format") == "us_treasury_wide_csv":
                 parsed = ma.parse_us_treasury_yield_curve_csv(art, release_id=rid)
+            elif entry.get("parser_format") == "chinabond_yield_html":
+                parsed = ma.parse_chinabond_yield_html(art, release_id=rid)
             else:
                 kw = {"default_unit": entry["default_unit"]} if entry.get("default_unit") else {}
                 parsed = ma.parse_yield_daily_archive(art, release_id=rid, **kw)
@@ -934,7 +945,12 @@ def run_calibration(input_dir: Path | None, *, manifest_path: Path | None = None
                 and entry.get("parser_format") in ("safe_conversion_xlsx", "safe_crossborder_xlsx")
                 and entry["media_type"].split(";", 1)[0].strip().lower() == XLSX_MEDIA
             )
-            if detect_unsupported_binary(path, entry["media_type"], sample, allow_controlled_xlsx=controlled_xlsx):
+            controlled_xls = (
+                fam == "safe_crossborder" and entry.get("parser_format") == "safe_crossborder_xls"
+                and entry["media_type"].split(";", 1)[0].strip().lower() == XLS_MEDIA and path.suffix.lower() == ".xls"
+            )
+            if detect_unsupported_binary(path, entry["media_type"], sample, allow_controlled_xlsx=controlled_xlsx,
+                                         allow_controlled_xls=controlled_xls):
                 raise CalibrationError("CALIB_UNSUPPORTED_BINARY_FORMAT")
         except CalibrationError as exc:
             report["blocked_records"].append(_block(exc.code, scope="artifact", artifact_id=aid, family=fam))

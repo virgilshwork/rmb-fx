@@ -142,3 +142,16 @@ def test_d10_force_new_version_keeps_v1_unchanged(tmp_path):
     assert state["latest_version"] == 2 and state["published_versions"] == [1, 2]
     assert (work / "runs" / "official" / "2026-10" / "v2" / "build_summary.json").is_file()
     assert _tree_digest(v1) == before
+
+
+def test_d11_official_fetch_targets_include_new_sources(tmp_path, monkeypatch):
+    mod = _mod(); captured = {}
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        (Path(cmd[cmd.index("--archive-dir") + 1]) / "manifest.json").write_text("{}", encoding="utf-8")
+        return type("P", (), {"returncode": 0})()
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    mod._run_fetch("python3", tmp_path / "arch", "official", "2026-11")
+    targets = captured["cmd"][captured["cmd"].index("--targets") + 1].split(",")
+    for name in ("cfets", "safe_conversion", "safe_crossborder", "cfets_lpr", "fred_fed_upper", "fred_us_cpi", "us10y", "cn10y"):
+        assert name in targets

@@ -216,6 +216,7 @@ def _target_specs(year: int, now: datetime) -> dict[str, dict]:
         },
         "safe_crossborder": {
             "discover_url": _SAFE_CROSSBORDER_PAGE, "link_title": "银行代客涉外收付款数据时间序列",
+            "allow_legacy_xls": True,
             "file": f"safe/bank_crossborder_receipts_payments_{year}.xlsx",
             "family": "safe_crossborder", "media_type": _XLSX_MEDIA, "parser_format": "safe_crossborder_xlsx",
             "period_start": "2010-01-01", "period_end": f"{year}-12-31",
@@ -269,11 +270,15 @@ def _target_specs(year: int, now: datetime) -> dict[str, dict]:
             ],
         },
         "cfets_usd_cny": {"unverified_reason": "no confirmed official 16:30 CST closing JSON/table; 9:15 parity not used"},
-        "cn10y": {"unverified_reason": "chinabond yield endpoint is interactive HTML/POST tree, no standard CSV/JSON/XLSX direct source"},
+        "cn10y": {"url": f"https://yield.chinabond.com.cn/cbweb-pbc-web/pbc/historyQuery?startDate={year}-01-01&endDate={year}-12-31&gjqx=10&qxId=hzsylqx&locale=cn_ZH",
+                  "file": f"yield/chinabond_10y_{year}.html", "family": "yield_daily", "media_type": "text/html",
+                  "parser_format": "chinabond_yield_html", "period_start": f"{year}-01-01", "period_end": f"{year}-12-31",
+                  "source_authority": "ChinaBond", "source_vintage": "中债国债收益率曲线 10Y",
+                  "source_timezone": "Asia/Shanghai", "redistribution_allowed": False, "artifact_prefix": "official-cn10y"},
     }
 
 
-def _discover_official_link(client: httpx.Client, page_url: str, title: str) -> str:
+def _discover_official_link(client: httpx.Client, page_url: str, title: str, *, allow_legacy_xls: bool = False) -> str:
     body, _headers, final_url = _get(client, page_url, expected_media="text/html")
     parser = _LinkParser()
     try:
@@ -289,6 +294,8 @@ def _discover_official_link(client: httpx.Client, page_url: str, title: str) -> 
             raise FetchError("FETCH_REDIRECT_OUTSIDE_WHITELIST")
         suffix = Path(parsed.path).suffix.lower()
         if suffix == ".xls":
+            if allow_legacy_xls:
+                return url
             raise FetchError("FETCH_UNSUPPORTED_LEGACY_XLS")
         if suffix != ".xlsx":
             raise FetchError("FETCH_UNEXPECTED_CONTENT_TYPE")
@@ -318,21 +325,27 @@ def fetch_official(archive_dir: Path, targets: list[str], year: int, *,
                 continue
             try:
                 if spec.get("discover_url"):
-                    url = _discover_official_link(client, spec["discover_url"], spec["link_title"])
+                    url = _discover_official_link(client, spec["discover_url"], spec["link_title"],
+                                                  allow_legacy_xls=bool(spec.get("allow_legacy_xls")))
                 else:
                     url = spec["url"]
-                body, headers, final_url = _get(client, url, expected_media=spec["media_type"])
+                media_type = spec["media_type"]; parser_format = spec.get("parser_format"); rel = spec["file"]
+                if spec.get("allow_legacy_xls") and Path(urlparse(url).path).suffix.lower() == ".xls":
+                    media_type = "application/vnd.ms-excel"; parser_format = "safe_crossborder_xls"
+                    rel = f"safe/bank_crossborder_receipts_payments_{year}.xls"
+                body, headers, final_url = _get(client, url, expected_media=media_type)
                 fetched_at = now.isoformat()
-                rel = spec["file"]
                 dest = (out / rel).resolve()
                 if not dest.is_relative_to(out):
                     raise FetchError("FETCH_OUTPUT_PATH_ESCAPE")
                 dest.parent.mkdir(parents=True, exist_ok=True)
+                if media_type == "application/vnd.ms-excel" and not body.startswith(b"\xd0\xcf\x11\xe0"):
+                    raise FetchError("FETCH_UNEXPECTED_CONTENT_TYPE")
                 dest.write_bytes(body)
                 entries.append({
                     "artifact_id": f"{spec['artifact_prefix']}-{year}",
                     "family": spec["family"], "file_name": rel,
-                    "media_type": spec["media_type"], "parser_format": spec["parser_format"],
+                    "media_type": media_type, **({"parser_format": parser_format} if parser_format else {}),
                     "byte_size": len(body), "raw_sha256": hashlib.sha256(body).hexdigest(),
                     "source_authority": spec["source_authority"], "source_url": final_url,
                     "source_vintage": spec["source_vintage"], "source_timezone": spec["source_timezone"],
