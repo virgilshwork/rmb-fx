@@ -235,3 +235,19 @@ def test_d8b3_macro_fetch_end_to_end_mock_and_replay(tmp_path):
     assert "3.71" not in js and "3.71" not in md and "4.21" not in js and "4.21" not in md
     from tests.test_rmb_fx_spec_traceability import check_redaction
     assert check_redaction(js) == [] and check_redaction(md) == []
+
+
+def test_d12_nyfed_effr_fetch_and_manifest(tmp_path):
+    mod = _fetchmod()
+    payload = b'{"refRates":[{"type":"EFFR","effectiveDate":"2026-11-30","targetRateTo":4.0}]}'
+    def handler(request):
+        assert request.url.host == "markets.newyorkfed.org"
+        return httpx.Response(200, headers={"Content-Type": "application/json"}, content=payload)
+    code, res = mod.fetch_official(tmp_path / "ny", ["nyfed_fed_upper"], 2026, transport=httpx.MockTransport(handler), now=NOW)
+    assert code == 0 and "official-nyfed-fed-upper-2026" in res["fetched"] and "macro-series-d8b3-2026" in res["fetched"]
+    assert (tmp_path / "ny" / "macro" / "nyfed_effr_2026.json").read_bytes() == payload
+    man = json.loads((tmp_path / "ny" / "manifest.json").read_text(encoding="utf-8"))
+    a = [x for x in man["artifacts"] if x["artifact_id"] == "official-nyfed-fed-upper-2026"][0]
+    assert a["parser_format"] == "nyfed_effr_json" and a["series_id"] == "us_fed_funds_upper"
+    series = (tmp_path / "ny" / "macro" / "series_d8b3.csv").read_text(encoding="utf-8")
+    assert "us_fed_funds_upper" in series

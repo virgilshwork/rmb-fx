@@ -17,7 +17,7 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 
-ALLOWED_HOSTS = frozenset({"home.treasury.gov", "www.chinamoney.com.cn", "www.safe.gov.cn", "fred.stlouisfed.org", "yield.chinabond.com.cn"})
+ALLOWED_HOSTS = frozenset({"home.treasury.gov", "www.chinamoney.com.cn", "www.safe.gov.cn", "fred.stlouisfed.org", "yield.chinabond.com.cn", "markets.newyorkfed.org"})
 MAX_BYTES = 20 * 1024 * 1024
 MAX_REDIRECTS = 3
 TIMEOUT = 30.0
@@ -236,6 +236,20 @@ def _target_specs(year: int, now: datetime) -> dict[str, dict]:
                              "economy": "US", "theme": "policy_rate", "frequency": "E", "measure": "level",
                              "unit": "pct", "seasonal_adjustment": "NSA", "provider": "FRED",
                              "definition": "Federal Funds Target Range Upper Limit", "tenor": "", "source_series_code": "DFEDTARU"}],
+        },
+        "nyfed_fed_upper": {
+            "url": f"https://markets.newyorkfed.org/api/rates/unsecured/effr/search.json?startDate={year - 1}-01-01&endDate={year}-12-31",
+            "file": f"macro/nyfed_effr_{year}.json",
+            "family": "macro_observation", "media_type": "application/json", "parser_format": "nyfed_effr_json",
+            "period_start": f"{year - 1}-01-01", "period_end": f"{year}-12-31",
+            "source_authority": "NYFed", "source_vintage": "NY Fed Effective Federal Funds Rate (EFFR) Target Range Upper Limit",
+            "source_timezone": "America/New_York", "redistribution_allowed": True,
+            "artifact_prefix": "official-nyfed-fed-upper", "series_id": "us_fed_funds_upper", "frequency": "E",
+            "series_rows": [{"series_id": "us_fed_funds_upper", "label_zh": "美联储联邦基金利率上限",
+                             "economy": "US", "theme": "policy_rate", "frequency": "E", "measure": "level",
+                             "unit": "pct", "seasonal_adjustment": "NSA", "provider": "NYFed",
+                             "definition": "Federal Funds Target Range Upper Limit", "tenor": "",
+                             "source_series_code": "EFFR_TARGET_TO"}],
         },
         "fred_us_cpi": {
             "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=CPIAUCSL",

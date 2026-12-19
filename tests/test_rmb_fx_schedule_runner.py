@@ -153,5 +153,5 @@ def test_d11_official_fetch_targets_include_new_sources(tmp_path, monkeypatch):
     monkeypatch.setattr(mod.subprocess, "run", fake_run)
     mod._run_fetch("python3", tmp_path / "arch", "official", "2026-11")
     targets = captured["cmd"][captured["cmd"].index("--targets") + 1].split(",")
-    for name in ("cfets", "safe_conversion", "safe_crossborder", "cfets_lpr", "fred_fed_upper", "fred_us_cpi", "us10y", "cn10y"):
+    for name in ("cfets", "safe_conversion", "safe_crossborder", "cfets_lpr", "nyfed_fed_upper", "fred_us_cpi", "us10y", "cn10y"):
         assert name in targets

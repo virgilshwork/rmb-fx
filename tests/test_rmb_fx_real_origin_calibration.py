@@ -370,6 +370,12 @@ def test_d8_calib_unsupported_binary_pdf_xlsx_and_nul_bytes_blocked(tmp_path):
     _manifest(inp4, [_entry(inp4, "safe-xls-bad", "safe_crossborder", "x.xls", media="application/vnd.ms-excel", parser_format="safe_crossborder_xls", redistribution_allowed=False)])
     r4 = c.run_calibration(inp4, output_dir=tmp_path / "out_fake_xls")
     assert r4["exit_code"] != 0 and r4["artifacts"][0]["status"] != "PASS"
+    ny = b'{"refRates":[{"type":"EFFR","effectiveDate":"2026-10-30","targetRateTo":4.0}]}'
+    inp5 = _write_input(tmp_path / "in_nyfed", {"n.json": ny})
+    _manifest(inp5, [_entry(inp5, "nyfed", "macro_observation", "n.json", media="application/json", parser_format="nyfed_effr_json", series_id="us_fed_funds_upper", frequency="E", redistribution_allowed=True)])
+    r5 = c.run_calibration(inp5, output_dir=tmp_path / "out_nyfed")
+    assert r5["artifacts"][0]["status"] in ("PASS", "PASS_WITH_EXPLAINED_ROUNDING")
+
 
 
 def test_d8_calib_secret_and_private_path_in_manifest_blocked_without_echo(tmp_path):

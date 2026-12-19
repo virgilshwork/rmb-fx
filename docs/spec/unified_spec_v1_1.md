@@ -283,7 +283,7 @@
 - D7b 已完成 **Phase 1b 离线开发全部收官**：`build_report_snapshot` / `renderer.py` 可选接入 E 频阶梯与 1–2 月合并期（默认不启用时逐字节零回归；第四章 4.2 条件渲染「政策利率阶梯（E 频，按生效日）」与「1–2 月合并累计指标」并保留 `checklist["metrics"]` 精确原始值；`correction_notice` 仍不含 1–4 节数据表），`tests/test_rmb_fx_13m_replay.py` 经真实 D6a–D6c 适配器完成 2025-10..2026-10 连续 13 个月回填与五主线总验收。
 - 阶段闭环口径：**D6a–D6d（解析适配器）+ D7a–D7b（只读视图/报告层特例/13 月回填总验收）= Phase 1b 离线开发全部完成**。
 - Phase 1b 历史基线未授权：D8 真实原件实盘校准、D9 外网采集与生产落地、D10 定时调度与生产目录/镜像变更；D8/D8b-1 已按用户授权推进，D9/D10 仍须另行立项。
-- Task D8 真实原件校准已由 PR #23 合并；Task D8b-1 按用户明确授权新增白名单官网只读下载器（`scripts/rmb_fx_official_fetch.py`），仅对 `home.treasury.gov` 与 `www.chinamoney.com.cn` 执行只读 HTTP GET，产物落仓外目录；新增 US Treasury 宽表 10Y CSV 解析与 CFETS 官方历史 JSON 最小字段映射，仍不构成 D9 生产采集或 D10 定时调度授权；Task D8b-2 已扩展 `www.safe.gov.cn` 白名单并新增标准库零依赖 `.xlsx` 解析与受控校准路由；Task D8b-3 已新增 `fred.stlouisfed.org` 与 `yield.chinabond.com.cn` 白名单及 FRED/LPR 宏观解析与实盘回放，仍不构成 D9/D10 授权。 Task D9 已新增离线一键月报编排器 `scripts/rmb_fx_build_monthly_report.py`（仓外归档只读校验、批次发布、快照冻结与渲染验真；不写入生产目录/不改镜像或定时任务）；Task D9b 已补齐双边汇率、10Y 利差、政策事件与多序列日历插槽接线（仍仅仓外离线试刊，不构成 D10 授权）；Task D10 已新增幂等调度运行器、脱敏 systemd 模板与生产部署手册（仅代码与模板交付，未触碰生产目录或启用定时任务）；Task D11 已新增 SAFE 涉外收付款 .xls 与中债 10Y HTML 自动解析及调度默认目标接线（仍仅仓外试刊，不触碰生产）。
+- Task D8 真实原件校准已由 PR #23 合并；Task D8b-1 按用户明确授权新增白名单官网只读下载器（`scripts/rmb_fx_official_fetch.py`），仅对 `home.treasury.gov` 与 `www.chinamoney.com.cn` 执行只读 HTTP GET，产物落仓外目录；新增 US Treasury 宽表 10Y CSV 解析与 CFETS 官方历史 JSON 最小字段映射，仍不构成 D9 生产采集或 D10 定时调度授权；Task D8b-2 已扩展 `www.safe.gov.cn` 白名单并新增标准库零依赖 `.xlsx` 解析与受控校准路由；Task D8b-3 已新增 `fred.stlouisfed.org` 与 `yield.chinabond.com.cn` 白名单及 FRED/LPR 宏观解析与实盘回放，仍不构成 D9/D10 授权。 Task D9 已新增离线一键月报编排器 `scripts/rmb_fx_build_monthly_report.py`（仓外归档只读校验、批次发布、快照冻结与渲染验真；不写入生产目录/不改镜像或定时任务）；Task D9b 已补齐双边汇率、10Y 利差、政策事件与多序列日历插槽接线（仍仅仓外离线试刊，不构成 D10 授权）；Task D10 已新增幂等调度运行器、脱敏 systemd 模板与生产部署手册（仅代码与模板交付，未触碰生产目录或启用定时任务）；Task D11 已新增 SAFE 涉外收付款 .xls 与中债 10Y HTML 自动解析及调度默认目标接线（仍仅仓外试刊，不触碰生产）。 Task D12 已授权 markets.newyorkfed.org 只读入口并新增 NYFed EFFR JSON 解析（nyfed_fed_upper 替换调度默认目标，仍保留 fred_fed_upper 兼容）。
 
 ---
 
@@ -626,6 +626,7 @@
 | 公式与门禁 | §8 | `def parse_cfets_lpr_json` | CFETS LPR 官方历史 JSON 离线解析（1Y/5Y E 频阶梯、重复日期/空结果阻断） | `src/domains/rmb_fx/macro_adapter.py:623` |
 | 公式与门禁 | §8 | `def parse_yield_daily_archive` | 中美 10Y 国债日频收益率离线归档解析（严格三等式 `period_start == period_end == observation_date`、仅接受 `YIELD_PCT_UNIT_ALIASES` 不静默换算、不落利差列） | `src/domains/rmb_fx/macro_adapter.py:676` |
 | 公式与门禁 | §8 | `def parse_yield_calendar_archive` | 债市交易日历离线归档解析（CSV/JSON、覆盖窗校验、`require_verifiable` 占位拦截、经 `gates.check_calendar_row` 复核） | `src/domains/rmb_fx/macro_adapter.py:753` |
+| 公式与门禁 | §8 | `def parse_nyfed_effr_json` | 纽约联储 EFFR JSON 目标区间上限解析（仅 EFFR、拒绝 NaN/重复日期、经宏观测门禁复核） | `src/domains/rmb_fx/macro_adapter.py:1017` |
 | 公式与门禁 | §8 | `def parse_chinabond_yield_html` | 中债国债收益率曲线 HTML 表格 10Y 日频解析（标准库 html.parser、仅 reported、禁 % 与重复日期） | `src/domains/rmb_fx/macro_adapter.py:937` |
 | 公式与门禁 | §8 | `def publish_macro_archive_batches` | 串联 `publish_parquet_batch` 按 `core.release` → `macro.series` → `ref.trading_calendar` → `macro.observation` 顺序发布标准 Parquet 批次 | `src/domains/rmb_fx/macro_adapter.py:820` |
 | 模块路径 | §2 | `src/domains/rmb_fx/onoffshore_adapter.py` | 路透/CFETS 同刻在岸/离岸汇率纯离线归档解析、标准 Parquet 批次发布与只读同刻价差派生 | `src/domains/rmb_fx/onoffshore_adapter.py:1` |

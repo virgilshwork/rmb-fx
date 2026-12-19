@@ -1412,3 +1412,28 @@ def test_d11_chinabond_yield_html_parse_and_rejections():
     invalid = html.replace("2026-11-30", "2026-02-30")
     with _expect("ADAPTER_VALUE_INVALID"):
         ma.parse_chinabond_yield_html(_artifact(ab, invalid.encode(), media_type="text/html"), release_id="r")
+
+
+def test_d12_nyfed_effr_json_positive_and_negative():
+    ab, ma = _mod("adapter_base"), _mod("macro_adapter")
+    body = json.dumps({"refRates": [
+        {"type": "EFFR", "effectiveDate": "2026-11-30", "targetRateTo": 4.00},
+        {"type": "OBFR", "effectiveDate": "2026-11-29", "targetRateTo": 9.9},
+        {"type": "EFFR", "effectiveDate": "2026-11-28", "targetRateTo": ""},
+    ]}).encode()
+    rows = ma.parse_nyfed_effr_json(_artifact(ab, body, media_type="application/json"), release_id="r-ny")
+    assert len(rows) == 1 and rows[0].series_id == "us_fed_funds_upper" and rows[0].value == pytest.approx(4.0)
+    assert rows[0].period_start == rows[0].period_end == rows[0].observation_date and rows[0].source_locator == "json:refRates[0]"
+    cases = [
+        (b"not json", "ADAPTER_PARSE_FAILED"), (b'{"refRates": [NaN]}', "ADAPTER_PARSE_FAILED"),
+        (b'{}', "ADAPTER_PARSE_FAILED"), (b'{"refRates": []}', "ADAPTER_PARSE_FAILED"),
+        (b'{"refRates":[{"type":"EFFR","effectiveDate":"2026-02-30","targetRateTo":4}]}', "ADAPTER_VALUE_INVALID"),
+        (b'{"refRates":[{"type":"EFFR","effectiveDate":"2026-02-28","targetRateTo":"4%"}]}', "ADAPTER_VALUE_INVALID"),
+        (b'{"refRates":[{"type":"EFFR","effectiveDate":"2026-02-28","targetRateTo":true}]}', "ADAPTER_VALUE_INVALID"),
+        (b'{"refRates":[{"type":"EFFR","effectiveDate":"2026-02-28","targetRateTo":4},{"type":"EFFR","effectiveDate":"2026-02-28","targetRateTo":4}]}', "ADAPTER_DUPLICATE_RECORD"),
+    ]
+    for raw, code in cases:
+        with _expect(code):
+            ma.parse_nyfed_effr_json(_artifact(ab, raw, media_type="application/json"), release_id="r")
+    with _expect("ADAPTER_FORMAT_UNSUPPORTED"):
+        ma.parse_nyfed_effr_json(_artifact(ab, body, media_type="text/csv"), release_id="r")
