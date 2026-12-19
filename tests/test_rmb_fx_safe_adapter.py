@@ -1055,3 +1055,26 @@ def test_d11_safe_crossborder_xls_media_magic_gates():
         sa.parse_safe_crossborder_xls(_artifact(ab, b"\xd0\xcf\x11\xe0", media_type="text/csv"), release_id="r")
     with _expect("ADAPTER_PARSE_FAILED"):
         sa.parse_safe_crossborder_xls(_artifact(ab, b"\xd0\xcf\x11\xe0" + b"\x00" * 100, media_type="application/vnd.ms-excel"), release_id="r")
+
+
+def test_d11_safe_crossborder_xls_positive_and_negative(monkeypatch):
+    import sys, types, datetime
+    class Sheet:
+        name = "以人民币计值（月度）"; nrows = 6; ncols = 2
+        def cell_value(self, r, c): return [[ "银行代客涉外收付款", "" ],["单位：亿元人民币", ""],["项目", 46000.0],["一、收入", 100.0],["二、支出", 80.0],["1.货物贸易收入", 60.0]][r][c]
+        def cell_type(self, r, c): return 3 if (r == 2 and c == 1) else 2
+    class Book:
+        datemode = 0
+        def sheets(self): return [Sheet()]
+    mod = types.SimpleNamespace(XL_CELL_DATE=3, XL_CELL_NUMBER=2,
+        xldate_as_datetime=lambda v, d: datetime.datetime(2026, 11, 1),
+        open_workbook=lambda **kw: Book())
+    monkeypatch.setitem(sys.modules, "xlrd", mod)
+    ab, sa = _mod("adapter_base"), _mod("safe_adapter")
+    rows = sa.parse_safe_crossborder_xls(_artifact(ab, b"\xd0\xcf\x11\xe0" + b"x" * 20, media_type="application/vnd.ms-excel"), release_id="r")
+    assert len(rows) == 1 and rows[0].period_month == datetime.date(2026, 11, 1)
+    assert rows[0].scope == "customer" and rows[0].item == "total" and rows[0].currency == "CNY"
+    assert rows[0].income_mn == pytest.approx(10000.0) and rows[0].source_locator == "xls:以人民币计值（月度）:row=4"
+    Sheet.cell_value = lambda self, r, c: -1.0 if (r == 3 and c == 1) else ([[ "银行代客涉外收付款", "" ],["单位：亿元人民币", ""],["项目", 46000.0],["一、收入", 100.0],["二、支出", 80.0],["1.货物贸易收入", 60.0]][r][c])
+    with _expect("ADAPTER_VALUE_INVALID"):
+        sa.parse_safe_crossborder_xls(_artifact(ab, b"\xd0\xcf\x11\xe0" + b"x" * 20, media_type="application/vnd.ms-excel"), release_id="r")

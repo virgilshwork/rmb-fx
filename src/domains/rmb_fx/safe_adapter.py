@@ -1198,55 +1198,52 @@ def parse_safe_crossborder_xls(
         if default_original_unit is not None:
             _unit_traces(default_original_unit, currency)
         customer_default = any("银行代客" in str(sh.cell_value(r, c) or "")
-                               for r in range(header_row + 1) for c in range(sh.ncols))
-        labels: list[tuple[int, str]] = []
+                               for r in range(sh.nrows) for c in range(sh.ncols))
+        top_rows: dict[str, tuple[int, str]] = {}
         for r in range(header_row + 1, sh.nrows):
             label = _xlsx_label(sh.cell_value(r, 0))
-            if ("收入" in label and "支出" not in label) or ("支出" in label and "收入" not in label):
-                labels.append((r, label))
-        incomes = [(r, l) for r, l in labels if "收入" in l]
-        expenses = [(r, l) for r, l in labels if "支出" in l]
-        used: set[int] = set()
-        for irow, ilabel in incomes:
-            if irow in used:
-                continue
+            base = re.sub(r"^[一二三四五六七八九十]+、", "", label).strip()
+            if base in ("收入", "收入合计", "总收入") and "income" not in top_rows:
+                top_rows["income"] = (r, label)
+            elif base in ("支出", "支出合计", "总支出") and "expense" not in top_rows:
+                top_rows["expense"] = (r, label)
+        if set(top_rows) == {"income", "expense"}:
+            irow, ilabel = top_rows["income"]; erow, elabel = top_rows["expense"]
             scope = "customer" if ("代客" in ilabel or "代客" in sh.name or customer_default) else ("bank_self" if "自身" in ilabel else "all")
-            for erow, elabel in expenses:
-                if erow in used:
+            for col, month in sorted(dates.items()):
+                iv = sh.cell_value(irow, col); ev = sh.cell_value(erow, col)
+                si = "" if iv is None else str(iv).strip(); se = "" if ev is None else str(ev).strip()
+                if si in ("", "-") and se in ("", "-"):
                     continue
-                if ("代客" in ilabel and "代客" not in elabel) or ("自身" in ilabel and "自身" not in elabel):
-                    continue
-                used.add(irow); used.add(erow)
-                for col, month in sorted(dates.items()):
-                    iv = sh.cell_value(irow, col); ev = sh.cell_value(erow, col)
-                    si = "" if iv is None else str(iv).strip(); se = "" if ev is None else str(ev).strip()
-                    if si in ("", "-") and se in ("", "-"):
-                        continue
-                    if si in ("", "-") or se in ("", "-"):
-                        raise AdapterError(CODE_ADAPTER_VALUE_INVALID, f"XLS 收支列缺失 row={irow}/{erow} col={col}")
-                    income = _safe_amount_cell(iv, original_unit=unit_clean, currency=currency)
-                    expenditure = _safe_amount_cell(ev, original_unit=unit_clean, currency=currency)
-                    key = (month, "total", scope, currency)
-                    if key in seen:
-                        raise AdapterError(CODE_ADAPTER_DUPLICATE_RECORD, f"XLS 重复逻辑键: {key}")
-                    seen.add(key)
-                    row = SafeCrossborderMonthly(
-                        period_month=month, item="total", currency=currency, scope=scope,
-                        release_id=release_id, income_mn=income, expenditure_mn=expenditure,
-                        status=ObservationStatus.REPORTED,
-                        source_locator=f"xls:{sh.name}:row={irow}",
-                        original_unit=unit_clean, conversion_basis=basis,
-                    )
-                    try:
-                        check_safe_crossborder_row(row)
-                    except GateError as exc:
-                        raise AdapterError(CODE_ADAPTER_VALUE_INVALID, f"{exc.code}: {exc.message}") from exc
-                    rows.append(row)
-                break
+                if si in ("", "-") or se in ("", "-"):
+                    raise AdapterError(CODE_ADAPTER_VALUE_INVALID, f"XLS 收支列缺失 row={irow + 1}/{erow + 1} col={col}")
+                income = _safe_amount_cell(iv, original_unit=unit_clean, currency=currency)
+                expenditure = _safe_amount_cell(ev, original_unit=unit_clean, currency=currency)
+                key = (month, "total", scope, currency)
+                if key in seen:
+                    raise AdapterError(CODE_ADAPTER_DUPLICATE_RECORD, f"XLS 重复逻辑键: {key}")
+                seen.add(key)
+                row = SafeCrossborderMonthly(
+                    period_month=month, item="total", currency=currency, scope=scope,
+                    release_id=release_id, income_mn=income, expenditure_mn=expenditure,
+                    status=ObservationStatus.REPORTED,
+                    source_locator=f"xls:{sh.name}:row={irow + 1}",
+                    original_unit=unit_clean, conversion_basis=basis,
+                )
+                try:
+                    check_safe_crossborder_row(row)
+                except GateError as exc:
+                    raise AdapterError(CODE_ADAPTER_VALUE_INVALID, f"{exc.code}: {exc.message}") from exc
+                rows.append(row)
     if not rows:
         raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLS 无有效涉外收付款月度数据")
     rows.sort(key=lambda row: row.business_key())
     return tuple(rows)
+
+
+_XLS_MAX_BYTES = 20 * 1024 * 1024
+_XLS_MEDIA = "application/vnd.ms-excel"
+
 
 __all__ = [
     "SAFE_UNIT_FACTORS",
@@ -1254,6 +1251,7 @@ __all__ = [
     "safe_amount_to_mn",
     "parse_safe_crossborder_archive",
     "parse_safe_conversion_archive",
+    "parse_safe_crossborder_xls",
     "parse_safe_crossborder_xls",
     "parse_safe_crossborder_xlsx",
     "parse_safe_conversion_xlsx",

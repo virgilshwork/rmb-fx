@@ -960,6 +960,7 @@ def parse_chinabond_yield_html(
     seen: set[date] = set()
     for table in parser.tables:
         col_idx = None
+        date_col = 1
         header_row = None
         for ri, row in enumerate(table):
             for ci, cell in enumerate(row):
@@ -968,6 +969,8 @@ def parse_chinabond_yield_html(
                     col_idx = ci
                 if "日期" in cleaned and any("10" in re.sub(r"\s+", "", c) for c in row):
                     header_row = ri
+            if header_row is not None:
+                date_col = next((ci for ci, c in enumerate(table[header_row]) if "日期" in re.sub(r"\s+", "", c)), 1)
             if col_idx is not None and header_row is not None:
                 break
         if col_idx is None or header_row is None:
@@ -978,10 +981,13 @@ def parse_chinabond_yield_html(
                 continue
             if "中债国债收益率曲线" not in re.sub(r"\s+", "", row[0]):
                 continue
-            dtext = row[1].strip() if len(row) > 1 else ""
+            dtext = row[date_col].strip() if len(row) > date_col else ""
             if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", dtext):
                 continue
-            obs = date.fromisoformat(dtext)
+            try:
+                obs = date.fromisoformat(dtext)
+            except ValueError as exc:
+                raise AdapterError(CODE_ADAPTER_VALUE_INVALID, f"中债日期非法: {dtext!r}") from exc
             raw = row[col_idx].strip()
             if raw in ("", "-", "—"):
                 continue

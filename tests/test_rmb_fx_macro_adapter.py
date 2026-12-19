@@ -1404,3 +1404,11 @@ def test_d11_chinabond_yield_html_parse_and_rejections():
     for bad in ("<table></table>", html.replace("1.58", "1.58%")):
         with _expect("ADAPTER_PARSE_FAILED" if bad == "<table></table>" else "ADAPTER_VALUE_INVALID"):
             ma.parse_chinabond_yield_html(_artifact(ab, bad.encode(), media_type="text/html"), release_id="r")
+    with _expect("ADAPTER_FORMAT_UNSUPPORTED"):
+        ma.parse_chinabond_yield_html(_artifact(ab, html.encode(), media_type="text/csv"), release_id="r")
+    dup = "<table><tr><td>曲线名称</td><td>日期</td><td>10年</td></tr>" + "<tr><td>中债国债收益率曲线</td><td>2026-11-30</td><td>1.58</td></tr>" * 2 + "</table>"
+    with _expect("ADAPTER_DUPLICATE_RECORD"):
+        ma.parse_chinabond_yield_html(_artifact(ab, dup.encode(), media_type="text/html"), release_id="r")
+    invalid = html.replace("2026-11-30", "2026-02-30")
+    with _expect("ADAPTER_VALUE_INVALID"):
+        ma.parse_chinabond_yield_html(_artifact(ab, invalid.encode(), media_type="text/html"), release_id="r")
