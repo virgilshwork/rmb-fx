@@ -1,0 +1,9 @@
+[Unit]
+Description=Monthly flash report timer (day 2, 09:30 Asia/Shanghai)
+[Timer]
+OnCalendar=*-*-02 09:30:00 Asia/Shanghai
+Persistent=true
+RandomizedDelaySec=10m
+Unit=rmb-fx-flash.service
+[Install]
+WantedBy=timers.target
