@@ -630,8 +630,11 @@ def parse_cfets_lpr_json(
     release_id = _require_text(release_id, "release_id")
     if str(artifact.media_type).split(";", 1)[0].strip().lower() not in _JSON_MEDIA:
         raise AdapterError(CODE_ADAPTER_FORMAT_UNSUPPORTED, "CFETS LPR 解析仅支持 JSON")
+    def _reject_constant(token: str) -> Any:
+        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, f"CFETS LPR JSON 含非法数值常量: {token}")
+
     try:
-        payload = json.loads(artifact.content_bytes.decode("utf-8-sig"))
+        payload = json.loads(artifact.content_bytes.decode("utf-8-sig"), parse_constant=_reject_constant)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "CFETS LPR JSON 解析失败") from exc
     if not isinstance(payload, Mapping) or not isinstance(payload.get("records"), list):
@@ -657,7 +660,7 @@ def parse_cfets_lpr_json(
             row = MacroObservation(
                 series_id=sid, period_start=obs, period_end=obs,
                 release_id=release_id, status=ObservationStatus.REPORTED,
-                source_locator=f"json:row={idx}", value=value, observation_date=obs,
+                source_locator=f"json:records[{idx}]", value=value, observation_date=obs,
             )
             try:
                 check_macro_observation_row(row)

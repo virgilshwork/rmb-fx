@@ -243,6 +243,12 @@ def test_d8_calib_partial_families_marks_missing_groups_unverified(tmp_path):
     _manifest(bad_parser, [_entry(bad_parser, "bad-fmt", "macro_series", "macro/s.csv", parser_format="evil")])
     r_bad = c.run_calibration(bad_parser, output_dir=tmp_path / "out_bad_fmt")
     assert any(b["blocked_code"] == "CALIB_MANIFEST_INVALID" for b in r_bad["blocked_records"])
+    for tag, extra in (("missing-series", {}), ("bad-freq", {"series_id": "x_idx", "frequency": "D"})):
+        bad_fred = _write_input(tmp_path / ("in_" + tag), {"macro/o.csv": "observation_date,DFEDTARU\n2026-01-01,1\n"})
+        _manifest(bad_fred, [_entry(bad_fred, tag, "macro_observation", "macro/o.csv",
+                                    parser_format="fred_macro_csv", **extra)])
+        r_bad_fred = c.run_calibration(bad_fred, output_dir=tmp_path / ("out_" + tag))
+        assert any(b["blocked_code"] == "CALIB_MANIFEST_INVALID" for b in r_bad_fred["blocked_records"])
     by2 = {f["group"]: f for f in r2["families"]}
     assert all(by2[g]["status"] == "UNVERIFIED" for g in ("fx", "safe", "yield", "onoffshore"))
 

@@ -193,3 +193,34 @@ def test_d8b3_fetch_target_specs_d8b3_whitelist_and_macro_catalog(tmp_path):
     assert specs["cfets_lpr"]["series_rows"][0]["series_id"] == "cn_lpr_1y"
     code, res = mod.fetch_official(tmp_path / "unv", ["cfets_usd_cny", "cn10y"], 2026, now=NOW)
     assert code == 2 and {f["code"] for f in res["failed"]} == {"FETCH_UNVERIFIED_SOURCE"}
+def test_d8b3_macro_fetch_end_to_end_mock_and_replay(tmp_path):
+    mod = _fetchmod(); c = _calib()
+    def handler(request):
+        if request.url.host == "fred.stlouisfed.org":
+            q = request.url.params.get("id")
+            if q == "DFEDTARU":
+                return httpx.Response(200, headers={"Content-Type": "text/csv"}, content=b"observation_date,DFEDTARU\n2026-01-01,4.50\n2026-03-01,4.25\n")
+            if q == "CPIAUCSL":
+                return httpx.Response(200, headers={"Content-Type": "text/csv"}, content=b"observation_date,CPIAUCSL\n2026-01-01,320.0\n2026-02-01,321.0\n")
+        if request.url.host == "www.chinamoney.com.cn":
+            payload = {"records": [{"showDateCN": "2026-01-20", "1Y": "3.71", "5Y": "4.21"},
+                                   {"showDateCN": "2026-02-20", "1Y": "3.71", "5Y": "4.21"}]}
+            return httpx.Response(200, headers={"Content-Type": "application/json"}, content=json.dumps(payload).encode())
+        return httpx.Response(404)
+    archive = tmp_path / "archive"
+    code, res = mod.fetch_official(archive, ["fred_fed_upper", "fred_us_cpi", "cfets_lpr"], 2026,
+                                   transport=httpx.MockTransport(handler), now=NOW)
+    assert code == 0 and (archive / "macro" / "series_d8b3.csv").is_file()
+    manifest = json.loads((archive / "manifest.json").read_text(encoding="utf-8"))
+    assert len([a for a in manifest["artifacts"] if a["family"] == "macro_series"]) == 1
+    report = c.run_calibration(archive, output_dir=tmp_path / "out")
+    assert report["overall_status"] == "PASS", report
+    assert report["exit_code"] == 0 and report["hash_unchanged_all"] is True
+    assert report["replay"]["macro"]["status"] == "PASS"
+    assert report["replay"]["macro"]["queries_executed"] >= 2
+    assert report["replay"]["macro"]["workspace_rows"] >= 2
+    js = (tmp_path / "out" / "calibration_summary.json").read_text(encoding="utf-8")
+    md = (tmp_path / "out" / "calibration_summary.md").read_text(encoding="utf-8")
+    assert "3.71" not in js and "3.71" not in md and "4.21" not in js and "4.21" not in md
+    from tests.test_rmb_fx_spec_traceability import check_redaction
+    assert check_redaction(js) == [] and check_redaction(md) == []

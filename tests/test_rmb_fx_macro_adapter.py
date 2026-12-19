@@ -1380,3 +1380,12 @@ def test_d8b3_parse_cfets_lpr_json_and_duplicate_guard():
         ma.parse_cfets_lpr_json(_artifact(ab, dup, media_type="application/json"), release_id="cfets")
     with _expect("ADAPTER_PARSE_FAILED"):
         ma.parse_cfets_lpr_json(_artifact(ab, json.dumps({"records": []}), media_type="application/json"), release_id="cfets")
+def test_d8b3_parse_fred_and_lpr_format_guards():
+    ma = _mod("macro_adapter"); ab = _mod("adapter_base")
+    with _expect("ADAPTER_FORMAT_UNSUPPORTED"):
+        ma.parse_fred_macro_csv(_artifact(ab, '{"observation_date":"2026-01-01","DFEDTARU":"1"}', media_type="application/json"),
+                                release_id="fred", series_id="us_fed_funds_upper", frequency="E")
+    with _expect("ADAPTER_FORMAT_UNSUPPORTED"):
+        ma.parse_cfets_lpr_json(_artifact(ab, "a,b\n1,2\n", media_type="text/csv"), release_id="cfets")
+    with _expect("ADAPTER_PARSE_FAILED"):
+        ma.parse_cfets_lpr_json(_artifact(ab, '{"records":[{"showDateCN":"2026-01-20","1Y":NaN}]}', media_type="application/json"), release_id="cfets")

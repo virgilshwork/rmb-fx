@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import calendar
+import csv
 import hashlib
+import io
 import json
 import re
 import sys
@@ -357,10 +359,19 @@ def fetch_official(archive_dir: Path, targets: list[str], year: int, *,
         dest.parent.mkdir(parents=True, exist_ok=True)
         header = ["series_id", "label_zh", "economy", "theme", "frequency", "measure", "unit",
                   "seasonal_adjustment", "provider", "definition", "tenor", "source_series_code"]
-        lines = [",".join(header)]
+        unique_rows = []
+        seen_ids = set()
         for row in macro_rows:
-            lines.append(",".join(str(row.get(k, "")) for k in header))
-        body = ("\n".join(lines) + "\n").encode("utf-8")
+            sid = str(row.get("series_id", ""))
+            if sid and sid not in seen_ids:
+                seen_ids.add(sid)
+                unique_rows.append(row)
+        buf = io.StringIO(newline="")
+        writer = csv.DictWriter(buf, fieldnames=header, lineterminator="\n", extrasaction="ignore")
+        writer.writeheader()
+        for row in unique_rows:
+            writer.writerow({k: row.get(k, "") for k in header})
+        body = buf.getvalue().encode("utf-8")
         dest.write_bytes(body)
         entries.append({
             "artifact_id": f"macro-series-d8b3-{year}", "family": "macro_series", "file_name": rel,
