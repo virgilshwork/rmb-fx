@@ -1,0 +1,194 @@
+import ast
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import zipfile
+from datetime import date
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "scripts" / "rmb_fx_build_monthly_report.py"
+NOW = "2026-11-05T09:00:00+00:00"
+
+
+def _mod():
+    spec = importlib.util.spec_from_file_location("rmb_fx_build_monthly_report_t", SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _xlsx(sheets):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("xl/workbook.xml", '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>' + "".join(f'<sheet name="{n}" sheetId="{i}" r:id="rId{i}"/>' for i, (n, _) in enumerate(sheets, 1)) + "</sheets></workbook>")
+        z.writestr("xl/_rels/workbook.xml.rels", '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' + "".join(f'<Relationship Id="rId{i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{i}.xml"/>' for i, _ in enumerate(sheets, 1)) + "</Relationships>")
+        for i, (_name, rows) in enumerate(sheets, 1):
+            chunks = ['<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>']
+            for rno, row in enumerate(rows, 1):
+                chunks.append(f'<row r="{rno}">')
+                for cno, val in enumerate(row, 1):
+                    if val == "":
+                        continue
+                    col = chr(64 + cno)
+                    if isinstance(val, (int, float)):
+                        chunks.append(f'<c r="{col}{rno}"><v>{val}</v></c>')
+                    else:
+                        chunks.append(f'<c r="{col}{rno}" t="inlineStr"><is><t>{str(val)}</t></is></c>')
+                chunks.append("</row>")
+            chunks.append("</sheetData></worksheet>")
+            z.writestr(f"xl/worksheets/sheet{i}.xml", "".join(chunks))
+    return buf.getvalue()
+
+
+def _safe_xlsx():
+    s1 = (date(2026, 9, 1) - date(1899, 12, 30)).days
+    s2 = (date(2026, 10, 1) - date(1899, 12, 30)).days
+    rows = [["银行结售汇数据（以人民币计价）"], ["单位：亿元人民币"], ["项目", "", s1, s2],
+            ["一、结汇", "", 100, 200], ["(一）银行自身", "", 20, 40], ["(二）银行代客", "", 80, 160],
+            ["二、售汇", "", 90, 190], ["(一）银行自身", "", 10, 20], ["(二）银行代客", "", 80, 170]]
+    return _xlsx([("以人民币计价（月度）", rows)])
+
+
+def _archive(tmp_path, *, with_safe=True, with_macro=True):
+    d = tmp_path / "archive"; d.mkdir()
+    files = [("official-cfets-rmbidx-2026", "fx_cfets", "cfets/rmbidx_history_2026.json", "application/json",
+              "cfets_history_json", json.dumps({"records": [{"showDate": "2026-10-30", "cfetsIndexRate": 104.1},
+                                                             {"showDate": "2026-09-30", "cfetsIndexRate": 103.0}]}).encode(),
+              "https://www.chinamoney.com.cn/ags/ms/cm-u-bk-ccpr/CcprHis")]
+    if with_safe:
+        files.append(("official-safe-conversion-2026", "safe_conversion", "safe/bank_fx_settlement_conversion_2026.xlsx",
+                      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "safe_conversion_xlsx",
+                      _safe_xlsx(), "https://www.safe.gov.cn/safe/file/file/20261215/x.xlsx"))
+    if with_macro:
+        files.append(("official-fred-us-cpi-2026", "macro_observation", "macro/fred_cpiaucsl_2026.csv", "text/csv",
+                      "fred_macro_csv", b"observation_date,CPIAUCSL\n2026-09-01,319.0\n2026-10-01,320.0\n",
+                      "https://fred.stlouisfed.org/graph/fredgraph.csv?id=CPIAUCSL"))
+        files.append(("official-cfets-lpr-2026", "macro_observation", "macro/cfets_lpr_2026.json", "application/json",
+                      "cfets_lpr_json", json.dumps({"records": [{"showDateCN": "2026-09-20", "1Y": "3.0", "5Y": "3.5"},
+                                                                 {"showDateCN": "2026-10-20", "1Y": "3.0", "5Y": "3.5"}]}).encode(),
+                      "https://www.chinamoney.com.cn/ags/ms/cm-u-bk-currency/LprHis"))
+        files.append(("macro-series-d8b3-2026", "macro_series", "macro/series_d8b3.csv", "text/csv", None,
+                      ("series_id,label_zh,economy,theme,frequency,measure,unit,seasonal_adjustment,provider,definition,tenor,source_series_code\n"
+                       "us_cpi_index,美国CPI指数,US,price,M,level,index_pt,SA,FRED,CPI,,CPIAUCSL\n"
+                       "cn_lpr_1y,中国1年期LPR,CN,policy_rate,E,level,pct,NSA,CFETS,LPR 1Y,1Y,LPR1Y\n"
+                       "cn_lpr_5y,中国5年期LPR,CN,policy_rate,E,level,pct,NSA,CFETS,LPR 5Y,5Y,LPR5Y\n").encode(),
+                      "https://fred.stlouisfed.org/"))
+    arts = []
+    for aid, fam, rel, media, fmt, body, url in files:
+        p = d / rel; p.parent.mkdir(parents=True, exist_ok=True); p.write_bytes(body)
+        meta = {"artifact_id": aid, "family": fam, "file_name": rel, "media_type": media,
+                "byte_size": len(body), "raw_sha256": hashlib.sha256(body).hexdigest(),
+                "source_url": url, "source_vintage": aid, "source_timezone": "UTC",
+                "availability_basis": "first_seen", "first_seen_at": NOW, "fetched_at": NOW,
+                "period_start": "2026-09-01", "period_end": "2026-10-31", "redistribution_allowed": False}
+        if fmt:
+            meta["parser_format"] = fmt
+        if fam == "macro_observation" and fmt == "fred_macro_csv":
+            meta.update({"series_id": "us_cpi_index", "frequency": "M"})
+        arts.append(meta)
+    (d / "manifest.json").write_text(json.dumps({"schema_version": "d8-manifest-v1", "artifacts": arts}), encoding="utf-8")
+    return d
+
+
+def _run(mod, archive, out, kind="official", extra=()):
+    return mod.main(["--archive-dir", str(archive), "--out-dir", str(out), "--report-month", "2026-10", "--report-kind", kind, *extra])
+
+
+def test_d9_pipeline_static_ast_no_network_no_select_as_of():
+    tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
+    forbidden = {"httpx", "urllib", "urllib.request", "http.client", "socket", "requests", "aiohttp"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            assert all(alias.name not in forbidden and alias.name.split(".")[0] not in forbidden for alias in node.names)
+        if isinstance(node, ast.ImportFrom) and node.module:
+            assert node.module not in forbidden and node.module.split(".")[0] not in forbidden
+        if isinstance(node, ast.Attribute):
+            assert node.attr != "select_as_of"
+
+
+def test_d9_output_dir_guard_refuses_unsafe_paths(tmp_path):
+    mod = _mod(); archive = _archive(tmp_path)
+    for bad in (ROOT, archive, archive / "out", Path("/data/canonical"), Path("/data/raw")):
+        assert _run(mod, archive, bad, "flash", ["--allow-derived-calendar-for-trial"]) == 2
+
+
+def test_d9_calendar_missing_fail_closed(tmp_path):
+    mod = _mod(); archive = _archive(tmp_path, with_safe=False, with_macro=False); out = tmp_path / "out"
+    assert _run(mod, archive, out, "flash") == 2
+    summary = json.loads((out / "build_summary.json").read_text(encoding="utf-8"))
+    assert summary["blockers"] == [{"code": "BUILD_FX_CALENDAR_MISSING"}]
+    assert not (out / "rendered").exists()
+
+
+def test_d9_flash_end_to_end_ready_and_verified(tmp_path):
+    mod = _mod(); archive = _archive(tmp_path, with_safe=False, with_macro=False); out = tmp_path / "out"
+    assert _run(mod, archive, out, "flash", ["--allow-derived-calendar-for-trial"]) == 0
+    summary = json.loads((out / "build_summary.json").read_text(encoding="utf-8"))
+    assert summary["snapshot_status"] == "ready" and summary["status"] == "PASS"
+    assert summary["verified_inputs_ok"] is True and summary["verified_render_ok"] is True
+    assert summary["exit_code"] == 0 and (out / "rendered" / "report.render" / "flash" / "2026-10" / "v1" / "report.md").is_file()
+
+
+def test_d9_official_end_to_end_macro_safe_and_synthetic_disclosure(tmp_path):
+    mod = _mod(); archive = _archive(tmp_path); out = tmp_path / "out"
+    assert _run(mod, archive, out, "official", ["--allow-derived-calendar-for-trial"]) == 0
+    summary = json.loads((out / "build_summary.json").read_text(encoding="utf-8"))
+    assert summary["snapshot_status"] == "ready" and summary["verified_inputs_ok"] is True and summary["verified_render_ok"] is True
+    assert "YIELD_STORE_OMITTED" in summary["advisories"]
+    report = (out / "rendered" / "report.render" / "official" / "2026-10" / "v1" / "report.md").read_text(encoding="utf-8")
+    assert "银行代客结售汇" in report and "政策利率阶梯" in report and "us_cpi_index" in report
+    assert "YIELD_STORE_OMITTED" in report or "利差" in report
+    assert "synthetic_fixture" in report and "本期无可核验来源条目" in report
+
+
+def test_d9_official_missing_safe_blocked_no_render(tmp_path):
+    mod = _mod(); archive = _archive(tmp_path, with_safe=False); out = tmp_path / "out"
+    assert _run(mod, archive, out, "official", ["--allow-derived-calendar-for-trial"]) == 2
+    summary = json.loads((out / "build_summary.json").read_text(encoding="utf-8"))
+    assert summary["exit_code"] == 2 and summary["blockers"][0]["code"] == "BUILD_SAFE_MISSING"
+    assert not (out / "rendered").exists()
+
+
+def test_d9_summary_redaction_and_no_raw_exception_leak(tmp_path):
+    mod = _mod(); archive = _archive(tmp_path, with_safe=True)
+    report = archive / "manifest.json"; data = json.loads(report.read_text(encoding="utf-8"))
+    data["artifacts"][0]["raw_sha256"] = "0" * 64; report.write_text(json.dumps(data), encoding="utf-8")
+    out = tmp_path / "out"
+    assert _run(mod, archive, out, "flash", ["--allow-derived-calendar-for-trial"]) == 2
+    from tests.test_rmb_fx_spec_traceability import check_redaction
+    text = (out / "build_summary.json").read_text(encoding="utf-8")
+    assert check_redaction(text) == [] and "Traceback" not in text and str(archive) not in text
+
+
+def test_d9_provided_calendar_verifiable_source_and_hashes(tmp_path):
+    import hashlib as _h
+    mod = _mod(); archive = _archive(tmp_path, with_safe=False, with_macro=False)
+    mp = archive / "manifest.json"; data = json.loads(mp.read_text(encoding="utf-8"))
+    data["artifacts"][0].update({"availability_basis": "verified_timestamp", "published_at": NOW})
+    mp.write_text(json.dumps(data), encoding="utf-8")
+    cal = tmp_path / "cal.csv"
+    cal.write_text("calendar_version,series_id,calendar_date,expected_value,basis,coverage_start,coverage_end\n"
+                   "cal-cfets-2026,cfets.rmb_index,2026-09-30,true,CFETS official trading calendar 2026,2026-09-01,2026-10-31\n"
+                   "cal-cfets-2026,cfets.rmb_index,2026-10-30,true,CFETS official trading calendar 2026,2026-09-01,2026-10-31\n",
+                   encoding="utf-8")
+    out = tmp_path / "out"
+    assert _run(mod, archive, out, "flash", ["--fx-calendar", str(cal)]) == 0
+    summary = json.loads((out / "build_summary.json").read_text(encoding="utf-8"))
+    assert summary["fx_calendar_mode"] == "provided" and summary["exit_code"] == 0
+    assert len(summary["markdown_sha256"]) == 64 and len(summary["checklist_sha256"]) == 64
+    raw = (out / "rendered" / "report.render" / "flash" / "2026-10" / "v1" / "report.md").read_text(encoding="utf-8")
+    assert "verifiable_source" in raw and "本期无可核验来源条目" not in raw
+    assert _h.sha256(raw.encode()).hexdigest() == summary["markdown_sha256"]
+
+
+def test_d9_manifest_symlink_escape_rejected(tmp_path):
+    mod = _mod(); archive = _archive(tmp_path, with_safe=False, with_macro=False)
+    outside = tmp_path / "outside.json"; outside.write_text((archive / "manifest.json").read_text(encoding="utf-8"), encoding="utf-8")
+    os.unlink(archive / "manifest.json"); os.symlink(outside, archive / "manifest.json")
+    out = tmp_path / "out"
+    assert _run(mod, archive, out, "flash", ["--allow-derived-calendar-for-trial"]) == 2
+    summary = json.loads((out / "build_summary.json").read_text(encoding="utf-8"))
+    assert summary["blockers"] == [{"code": "ARCHIVE_PATH_UNSAFE"}]
