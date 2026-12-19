@@ -18,7 +18,7 @@ from src.domains.rmb_fx.adapter_base import AdapterError, RawArtifact, build_rel
 from src.domains.rmb_fx.contracts import AvailabilityBasis, MacroSeries, Release, TradingCalendarEntry
 from src.domains.rmb_fx.fx_monthly import RULES
 from src.domains.rmb_fx.gates import GateError
-from src.domains.rmb_fx.yield_spread import YieldSpreadStore
+from src.domains.rmb_fx.yield_spread import YieldSpreadStore, CN10Y_CALENDAR_VERSION, US10Y_CALENDAR_VERSION
 REPO = Path(__file__).resolve().parents[1]
 CODE_CAL_MISSING = "BUILD_FX_CALENDAR_MISSING"
 CODE_SAFE_MISSING = "BUILD_SAFE_MISSING"
@@ -193,7 +193,7 @@ def _build(args) -> int:
                "report_kind": args.report_kind, "report_version": args.report_version, "rules_version": args.rules_version,
                "as_of": as_of.isoformat(), "snapshot_status": "blocked", "exit_code": 2, "verified_inputs_ok": False,
                "verified_render_ok": False, "fx_calendar_mode": "provided" if (args.fx_calendar or any(a.get("family") == "fx_calendar" for a in by_id.values())) else "derived_trial",
-               "yield_mode": "omitted", "policy_events_sha256": None, "policy_events_count": 0,
+               "yield_mode": "omitted", "yield_calendar_mode": None, "policy_events_sha256": None, "policy_events_count": 0,
                "advisories": [], "blockers": []}
     batch_dirs: list[Path] = []
     fx_store = safe_store = macro_store = yield_store = None
@@ -256,6 +256,8 @@ def _build(args) -> int:
                 try:
                     rows = (sa.parse_safe_crossborder_xlsx(art, release_id=rel.release_id)
                             if meta.get("parser_format") == "safe_crossborder_xlsx"
+                            else sa.parse_safe_crossborder_xls(art, release_id=rel.release_id)
+                            if meta.get("parser_format") == "safe_crossborder_xls"
                             else sa.parse_safe_crossborder_archive(art, release_id=rel.release_id))
                 except AdapterError as exc: raise BuildError(exc.code) from exc
                 cross_rows.extend(rows)
@@ -314,6 +316,8 @@ def _build(args) -> int:
             try:
                 rows = (ma.parse_us_treasury_yield_curve_csv(art, release_id=rel.release_id)
                         if meta.get("parser_format") == "us_treasury_wide_csv"
+                        else ma.parse_chinabond_yield_html(art, release_id=rel.release_id)
+                        if meta.get("parser_format") == "chinabond_yield_html"
                         else ma.parse_yield_daily_archive(art, release_id=rel.release_id))
             except AdapterError as exc: raise BuildError(exc.code) from exc
             y_rows.extend(rows)
@@ -325,6 +329,18 @@ def _build(args) -> int:
             if y_cal_meta is not None and {"yield.cn_10y", "yield.us_10y"} <= y_ids:
                 try: y_cal = ma.parse_yield_calendar_archive(y_cal_meta["_artifact"], require_verifiable=True)
                 except AdapterError as exc: raise BuildError(exc.code) from exc
+        if y_cal is not None:
+            summary["yield_calendar_mode"] = "provided"
+        elif {"yield.cn_10y", "yield.us_10y"} <= y_ids and args.allow_derived_calendar_for_trial:
+            start = base_month.replace(day=1)
+            end = (report_month.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
+            entries = []
+            for sid, ver in (("yield.cn_10y", CN10Y_CALENDAR_VERSION), ("yield.us_10y", US10Y_CALENDAR_VERSION)):
+                days = sorted({r.observation_date for r in y_rows if r.series_id == sid and r.observation_date and start <= r.observation_date <= end})
+                entries.extend(TradingCalendarEntry(calendar_version=ver, series_id=sid, calendar_date=d,
+                               expected_value=True, basis=_BASIS_TRIAL, coverage_start=start, coverage_end=end) for d in days)
+            if entries:
+                y_cal = tuple(entries); summary["yield_calendar_mode"] = "derived_trial"
         if {"yield.cn_10y", "yield.us_10y"} <= y_ids and y_cal:
             yield_pub = ma.publish_macro_archive_batches(
                 out / "batches" / "yield", batch_prefix="d9-yield", releases=y_releases,

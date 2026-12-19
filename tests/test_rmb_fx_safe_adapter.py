@@ -1044,3 +1044,14 @@ def test_d8b2_crossborder_xlsx_chinese_ordinal_pairing():
     art = _artifact(ab, _make_xlsx([("以人民币计价（月度）", rows)]), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
     parsed = fa.parse_safe_crossborder_xlsx(art, release_id="r")
     assert len(parsed) == 1 and parsed[0].income_mn == 2500000.0 and parsed[0].expenditure_mn == 2050000.0
+
+
+def test_d11_safe_crossborder_xls_media_magic_gates():
+    ab = _mod("adapter_base")
+    sa = _mod("safe_adapter")
+    with _expect("ADAPTER_FORMAT_UNSUPPORTED"):
+        sa.parse_safe_crossborder_xls(_artifact(ab, b"PK\x03\x04", media_type="application/vnd.ms-excel"), release_id="r")
+    with _expect("ADAPTER_FORMAT_UNSUPPORTED"):
+        sa.parse_safe_crossborder_xls(_artifact(ab, b"\xd0\xcf\x11\xe0", media_type="text/csv"), release_id="r")
+    with _expect("ADAPTER_PARSE_FAILED"):
+        sa.parse_safe_crossborder_xls(_artifact(ab, b"\xd0\xcf\x11\xe0" + b"\x00" * 100, media_type="application/vnd.ms-excel"), release_id="r")

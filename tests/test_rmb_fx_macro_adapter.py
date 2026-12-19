@@ -1389,3 +1389,18 @@ def test_d8b3_parse_fred_and_lpr_format_guards():
         ma.parse_cfets_lpr_json(_artifact(ab, "a,b\n1,2\n", media_type="text/csv"), release_id="cfets")
     with _expect("ADAPTER_PARSE_FAILED"):
         ma.parse_cfets_lpr_json(_artifact(ab, '{"records":[{"showDateCN":"2026-01-20","1Y":NaN}]}', media_type="application/json"), release_id="cfets")
+
+
+def test_d11_chinabond_yield_html_parse_and_rejections():
+    ab = _mod("adapter_base")
+    ma = _mod("macro_adapter")
+    html = ("<html><table><tr><td>曲线名称</td><td>日期</td><td>10年</td></tr>"
+            "<tr><td>中债国债收益率曲线</td><td>2026-11-30</td><td>1.58</td></tr>"
+            "<tr><td>中债国债收益率曲线</td><td>2026-11-29</td><td></td></tr>"
+            "<tr><td>其他曲线</td><td>2026-11-28</td><td>9.9</td></tr></table></html>")
+    art = _artifact(ab, html.encode(), media_type="text/html")
+    rows = ma.parse_chinabond_yield_html(art, release_id="r-cb")
+    assert len(rows) == 1 and rows[0].series_id == "yield.cn_10y" and rows[0].value == pytest.approx(1.58)
+    for bad in ("<table></table>", html.replace("1.58", "1.58%")):
+        with _expect("ADAPTER_PARSE_FAILED" if bad == "<table></table>" else "ADAPTER_VALUE_INVALID"):
+            ma.parse_chinabond_yield_html(_artifact(ab, bad.encode(), media_type="text/html"), release_id="r")
