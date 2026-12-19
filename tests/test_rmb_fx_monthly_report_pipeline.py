@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import zipfile
 from datetime import date
 from pathlib import Path
@@ -160,3 +161,34 @@ def test_d9_summary_redaction_and_no_raw_exception_leak(tmp_path):
     from tests.test_rmb_fx_spec_traceability import check_redaction
     text = (out / "build_summary.json").read_text(encoding="utf-8")
     assert check_redaction(text) == [] and "Traceback" not in text and str(archive) not in text
+
+
+def test_d9_provided_calendar_verifiable_source_and_hashes(tmp_path):
+    import hashlib as _h
+    mod = _mod(); archive = _archive(tmp_path, with_safe=False, with_macro=False)
+    mp = archive / "manifest.json"; data = json.loads(mp.read_text(encoding="utf-8"))
+    data["artifacts"][0].update({"availability_basis": "verified_timestamp", "published_at": NOW})
+    mp.write_text(json.dumps(data), encoding="utf-8")
+    cal = tmp_path / "cal.csv"
+    cal.write_text("calendar_version,series_id,calendar_date,expected_value,basis,coverage_start,coverage_end\n"
+                   "cal-cfets-2026,cfets.rmb_index,2026-09-30,true,CFETS official trading calendar 2026,2026-09-01,2026-10-31\n"
+                   "cal-cfets-2026,cfets.rmb_index,2026-10-30,true,CFETS official trading calendar 2026,2026-09-01,2026-10-31\n",
+                   encoding="utf-8")
+    out = tmp_path / "out"
+    assert _run(mod, archive, out, "flash", ["--fx-calendar", str(cal)]) == 0
+    summary = json.loads((out / "build_summary.json").read_text(encoding="utf-8"))
+    assert summary["fx_calendar_mode"] == "provided" and summary["exit_code"] == 0
+    assert len(summary["markdown_sha256"]) == 64 and len(summary["checklist_sha256"]) == 64
+    raw = (out / "rendered" / "report.render" / "flash" / "2026-10" / "v1" / "report.md").read_text(encoding="utf-8")
+    assert "verifiable_source" in raw and "本期无可核验来源条目" not in raw
+    assert _h.sha256(raw.encode()).hexdigest() == summary["markdown_sha256"]
+
+
+def test_d9_manifest_symlink_escape_rejected(tmp_path):
+    mod = _mod(); archive = _archive(tmp_path, with_safe=False, with_macro=False)
+    outside = tmp_path / "outside.json"; outside.write_text((archive / "manifest.json").read_text(encoding="utf-8"), encoding="utf-8")
+    os.unlink(archive / "manifest.json"); os.symlink(outside, archive / "manifest.json")
+    out = tmp_path / "out"
+    assert _run(mod, archive, out, "flash", ["--allow-derived-calendar-for-trial"]) == 2
+    summary = json.loads((out / "build_summary.json").read_text(encoding="utf-8"))
+    assert summary["blockers"] == [{"code": "ARCHIVE_PATH_UNSAFE"}]

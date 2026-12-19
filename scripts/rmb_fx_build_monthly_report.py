@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """D9 离线月报出刊编排器：校验仓外归档 -> 发布批次 -> 冻结快照 -> 渲染验真。"""
 from __future__ import annotations
-
 import argparse
 import hashlib
 import json
@@ -9,22 +8,36 @@ import re
 import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
-
 from src.domains.rmb_fx import fx_adapter as fa
 from src.domains.rmb_fx import macro_adapter as ma
 from src.domains.rmb_fx import renderer as rr
 from src.domains.rmb_fx import report_snapshot as rs
 from src.domains.rmb_fx import safe_adapter as sa
-from src.domains.rmb_fx.adapter_base import AdapterError, RawArtifact
-from src.domains.rmb_fx.contracts import (
-    AvailabilityBasis, MacroSeries, Release, TradingCalendarEntry,
-)
-
+from src.domains.rmb_fx.adapter_base import AdapterError, RawArtifact, build_release_from_artifact
+from src.domains.rmb_fx.contracts import AvailabilityBasis, MacroSeries, Release, TradingCalendarEntry
+from src.domains.rmb_fx.fx_monthly import RULES
+from src.domains.rmb_fx.gates import GateError
 REPO = Path(__file__).resolve().parents[1]
 CODE_CAL_MISSING = "BUILD_FX_CALENDAR_MISSING"
 CODE_SAFE_MISSING = "BUILD_SAFE_MISSING"
 _BASIS_TRIAL = "derived-trial-placeholder-fixture (non-official)"
-_PRIVATE = re.compile(r"(?:/home/|/Users/|192\.168\.\d+\.\d+|\b10\.\d+\.\d+\.\d+\b|Bearer\s+[A-Za-z0-9._-]+)", re.I)
+_SENSITIVE_PATTERNS = (
+    ("private_ip", re.compile(r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b")),
+    ("private_path", re.compile("(?:^|(?<=[\\s`'\"(\\[,=]))/" + "(?:ho" + "me|Users|ro" + "ot|sr" + "v)/")),
+    ("email", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+")),
+    ("token", re.compile("ghp" + "_[A-Za-z0-9]{20,}|github_pat" + "_[A-Za-z0-9_]{20,}|sk" + "-[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16}")),
+    ("legacy_path", re.compile("finance-" + "data/domains/rmb_fx/")),
+)
+
+def scan_sensitive_text(text: str) -> list[str]:
+    if not isinstance(text, str): return []
+    hits: list[str] = []
+    for kind, rx in _SENSITIVE_PATTERNS:
+        if any(not (kind == "email" and m.group(0).endswith("@local")) for m in rx.finditer(text)):
+            hits.append(kind)
+    if re.search(r"(?i)authorization\s*:\s*bearer\b", text): hits.append("bearer")
+    if "PRIVATE KEY" in text: hits.append("private_key")
+    return sorted(set(hits))
 class BuildError(Exception):
     def __init__(self, code: str):
         self.code = code
@@ -32,35 +45,31 @@ class BuildError(Exception):
 
 def _sha(data: bytes) -> str: return hashlib.sha256(data).hexdigest()
 def _parse_dt(raw: str, label: str) -> datetime:
-    if not isinstance(raw, str) or not raw.strip():
-        raise BuildError(f"{label}_INVALID")
     try:
-        value = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        value = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
     except ValueError as exc:
         raise BuildError(f"{label}_INVALID") from exc
-    if value.tzinfo is None or value.tzinfo.utcoffset(value) is None:
+    if not isinstance(raw, str) or not raw.strip() or value.tzinfo is None or value.tzinfo.utcoffset(value) is None:
         raise BuildError(f"{label}_INVALID")
     return value
 def _month_date(raw: str) -> date:
     if not isinstance(raw, str) or not re.fullmatch(r"\d{4}-\d{2}", raw):
         raise BuildError("REPORT_MONTH_INVALID")
-    try:
-        return date(int(raw[:4]), int(raw[5:]), 1)
-    except ValueError as exc:
-        raise BuildError("REPORT_MONTH_INVALID") from exc
+    try: return date(int(raw[:4]), int(raw[5:]), 1)
+    except ValueError as exc: raise BuildError("REPORT_MONTH_INVALID") from exc
 def _check_out_dir(out: Path, archive: Path) -> None:
-    out = out.resolve()
-    archive = archive.resolve()
-    bad = (REPO.resolve(), archive, Path("/data/canonical"), Path("/data/raw"))
-    for root in bad:
-        if out == root or out.is_relative_to(root) or root.is_relative_to(out):
-            raise BuildError("BUILD_OUT_DIR_FORBIDDEN")
+    out, archive = out.resolve(), archive.resolve()
+    for root in (REPO.resolve(), archive, Path("/data/canonical"), Path("/data/raw")):
+        if out == root or out.is_relative_to(root) or root.is_relative_to(out): raise BuildError("BUILD_OUT_DIR_FORBIDDEN")
 
 def _load_archive(archive: Path) -> tuple[list[RawArtifact], list[Release], dict[str, dict]]:
     if not archive.is_dir():
         raise BuildError("ARCHIVE_DIR_MISSING")
+    mp = archive / "manifest.json"
+    if mp.is_symlink() and not mp.resolve().is_relative_to(archive.resolve()):
+        raise BuildError("ARCHIVE_PATH_UNSAFE")
     try:
-        manifest = json.loads((archive / "manifest.json").read_text(encoding="utf-8"))
+        manifest = json.loads(mp.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise BuildError("ARCHIVE_MANIFEST_INVALID") from exc
     if manifest.get("schema_version") != "d8-manifest-v1" or not isinstance(manifest.get("artifacts"), list):
@@ -80,8 +89,7 @@ def _load_archive(archive: Path) -> tuple[list[RawArtifact], list[Release], dict
         target = archive / pp
         try:
             resolved = target.resolve()
-        except OSError as exc:
-            raise BuildError("ARCHIVE_ARTIFACT_MISSING") from exc
+        except OSError as exc: raise BuildError("ARCHIVE_ARTIFACT_MISSING") from exc
         if not resolved.is_relative_to(archive.resolve()) or target.is_symlink() or not resolved.is_file():
             raise BuildError("ARCHIVE_PATH_UNSAFE")
         body = resolved.read_bytes()
@@ -96,18 +104,21 @@ def _load_archive(archive: Path) -> tuple[list[RawArtifact], list[Release], dict
         basis_raw = raw.get("availability_basis", "first_seen")
         try:
             basis = AvailabilityBasis(basis_raw)
-        except ValueError as exc:
-            raise BuildError("ARCHIVE_RELEASE_INVALID") from exc
-        avail = _parse_dt(raw.get("available_at") or raw.get("first_seen_at") or raw.get("fetched_at"), "AVAILABLE_AT")
+        except ValueError as exc: raise BuildError("ARCHIVE_RELEASE_INVALID") from exc
         fetched = _parse_dt(raw.get("fetched_at") or raw.get("first_seen_at"), "FETCHED_AT")
         first = _parse_dt(raw["first_seen_at"], "FIRST_SEEN_AT") if raw.get("first_seen_at") else None
-        rel_obj = Release(
-            release_id=f"rel-{aid}", source_url=str(raw.get("source_url") or "https://official.example/"),
-            source_vintage=str(raw.get("source_vintage") or "official archive"),
-            source_timezone=str(raw.get("source_timezone") or "UTC"), availability_basis=basis,
-            available_at=avail, fetched_at=fetched, raw_uri=uri, raw_sha256=_sha(body),
-            first_seen_at=first,
-        )
+        pub_at = _parse_dt(raw["published_at"], "PUBLISHED_AT") if raw.get("published_at") else None
+        pub_date = None
+        if raw.get("published_date"):
+            try:
+                pub_date = date.fromisoformat(str(raw["published_date"]))
+            except ValueError as exc: raise BuildError("ARCHIVE_RELEASE_INVALID") from exc
+        try:
+            rel_obj = build_release_from_artifact(
+                artifacts[-1], release_id=f"rel-{aid}", source_url=str(raw.get("source_url") or "https://public.invalid/official/"),
+                source_vintage=str(raw.get("source_vintage") or "official archive"), source_timezone=str(raw.get("source_timezone") or "UTC"),
+                availability_basis=basis, fetched_at=fetched, published_at=pub_at, published_date=pub_date, first_seen_at=first)
+        except (AdapterError, GateError) as exc: raise BuildError("ARCHIVE_RELEASE_INVALID") from exc
         raw["_artifact"] = artifacts[-1]; raw["_release"] = rel_obj
         art_by_id[aid] = raw; releases.append(rel_obj)
     if not artifacts:
@@ -122,11 +133,10 @@ def _calendar_from_file(path: Path) -> tuple[TradingCalendarEntry, ...]:
                       byte_size=len(body), content_bytes=body, media_type=media)
     try:
         return fa.parse_trading_calendar_archive(art, require_verifiable=True, allowed_series=("cfets.rmb_index",))
-    except AdapterError as exc:
-        raise BuildError(exc.code) from exc
+    except AdapterError as exc: raise BuildError(exc.code) from exc
 
 def _derive_calendar(rows: tuple, report_month: date, base_month: date) -> tuple[TradingCalendarEntry, ...]:
-    cal_ver = f"cal-cfets-{report_month.year}"
+    cal_ver = RULES["cfets.rmb_index"].calendar_version
     start = base_month.replace(day=1)
     end = (report_month.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
     days = sorted({r.observed_date for r in rows if r.observed_date})
@@ -145,7 +155,7 @@ def _safe_specs(has_crossborder: bool):
 
 def _write_summary(out: Path, data: dict) -> None:
     text = json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True)
-    if _PRIVATE.search(text):
+    if scan_sensitive_text(text):
         text = json.dumps({"schema_version": data.get("schema_version"), "status": "ERROR",
                            "exit_code": 2, "code": "BUILD_SUMMARY_UNSAFE"}, ensure_ascii=False, sort_keys=True)
     out.mkdir(parents=True, exist_ok=True)
@@ -164,13 +174,12 @@ def _build(args) -> int:
                              "blockers": [{"code": exc.code}]})
         return 2
     as_of = _parse_dt(args.as_of, "AS_OF") if args.as_of else max(r.available_at for r in releases)
-    generated_at = datetime.now(timezone.utc)
+    generated_at = max(datetime.now(timezone.utc), as_of)
     out.mkdir(parents=True, exist_ok=True)
-    summary = {"schema_version": "d9-build-v1", "report_month": report_month.isoformat(),
-               "base_month": base_month.isoformat(), "report_kind": args.report_kind,
-               "report_version": args.report_version, "rules_version": args.rules_version,
-               "as_of": as_of.isoformat(), "snapshot_status": "blocked", "exit_code": 2,
-               "verified_inputs_ok": False, "verified_render_ok": False,
+    summary = {"schema_version": "d9-build-v1", "report_month": report_month.isoformat(), "base_month": base_month.isoformat(),
+               "report_kind": args.report_kind, "report_version": args.report_version, "rules_version": args.rules_version,
+               "as_of": as_of.isoformat(), "snapshot_status": "blocked", "exit_code": 2, "verified_inputs_ok": False,
+               "verified_render_ok": False, "fx_calendar_mode": "provided" if args.fx_calendar else "derived_trial",
                "advisories": [], "blockers": []}
     batch_dirs: list[Path] = []
     fx_store = safe_store = macro_store = None
@@ -183,8 +192,7 @@ def _build(args) -> int:
         try:
             base_row = fa.parse_cfets_index_announcement(cfets_art, release_id=cfets_rel.release_id, report_month=base_month)
             curr_row = fa.parse_cfets_index_announcement(cfets_art, release_id=cfets_rel.release_id, report_month=report_month)
-        except AdapterError as exc:
-            raise BuildError(exc.code) from exc
+        except AdapterError as exc: raise BuildError(exc.code) from exc
         if args.fx_calendar:
             calendar_entries = _calendar_from_file(Path(args.fx_calendar))
         elif args.allow_derived_calendar_for_trial:
@@ -207,8 +215,7 @@ def _build(args) -> int:
                     rows = (sa.parse_safe_conversion_xlsx(art, release_id=rel.release_id)
                             if meta.get("parser_format") == "safe_conversion_xlsx"
                             else sa.parse_safe_conversion_archive(art, release_id=rel.release_id))
-                except AdapterError as exc:
-                    raise BuildError(exc.code) from exc
+                except AdapterError as exc: raise BuildError(exc.code) from exc
                 conv_rows.extend(rows)
             cross_rows = []
             for meta in safe_cross:
@@ -217,8 +224,7 @@ def _build(args) -> int:
                     rows = (sa.parse_safe_crossborder_xlsx(art, release_id=rel.release_id)
                             if meta.get("parser_format") == "safe_crossborder_xlsx"
                             else sa.parse_safe_crossborder_archive(art, release_id=rel.release_id))
-                except AdapterError as exc:
-                    raise BuildError(exc.code) from exc
+                except AdapterError as exc: raise BuildError(exc.code) from exc
                 cross_rows.extend(rows)
             if conv_rows:
                 safe_pub = sa.publish_safe_archive_batches(
@@ -238,8 +244,7 @@ def _build(args) -> int:
             for meta in macro_series_metas:
                 try:
                     rows = ma.parse_macro_series_archive(meta["_artifact"])
-                except AdapterError as exc:
-                    raise BuildError(exc.code) from exc
+                except AdapterError as exc: raise BuildError(exc.code) from exc
                 macro_releases.append(meta["_release"])
                 for row in rows:
                     if row.series_id in catalog:
@@ -261,8 +266,7 @@ def _build(args) -> int:
                         rows = ma.parse_cfets_lpr_json(art, release_id=rel.release_id)
                     else:
                         rows = ma.parse_macro_observation_archive(art, release_id=rel.release_id, series_catalog=catalog)
-                except AdapterError as exc:
-                    raise BuildError(exc.code) from exc
+                except AdapterError as exc: raise BuildError(exc.code) from exc
                 obs_rows.extend(rows)
         if series_rows and obs_rows:
             macro_pub = ma.publish_macro_archive_batches(
@@ -295,12 +299,16 @@ def _build(args) -> int:
         refs = rs.verify_snapshot_inputs(frozen.snapshot, tuple(batch_dirs))
         summary["snapshot_manifest_sha256"] = frozen.manifest_sha256
         summary["snapshot_dir"] = str(frozen.snapshot_dir.relative_to(out.resolve()))
-        summary["verified_inputs_ok"] = len(refs) == len(frozen.snapshot.inputs or ())
+        if len(refs) != len(frozen.snapshot.inputs or ()):
+            raise BuildError("BUILD_INPUTS_VERIFY_FAILED")
+        summary["verified_inputs_ok"] = True
         rendered = rr.render_report(frozen.snapshot_dir)
         written = rr.write_rendered_report(rendered, out / "rendered")
         verified = rr.verify_rendered_report(written.render_dir, snapshot_dir=frozen.snapshot_dir)
         summary["rendered_dir"] = str(written.render_dir.relative_to(out.resolve()))
         summary["render_sha256"] = verified.render_sha256
+        summary["markdown_sha256"] = verified.markdown_sha256
+        summary["checklist_sha256"] = verified.checklist_sha256
         summary["verified_render_ok"] = True
         summary["status"] = "PASS"; summary["exit_code"] = 0
         _write_summary(out, summary)
@@ -318,21 +326,15 @@ def _build(args) -> int:
     finally:
         for store in (fx_store, safe_store, macro_store):
             if store is not None:
-                try:
-                    store.conn.close()
-                except Exception:
-                    pass
+                try: store.conn.close()
+                except Exception: pass
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Offline monthly report builder")
-    parser.add_argument("--archive-dir", required=True)
-    parser.add_argument("--out-dir", required=True)
-    parser.add_argument("--report-month", required=True)
-    parser.add_argument("--report-kind", choices=("flash", "official"), default="official")
-    parser.add_argument("--report-version", type=int, default=1)
-    parser.add_argument("--rules-version", default="v1.1")
-    parser.add_argument("--as-of", default=None)
-    parser.add_argument("--fx-calendar", default=None)
+    parser.add_argument("--archive-dir", required=True); parser.add_argument("--out-dir", required=True)
+    parser.add_argument("--report-month", required=True); parser.add_argument("--report-kind", choices=("flash", "official"), default="official")
+    parser.add_argument("--report-version", type=int, default=1); parser.add_argument("--rules-version", default="v1.1")
+    parser.add_argument("--as-of", default=None); parser.add_argument("--fx-calendar", default=None)
     parser.add_argument("--allow-derived-calendar-for-trial", action="store_true")
     args = parser.parse_args(argv)
     try:
