@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping, Sequence; from html.parser import HTMLParser
 
 from src.domains.rmb_fx.adapter_base import (
     CODE_ADAPTER_BASIS_MISMATCH,
@@ -901,6 +901,119 @@ def publish_macro_archive_batches(
     )
 
 
+
+class _HTMLTableParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.tables: list[list[list[str]]] = []
+        self._table = None
+        self._row = None
+        self._cell = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "table":
+            self._table = []
+        elif tag == "tr" and self._table is not None:
+            self._row = []
+        elif tag in ("td", "th") and self._row is not None:
+            self._cell = []
+
+    def handle_data(self, data):
+        if self._cell is not None:
+            self._cell.append(data)
+
+    def handle_endtag(self, tag):
+        if tag in ("td", "th") and self._cell is not None and self._row is not None:
+            self._row.append("".join(self._cell).strip())
+            self._cell = None
+        elif tag == "tr" and self._row is not None and self._table is not None:
+            self._table.append(self._row)
+            self._row = None
+        elif tag == "table" and self._table is not None:
+            self.tables.append(self._table)
+            self._table = None
+
+
+def parse_chinabond_yield_html(
+    artifact: RawArtifact,
+    *,
+    release_id: str,
+    default_unit: str = "pct",
+) -> tuple[MacroObservation, ...]:
+    """解析中债国债收益率曲线历史查询 HTML 表格中的 10 年期日频收益率。"""
+    _require_artifact(artifact)
+    release_id = _require_text(release_id, "release_id")
+    media = str(artifact.media_type).split(";", 1)[0].strip().lower()
+    if media not in ("text/html", "application/xhtml+xml"):
+        raise AdapterError(CODE_ADAPTER_FORMAT_UNSUPPORTED, f"中债 10Y 仅接受 HTML: {artifact.media_type!r}")
+    _yield_unit(None, default_unit)
+    try:
+        text = artifact.content_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "中债 HTML UTF-8 解码失败") from exc
+    parser = _HTMLTableParser()
+    try:
+        parser.feed(text)
+    except Exception as exc:
+        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "中债 HTML 解析失败") from exc
+    rows: list[MacroObservation] = []
+    seen: set[date] = set()
+    for table in parser.tables:
+        col_idx = None
+        date_col = 1
+        header_row = None
+        for ri, row in enumerate(table):
+            for ci, cell in enumerate(row):
+                cleaned = re.sub(r"\s+", "", cell)
+                if cleaned in ("10年", "10年期", "10Y"):
+                    col_idx = ci
+                if "日期" in cleaned and any("10" in re.sub(r"\s+", "", c) for c in row):
+                    header_row = ri
+            if header_row is not None:
+                date_col = next((ci for ci, c in enumerate(table[header_row]) if "日期" in re.sub(r"\s+", "", c)), 1)
+            if col_idx is not None and header_row is not None:
+                break
+        if col_idx is None or header_row is None:
+            continue
+        for ri in range(header_row + 1, len(table)):
+            row = table[ri]
+            if not row or len(row) <= max(1, col_idx):
+                continue
+            if "中债国债收益率曲线" not in re.sub(r"\s+", "", row[0]):
+                continue
+            dtext = row[date_col].strip() if len(row) > date_col else ""
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", dtext):
+                continue
+            try:
+                obs = date.fromisoformat(dtext)
+            except ValueError as exc:
+                raise AdapterError(CODE_ADAPTER_VALUE_INVALID, f"中债日期非法: {dtext!r}") from exc
+            raw = row[col_idx].strip()
+            if raw in ("", "-", "—"):
+                continue
+            if "%" in raw:
+                raise AdapterError(CODE_ADAPTER_VALUE_INVALID, f"中债收益率禁止 % 字面量: {raw!r}")
+            value = _parse_finite_float(raw, "value")
+            if obs in seen:
+                raise AdapterError(CODE_ADAPTER_DUPLICATE_RECORD, f"中债 10Y 重复日期: {obs}")
+            seen.add(obs)
+            row_obj = MacroObservation(
+                series_id=CN10Y, period_start=obs, period_end=obs, release_id=release_id,
+                status=ObservationStatus.REPORTED, source_locator=f"html:table:row={ri}", value=value,
+                observation_date=obs,
+            )
+            try:
+                check_macro_observation_row(row_obj)
+            except GateError as exc:
+                raise AdapterError(CODE_ADAPTER_VALUE_INVALID, f"{exc.code}: {exc.message}") from exc
+            rows.append(row_obj)
+        if rows:
+            break
+    if not rows:
+        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "中债 HTML 无有效 10Y 国债收益率行")
+    rows.sort(key=lambda row: row.business_key())
+    return tuple(rows)
+
 __all__ = [
     "DEFAULT_YIELD_SERIES",
     "YIELD_PCT_UNIT_ALIASES",
@@ -910,6 +1023,7 @@ __all__ = [
     "parse_yield_daily_archive",
     "parse_us_treasury_yield_curve_csv",
     "parse_fred_macro_csv",
+    "parse_chinabond_yield_html",
     "parse_cfets_lpr_json",
     "parse_yield_calendar_archive",
     "PublishedMacroBatches",

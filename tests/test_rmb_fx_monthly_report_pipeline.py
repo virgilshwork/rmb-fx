@@ -296,3 +296,31 @@ def test_d9b_bilateral_missing_base_blocked(tmp_path):
     assert _run(mod, archive, out, "official", ["--fx-calendar", str(fxcal)]) == 2
     summary = json.loads((out / "build_summary.json").read_text(encoding="utf-8"))
     assert summary["exit_code"] == 2 and summary["blockers"] and not (out / "rendered").exists()
+
+
+def test_d11_derived_yield_calendar_chinabond_and_us_end_to_end(tmp_path):
+    mod = _mod(); archive = _archive(tmp_path, with_yield=False, verified=True)
+    d = archive; us = ("Date,\"10 Yr\"\n09/30/2026,4.10\n10/30/2026,4.30\n").encode()
+    rel = "us10y/us.csv"; (d / rel).parent.mkdir(parents=True, exist_ok=True); (d / rel).write_bytes(us)
+    html = ("<table><tr><td>曲线名称</td><td>日期</td><td>10年</td></tr>"
+            "<tr><td>中债国债收益率曲线</td><td>2026-09-30</td><td>2.10</td></tr>"
+            "<tr><td>中债国债收益率曲线</td><td>2026-10-30</td><td>2.45</td></tr></table>").encode()
+    rel2 = "yield/cn.html"; (d / rel2).parent.mkdir(parents=True, exist_ok=True); (d / rel2).write_bytes(html)
+    m = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+    for aid, relp, media, fmt, body in (("official-us10y-2026", rel, "text/csv", "us_treasury_wide_csv", us),
+                                        ("official-cn10y-2026", rel2, "text/html", "chinabond_yield_html", html)):
+        m["artifacts"].append({"artifact_id": aid, "family": "yield_daily", "file_name": relp, "media_type": media,
+            "byte_size": len(body), "raw_sha256": hashlib.sha256(body).hexdigest(), "source_url": "https://example.invalid/",
+            "source_vintage": aid, "source_timezone": "UTC", "availability_basis": "verified_timestamp", "published_at": NOW,
+            "fetched_at": NOW, "first_seen_at": NOW, "period_start": "2026-08-01", "period_end": "2026-10-31",
+            "redistribution_allowed": False, "parser_format": fmt})
+    (d / "manifest.json").write_text(json.dumps(m), encoding="utf-8"); out = tmp_path / "out_d11"
+    fxcal = _fx3_calendar(tmp_path / "fxcal.csv")
+    rc = _run(mod, archive, out, "official", ["--fx-calendar", str(fxcal), "--allow-derived-calendar-for-trial"])
+    if rc != 0:
+        raise AssertionError((out / "build_summary.json").read_text(encoding="utf-8") if (out / "build_summary.json").exists() else "no summary")
+    assert rc == 0
+    summary = json.loads((out / "build_summary.json").read_text(encoding="utf-8"))
+    assert summary["yield_mode"] == "enabled" and summary["yield_calendar_mode"] == "derived_trial"
+    raw = (out / "rendered" / "report.render" / "official" / "2026-10" / "v1" / "report.md").read_text(encoding="utf-8")
+    assert "bp" in raw and "YIELD_STORE_OMITTED" not in raw

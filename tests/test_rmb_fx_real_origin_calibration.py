@@ -361,6 +361,15 @@ def test_d8_calib_unsupported_binary_pdf_xlsx_and_nul_bytes_blocked(tmp_path):
     md = (tmp_path / "out_safe_xlsx" / "calibration_summary.md").read_text(encoding="utf-8")
     assert "18162" not in js and "18162" not in md and "14500" not in js and "14500" not in md
     assert _ask_redaction(js) == [] and _ask_redaction(md) == []
+    html = "<table><tr><td>曲线名称</td><td>日期</td><td>10年</td></tr><tr><td>中债国债收益率曲线</td><td>2026-10-30</td><td>2.45</td></tr></table>".encode()
+    inp3 = _write_input(tmp_path / "in_cn", {"c.html": html})
+    _manifest(inp3, [_entry(inp3, "cn-html", "yield_daily", "c.html", media="text/html", parser_format="chinabond_yield_html", redistribution_allowed=False)])
+    r3 = c.run_calibration(inp3, output_dir=tmp_path / "out_cn")
+    assert r3["artifacts"][0]["status"] in ("PASS", "PASS_WITH_EXPLAINED_ROUNDING") and r3["hash_unchanged_all"] is True
+    inp4 = _write_input(tmp_path / "in_fake_xls", {"x.xls": b"PK\x03\x04notole"})
+    _manifest(inp4, [_entry(inp4, "safe-xls-bad", "safe_crossborder", "x.xls", media="application/vnd.ms-excel", parser_format="safe_crossborder_xls", redistribution_allowed=False)])
+    r4 = c.run_calibration(inp4, output_dir=tmp_path / "out_fake_xls")
+    assert r4["exit_code"] != 0 and r4["artifacts"][0]["status"] != "PASS"
 
 
 def test_d8_calib_secret_and_private_path_in_manifest_blocked_without_echo(tmp_path):

@@ -1123,12 +1123,131 @@ def publish_safe_archive_batches(
     )
 
 
+
+_XLS_MAX_BYTES = 20 * 1024 * 1024
+_XLS_MEDIA = "application/vnd.ms-excel"
+
+
+def parse_safe_crossborder_xls(
+    artifact: RawArtifact,
+    *,
+    release_id: str,
+    default_original_unit: str | None = None,
+) -> tuple[SafeCrossborderMonthly, ...]:
+    """解析 SAFE 涉外收付款时间序列旧版 .xls（月度宽表，仅落收入/支出口径）。"""
+    import xlrd
+
+    _require_artifact(artifact)
+    _require_release_id(release_id)
+    _check_default_unit(default_original_unit)
+    media = str(artifact.media_type).split(";", 1)[0].strip().lower()
+    if media != _XLS_MEDIA:
+        raise AdapterError(CODE_ADAPTER_FORMAT_UNSUPPORTED, f"SAFE XLS 仅接受 {_XLS_MEDIA}: {artifact.media_type!r}")
+    body = bytes(artifact.content_bytes)
+    if len(body) > _XLS_MAX_BYTES:
+        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLS 字节超过 20 MiB 上限")
+    if not body.startswith(b"\xd0\xcf\x11\xe0"):
+        raise AdapterError(CODE_ADAPTER_FORMAT_UNSUPPORTED, "XLS 缺少 OLE2 魔数")
+    try:
+        book = xlrd.open_workbook(file_contents=body)
+    except Exception as exc:
+        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLS 损坏或无法解析") from exc
+    rows: list[SafeCrossborderMonthly] = []
+    seen: set[tuple[date, str, str, str]] = set()
+    for sh in book.sheets():
+        if "月度" not in (sh.name or ""):
+            continue
+        header_row = None
+        dates: dict[int, date] = {}
+        for r in range(sh.nrows):
+            if _xlsx_label(sh.cell_value(r, 0)) != "项目":
+                continue
+            cand: dict[int, date] = {}
+            for c in range(1, sh.ncols):
+                val = sh.cell_value(r, c)
+                if val in ("", None):
+                    continue
+                try:
+                    if sh.cell_type(r, c) in (xlrd.XL_CELL_DATE, xlrd.XL_CELL_NUMBER):
+                        dt = xlrd.xldate_as_datetime(float(val), book.datemode)
+                        cand[c] = dt.date().replace(day=1)
+                except Exception:
+                    continue
+            if cand:
+                if len(set(cand.values())) != len(cand):
+                    raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLS 表头存在重复月份列")
+                header_row, dates = r, cand
+                break
+        if header_row is None:
+            continue
+        unit = None
+        for r in range(header_row + 1):
+            for c in range(sh.ncols):
+                text = str(sh.cell_value(r, c) or "").strip()
+                if text.startswith("单位"):
+                    raw_unit = re.split(r"[：:]", text, maxsplit=1)[-1].strip()
+                    if raw_unit == "亿元人民币":
+                        raw_unit = "亿元"
+                    unit = raw_unit
+                    break
+            if unit:
+                break
+        if not unit:
+            raise AdapterError(CODE_ADAPTER_BASIS_MISMATCH, "XLS 缺少受控单位声明")
+        currency, _factor, basis, unit_clean = _lookup_unit(unit)
+        if default_original_unit is not None:
+            _unit_traces(default_original_unit, currency)
+        customer_default = any("银行代客" in str(sh.cell_value(r, c) or "")
+                               for r in range(sh.nrows) for c in range(sh.ncols))
+        top_rows: dict[str, tuple[int, str]] = {}
+        for r in range(header_row + 1, sh.nrows):
+            label = _xlsx_label(sh.cell_value(r, 0))
+            base = re.sub(r"^[一二三四五六七八九十]+、", "", label).strip()
+            if base in ("收入", "收入合计", "总收入") and "income" not in top_rows:
+                top_rows["income"] = (r, label)
+            elif base in ("支出", "支出合计", "总支出") and "expense" not in top_rows:
+                top_rows["expense"] = (r, label)
+        if set(top_rows) == {"income", "expense"}:
+            irow, ilabel = top_rows["income"]; erow, elabel = top_rows["expense"]
+            scope = "customer" if ("代客" in ilabel or "代客" in sh.name or customer_default) else ("bank_self" if "自身" in ilabel else "all")
+            for col, month in sorted(dates.items()):
+                iv = sh.cell_value(irow, col); ev = sh.cell_value(erow, col)
+                si = "" if iv is None else str(iv).strip(); se = "" if ev is None else str(ev).strip()
+                if si in ("", "-") and se in ("", "-"):
+                    continue
+                if si in ("", "-") or se in ("", "-"):
+                    raise AdapterError(CODE_ADAPTER_VALUE_INVALID, f"XLS 收支列缺失 row={irow + 1}/{erow + 1} col={col}")
+                income = _safe_amount_cell(iv, original_unit=unit_clean, currency=currency)
+                expenditure = _safe_amount_cell(ev, original_unit=unit_clean, currency=currency)
+                key = (month, "total", scope, currency)
+                if key in seen:
+                    raise AdapterError(CODE_ADAPTER_DUPLICATE_RECORD, f"XLS 重复逻辑键: {key}")
+                seen.add(key)
+                row = SafeCrossborderMonthly(
+                    period_month=month, item="total", currency=currency, scope=scope,
+                    release_id=release_id, income_mn=income, expenditure_mn=expenditure,
+                    status=ObservationStatus.REPORTED,
+                    source_locator=f"xls:{sh.name}:row={irow + 1}",
+                    original_unit=unit_clean, conversion_basis=basis,
+                )
+                try:
+                    check_safe_crossborder_row(row)
+                except GateError as exc:
+                    raise AdapterError(CODE_ADAPTER_VALUE_INVALID, f"{exc.code}: {exc.message}") from exc
+                rows.append(row)
+    if not rows:
+        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "XLS 无有效涉外收付款月度数据")
+    rows.sort(key=lambda row: row.business_key())
+    return tuple(rows)
+
+
 __all__ = [
     "SAFE_UNIT_FACTORS",
     "ALLOWED_CROSSBORDER_SCOPES",
     "safe_amount_to_mn",
     "parse_safe_crossborder_archive",
     "parse_safe_conversion_archive",
+    "parse_safe_crossborder_xls",
     "parse_safe_crossborder_xlsx",
     "parse_safe_conversion_xlsx",
     "check_safe_subitem_reconciliation",
