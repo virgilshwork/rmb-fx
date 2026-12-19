@@ -1,0 +1,9 @@
+[Unit]
+Description=Monthly official report timer (day 18, 09:30 Asia/Shanghai)
+[Timer]
+OnCalendar=*-*-18 09:30:00 Asia/Shanghai
+Persistent=true
+RandomizedDelaySec=10m
+Unit=rmb-fx-official.service
+[Install]
+WantedBy=timers.target
