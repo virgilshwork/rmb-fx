@@ -1241,17 +1241,12 @@ def parse_safe_crossborder_xls(
     return tuple(rows)
 
 
-_XLS_MAX_BYTES = 20 * 1024 * 1024
-_XLS_MEDIA = "application/vnd.ms-excel"
-
-
 __all__ = [
     "SAFE_UNIT_FACTORS",
     "ALLOWED_CROSSBORDER_SCOPES",
     "safe_amount_to_mn",
     "parse_safe_crossborder_archive",
     "parse_safe_conversion_archive",
-    "parse_safe_crossborder_xls",
     "parse_safe_crossborder_xls",
     "parse_safe_crossborder_xlsx",
     "parse_safe_conversion_xlsx",
