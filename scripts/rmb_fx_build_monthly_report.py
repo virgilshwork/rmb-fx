@@ -18,6 +18,7 @@ from src.domains.rmb_fx.adapter_base import AdapterError, RawArtifact, build_rel
 from src.domains.rmb_fx.contracts import AvailabilityBasis, MacroSeries, Release, TradingCalendarEntry
 from src.domains.rmb_fx.fx_monthly import RULES
 from src.domains.rmb_fx.gates import GateError
+from scripts.rmb_fx_render_html import render_html_from_snapshot
 from src.domains.rmb_fx.yield_spread import YieldSpreadStore, CN10Y_CALENDAR_VERSION, US10Y_CALENDAR_VERSION
 REPO = Path(__file__).resolve().parents[1]
 CODE_CAL_MISSING = "BUILD_FX_CALENDAR_MISSING"
@@ -389,6 +390,9 @@ def _build(args) -> int:
         summary["markdown_sha256"] = verified.markdown_sha256
         summary["checklist_sha256"] = verified.checklist_sha256
         summary["verified_render_ok"] = True
+        html_res = render_html_from_snapshot(frozen.snapshot_dir, out / "report.html")
+        summary["html_path"] = "report.html"
+        summary["html_sha256"] = html_res["html_sha256"]
         summary["status"] = "PASS"; summary["exit_code"] = 0
         _write_summary(out, summary)
         return 0

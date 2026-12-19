@@ -668,3 +668,8 @@
 | 公式与门禁 | §8 | `WorkspaceViews.build_rmb_fx_monthly` | 串联 FX/SAFE/YIELD 只读链路注册 31 列 `rmb_fx_monthly` 宽视图（无前视默认截面、同刻冲突 Fail-Closed） | `src/domains/rmb_fx/workspace_views.py:647-725` |
 | 枚举与常量 | §4 | `COMBINED_PERIOD_DISCLAIMER` | `合并累计期，不替代 2 月单月值。` | `src/domains/rmb_fx/renderer.py:83` |
 | 公式与门禁 | §7 | `def build_report_snapshot` | 同截面总装：按固定 v1 分级门禁采集四域及可选 E 频阶梯/1–2 月合并期并冻结快照 | `src/domains/rmb_fx/report_snapshot.py:1037` |
+
+
+## §8.3 D13 进展（HTML 呈现）
+
+Task D13 新增纯标准库、只读离线的 `scripts/rmb_fx_render_html.py`，从已验真冻结快照生成自包含 `report.html`（内联 CSS/SVG/JS，零外链、零核心模块改动、不重算金融公式），并在月报编排验真通过后附带输出；规范附录 A 行号不变。
