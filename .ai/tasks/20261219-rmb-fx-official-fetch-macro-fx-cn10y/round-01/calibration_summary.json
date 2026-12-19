@@ -1,0 +1,179 @@
+{
+  "artifacts": [
+    {
+      "artifact_id": "macro-series-d8b3-2026",
+      "availability_basis": "first_seen",
+      "blocked_or_error_code": null,
+      "byte_size": 434,
+      "family": "macro_series",
+      "hash_unchanged": true,
+      "headline_check_summary": {
+        "all_matched": null,
+        "checked_count": 0,
+        "matched_count": 0,
+        "max_abs_diff": null
+      },
+      "period_coverage": "2026-01-01..2026-12-31",
+      "provenance_tier": "n/a",
+      "raw_sha256": "3f8482f423546884ca20ec95590ce542203eb86c5a2e50d9c145f4f192e58e76",
+      "reconciliation_summary": {
+        "checked_groups": 0,
+        "diff_classification": null,
+        "hard_pass_groups": 0,
+        "max_abs_diff_mn": null
+      },
+      "redistribution_allowed": false,
+      "row_count": 3,
+      "status": "PASS",
+      "status_distribution": {
+        "missing": 0,
+        "reported": 0,
+        "suppressed": 0,
+        "withdrawn": 0
+      },
+      "unique_logical_key_count": 3
+    },
+    {
+      "artifact_id": "official-cfets-lpr-2026",
+      "availability_basis": "first_seen",
+      "blocked_or_error_code": null,
+      "byte_size": 1142,
+      "family": "macro_observation",
+      "hash_unchanged": true,
+      "headline_check_summary": {
+        "all_matched": null,
+        "checked_count": 0,
+        "matched_count": 0,
+        "max_abs_diff": null
+      },
+      "period_coverage": "2026-01-01..2026-12-31",
+      "provenance_tier": "n/a",
+      "raw_sha256": "da1b04c480a6d7c4714cc337189adc7e5f99dfc15229b0a941ec7c4b70b665b4",
+      "reconciliation_summary": {
+        "checked_groups": 0,
+        "diff_classification": null,
+        "hard_pass_groups": 0,
+        "max_abs_diff_mn": null
+      },
+      "redistribution_allowed": false,
+      "row_count": 22,
+      "status": "PASS",
+      "status_distribution": {
+        "missing": 0,
+        "reported": 22,
+        "suppressed": 0,
+        "withdrawn": 0
+      },
+      "unique_logical_key_count": 22
+    },
+    {
+      "artifact_id": "official-fred-us-cpi-2026",
+      "availability_basis": "first_seen",
+      "blocked_or_error_code": null,
+      "byte_size": 17801,
+      "family": "macro_observation",
+      "file_name": "macro/fred_cpiaucsl_2026.csv",
+      "hash_unchanged": true,
+      "headline_check_summary": {
+        "all_matched": null,
+        "checked_count": 0,
+        "matched_count": 0,
+        "max_abs_diff": null
+      },
+      "period_coverage": "2000-01-01..2026-12-31",
+      "provenance_tier": "n/a",
+      "raw_sha256": "4e5106a77e46ea483177288858343ee0d4d121dad1db846e6176d6ea50659080",
+      "reconciliation_summary": {
+        "checked_groups": 0,
+        "diff_classification": null,
+        "hard_pass_groups": 0,
+        "max_abs_diff_mn": null
+      },
+      "redistribution_allowed": true,
+      "row_count": 958,
+      "status": "PASS",
+      "status_distribution": {
+        "missing": 0,
+        "reported": 958,
+        "suppressed": 0,
+        "withdrawn": 0
+      },
+      "unique_logical_key_count": 958
+    }
+  ],
+  "blocked_records": [],
+  "counts": {
+    "blocked": 0,
+    "fail": 0,
+    "failed": 0,
+    "pass": 3,
+    "provided": 3,
+    "unverified": 4
+  },
+  "exit_code": 0,
+  "failed_records": [],
+  "families": [
+    {
+      "group": "fx",
+      "mode": "offline_real_origin",
+      "rows": 0,
+      "status": "UNVERIFIED",
+      "subfamilies": [
+        "fx_cfets",
+        "fx_bilateral",
+        "fx_calendar"
+      ]
+    },
+    {
+      "group": "safe",
+      "mode": "offline_real_origin",
+      "rows": 0,
+      "status": "UNVERIFIED",
+      "subfamilies": [
+        "safe_crossborder",
+        "safe_conversion"
+      ]
+    },
+    {
+      "group": "macro",
+      "mode": "offline_real_origin",
+      "rows": 983,
+      "status": "PASS",
+      "subfamilies": [
+        "macro_series",
+        "macro_observation"
+      ]
+    },
+    {
+      "group": "yield",
+      "mode": "offline_real_origin",
+      "rows": 0,
+      "status": "UNVERIFIED",
+      "subfamilies": [
+        "yield_daily",
+        "yield_calendar"
+      ]
+    },
+    {
+      "group": "onoffshore",
+      "mode": "offline_real_origin",
+      "rows": 0,
+      "status": "UNVERIFIED",
+      "subfamilies": [
+        "onoffshore_quote"
+      ]
+    }
+  ],
+  "hash_unchanged_all": true,
+  "input_provided": true,
+  "overall_status": "PASS",
+  "replay": {
+    "macro": {
+      "queries_executed": 980,
+      "status": "PASS",
+      "workspace_rows": 980
+    }
+  },
+  "replay_as_of": "2026-12-19T01:27:52.169233+00:00",
+  "schema_version": "d8-calibration-v1"
+}

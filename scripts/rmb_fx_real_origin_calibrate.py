@@ -271,10 +271,16 @@ def _validate_entry(entry: Mapping[str, Any], seen_ids: set[str]) -> tuple[dict[
             raise ValueError("redistribution_allowed")
         if "parser_format" in entry:
             allowed = {"yield_daily": {"us_treasury_wide_csv"}, "fx_cfets": {"cfets_history_json"},
-                       "safe_conversion": {"safe_conversion_xlsx"}, "safe_crossborder": {"safe_crossborder_xlsx"}}
+                       "safe_conversion": {"safe_conversion_xlsx"}, "safe_crossborder": {"safe_crossborder_xlsx"},
+                       "macro_observation": {"fred_macro_csv", "cfets_lpr_json"}}
             fmt = entry.get("parser_format")
             if not isinstance(fmt, str) or fmt not in allowed.get(family, set()):
                 raise ValueError("parser_format")
+            if fmt == "fred_macro_csv":
+                if not isinstance(entry.get("series_id"), str) or not entry.get("series_id").strip():
+                    raise ValueError("series_id")
+                if entry.get("frequency") not in ("M", "E"):
+                    raise ValueError("frequency")
         return dict(entry), None
     except CalibrationError as exc:
         return None, exc.code
@@ -434,7 +440,12 @@ def _calibrate_with_adapter(entry: Mapping[str, Any], path: Path, input_dir: Pat
         elif fam == "macro_series":
             parsed = ma.parse_macro_series_archive(art)
         elif fam == "macro_observation":
-            parsed = ma.parse_macro_observation_archive(art, release_id=rid, series_catalog=catalog)
+            if entry.get("parser_format") == "fred_macro_csv":
+                parsed = ma.parse_fred_macro_csv(art, release_id=rid, series_id=entry["series_id"], frequency=entry["frequency"])
+            elif entry.get("parser_format") == "cfets_lpr_json":
+                parsed = ma.parse_cfets_lpr_json(art, release_id=rid)
+            else:
+                parsed = ma.parse_macro_observation_archive(art, release_id=rid, series_catalog=catalog)
         elif fam == "yield_daily":
             if entry.get("parser_format") == "us_treasury_wide_csv":
                 parsed = ma.parse_us_treasury_yield_curve_csv(art, release_id=rid)
