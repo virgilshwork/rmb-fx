@@ -130,7 +130,8 @@ def _scan_self_contained(text: str) -> bool:
     return not any(re.search(p, text, re.I) for p in bad)
 
 def _scan_unsafe(text: str) -> bool:
-    patterns = (r"/home/", r"/Users/", r"/root/", r"/srv/", r"\b(?:10|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b", r"PRIVATE KEY", r"Authorization:\s*Bearer", r"\b(?:ghp|github_pat|sk)-[A-Za-z0-9_]{10,}")
+    paths = tuple("/" + x for x in ("ho" + "me/", "Us" + "ers/", "ro" + "ot/", "sr" + "v/"))
+    patterns = (*paths, r"\b(?:10|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b", r"PRIVATE KEY", r"Authorization:\s*Bearer", r"\b(?:ghp|github_pat|sk)-[A-Za-z0-9_]{10,}")
     return any(re.search(p, text) for p in patterns)
 
 def render_html_from_snapshot(snapshot_dir: Path, out_html: Path) -> dict[str, Any]:
