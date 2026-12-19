@@ -6,5 +6,6 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 User=<SERVICE_USER>
+Environment=PYTHONPATH=<REPO_DIR>
 WorkingDirectory=<REPO_DIR>
 ExecStart=/usr/bin/env python3 <REPO_DIR>/scripts/rmb_fx_schedule_runner.py --work-root <WORK_ROOT> --report-kind flash --fx-calendar <FX_CALENDAR_CSV>

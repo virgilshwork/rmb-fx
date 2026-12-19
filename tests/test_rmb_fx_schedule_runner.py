@@ -121,3 +121,24 @@ def test_d10_build_failure_leaves_state_and_alerts_redacted(tmp_path):
     assert "BUILD_SAFE_MISSING" in alert_text
     assert check_redaction(alert_text) == [] and check_redaction(log_text) == []
     assert "Traceback" not in alert_text + log_text and str(tmp_path) not in alert_text + log_text
+
+
+def test_d10_runs_without_pythonpath_from_non_repo_cwd(tmp_path, monkeypatch):
+    mod = _mod(); archive = _archive(tmp_path); work = tmp_path / "work"
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    monkeypatch.chdir(tmp_path)
+    assert _run(mod, work, archive) == 0
+    state = json.loads((work / "state" / "official-2026-10.json").read_text(encoding="utf-8"))
+    assert state["latest_version"] == 1
+    assert (work / "runs" / "official" / "2026-10" / "v1" / "rendered" / "report.render" / "official" / "2026-10" / "v1" / "report.md").is_file()
+
+
+def test_d10_force_new_version_keeps_v1_unchanged(tmp_path):
+    mod = _mod(); archive = _archive(tmp_path); work = tmp_path / "work"
+    assert _run(mod, work, archive) == 0
+    v1 = work / "runs" / "official" / "2026-10" / "v1"; before = _tree_digest(v1)
+    assert _run(mod, work, archive, extra=("--force-new-version",)) == 0
+    state = json.loads((work / "state" / "official-2026-10.json").read_text(encoding="utf-8"))
+    assert state["latest_version"] == 2 and state["published_versions"] == [1, 2]
+    assert (work / "runs" / "official" / "2026-10" / "v2" / "build_summary.json").is_file()
+    assert _tree_digest(v1) == before

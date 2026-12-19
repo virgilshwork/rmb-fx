@@ -74,9 +74,16 @@ def _safe_code(value: object, fallback: str = "SCHED_BUILD_FAILED") -> str:
 
 def _atomic_write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, path)
+
+
+def _subproc_env() -> dict:
+    env = os.environ.copy()
+    current = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = str(REPO) + (os.pathsep + current if current else "")
+    return env
 
 
 def _guarded_json(data: dict) -> str:
@@ -133,7 +140,8 @@ def _run_fetch(python_bin: str, archive: Path, kind: str, month: str) -> None:
     cmd = [python_bin, str(REPO / "scripts" / "rmb_fx_official_fetch.py"),
            "--archive-dir", str(archive), "--targets", targets, "--year", month[:4]]
     try:
-        subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=1800)
+        subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=1800,
+                       cwd=str(REPO), env=_subproc_env())
     except (OSError, subprocess.SubprocessError) as exc:
         raise RunnerError("SCHED_FETCH_FAILED") from exc
     if not (archive / "manifest.json").is_file():
@@ -154,7 +162,8 @@ def _run_build(python_bin: str, archive: Path, out_dir: Path, kind: str, month: 
     if args.allow_derived_calendar_for_trial:
         cmd.append("--allow-derived-calendar-for-trial")
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=1800)
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=1800,
+                              cwd=str(REPO), env=_subproc_env())
     except (OSError, subprocess.SubprocessError) as exc:
         raise RunnerError("SCHED_BUILD_FAILED") from exc
     summary_path = out_dir / "build_summary.json"
@@ -188,9 +197,11 @@ def _execute(root: Path, args) -> int:
     lock_path = root / "locks" / f"{kind}-{month}.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     lock_handle = lock_path.open("a+", encoding="utf-8")
+    locked = False
     try:
         try:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
         except BlockingIOError as exc:
             raise RunnerError("SCHED_LOCK_BUSY") from exc
         state_path = root / "state" / f"{kind}-{month}.json"
@@ -239,7 +250,8 @@ def _execute(root: Path, args) -> int:
         return 2
     finally:
         try:
-            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+            if locked:
+                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
         finally:
             lock_handle.close()
 
@@ -263,6 +275,9 @@ def main(argv=None) -> int:
         return _execute(root, args)
     except RunnerError as exc:
         print(json.dumps({"status": "ERROR", "exit_code": 2, "code": _safe_code(exc.code)}, ensure_ascii=False))
+        return 2
+    except Exception:
+        print(json.dumps({"status": "ERROR", "exit_code": 2, "code": "SCHED_INTERNAL_ERROR"}, ensure_ascii=False))
         return 2
 
 
