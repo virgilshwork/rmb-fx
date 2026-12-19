@@ -7,6 +7,9 @@ import os
 import zipfile
 from datetime import date
 from pathlib import Path
+from src.domains.rmb_fx import policy_events as pe
+from src.domains.rmb_fx.fx_monthly import RULES as FXRULES
+from src.domains.rmb_fx.yield_spread import CN10Y_CALENDAR_VERSION, US10Y_CALENDAR_VERSION
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "rmb_fx_build_monthly_report.py"
@@ -52,7 +55,8 @@ def _safe_xlsx():
     return _xlsx([("以人民币计价（月度）", rows)])
 
 
-def _archive(tmp_path, *, with_safe=True, with_macro=True):
+def _archive(tmp_path, *, with_safe=True, with_macro=True, with_bilateral=False, with_yield=False,
+             cn_yield=True, wrong_bilateral_base=False, verified=False):
     d = tmp_path / "archive"; d.mkdir()
     files = [("official-cfets-rmbidx-2026", "fx_cfets", "cfets/rmbidx_history_2026.json", "application/json",
               "cfets_history_json", json.dumps({"records": [{"showDate": "2026-10-30", "cfetsIndexRate": 104.1},
@@ -89,6 +93,30 @@ def _archive(tmp_path, *, with_safe=True, with_macro=True):
         if fam == "macro_observation" and fmt == "fred_macro_csv":
             meta.update({"series_id": "us_cpi_index", "frequency": "M"})
         arts.append(meta)
+    if with_bilateral:
+        bl = ["series_id,observed_date,value,quote_direction,time_basis"]
+        if not wrong_bilateral_base:
+            bl += ["fx.usd_cny,2026-09-30,7.12,cny_per_usd,16:30 CST closing", "fx.usd_cnh,2026-09-30,7.13,cny_per_usd,17:00 HKT closing"]
+        bl += ["fx.usd_cny,2026-10-30,7.10,cny_per_usd,16:30 CST closing", "fx.usd_cnh,2026-10-30,7.11,cny_per_usd,17:00 HKT closing"]
+        body = ("\n".join(bl) + "\n").encode(); rel = "fx/fx_bilateral_2026.csv"
+        (d / rel).parent.mkdir(parents=True, exist_ok=True); (d / rel).write_bytes(body)
+        arts.append({"artifact_id": "official-fx-bilateral-2026", "family": "fx_bilateral", "file_name": rel,
+                     "media_type": "text/csv", "byte_size": len(body), "raw_sha256": hashlib.sha256(body).hexdigest(),
+                     "source_url": "https://www.chinamoney.com.cn/", "source_vintage": "2026", "source_timezone": "Asia/Shanghai"})
+    if with_yield:
+        yl = ["series_id,observation_date,value,unit,status,spread_bp,change_bp"]
+        if cn_yield:
+            yl += ["yield.cn_10y,2026-09-30,2.10,pct,reported,,", "yield.cn_10y,2026-10-30,2.45,pct,reported,,"]
+        yl += ["yield.us_10y,2026-09-30,4.10,pct,reported,,", "yield.us_10y,2026-10-30,4.30,pct,reported,,"]
+        body = ("\n".join(yl) + "\n").encode(); rel = "yield/yield_daily_2026.csv"
+        (d / rel).parent.mkdir(parents=True, exist_ok=True); (d / rel).write_bytes(body)
+        arts.append({"artifact_id": "official-yield-daily-2026", "family": "yield_daily", "file_name": rel,
+                     "media_type": "text/csv", "byte_size": len(body), "raw_sha256": hashlib.sha256(body).hexdigest(),
+                     "source_url": "https://home.treasury.gov/", "source_vintage": "2026", "source_timezone": "UTC"})
+    for meta in arts:
+        meta.setdefault("availability_basis", "first_seen"); meta.setdefault("fetched_at", NOW); meta.setdefault("first_seen_at", NOW)
+        if verified:
+            meta.update({"availability_basis": "verified_timestamp", "published_at": NOW})
     (d / "manifest.json").write_text(json.dumps({"schema_version": "d8-manifest-v1", "artifacts": arts}), encoding="utf-8")
     return d
 
@@ -192,3 +220,79 @@ def test_d9_manifest_symlink_escape_rejected(tmp_path):
     assert _run(mod, archive, out, "flash", ["--allow-derived-calendar-for-trial"]) == 2
     summary = json.loads((out / "build_summary.json").read_text(encoding="utf-8"))
     assert summary["blockers"] == [{"code": "ARCHIVE_PATH_UNSAFE"}]
+
+
+def _fx3_calendar(path):
+    lines = ["calendar_version,series_id,calendar_date,expected_value,basis,coverage_start,coverage_end"]
+    for sid in ("cfets.rmb_index", "fx.usd_cny", "fx.usd_cnh"):
+        ver = FXRULES[sid].calendar_version
+        for day in ("2026-09-30", "2026-10-30"):
+            lines.append(f"{ver},{sid},{day},true,CFETS official trading calendar 2026,2026-09-01,2026-10-31")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8"); return path
+
+
+def _yield2_calendar(path):
+    lines = ["calendar_version,series_id,calendar_date,expected_value,basis,coverage_start,coverage_end"]
+    for ver, sid, basis in ((CN10Y_CALENDAR_VERSION, "yield.cn_10y", "中债估值中心 2026 年银行间债市交易日历"),
+                             (US10Y_CALENDAR_VERSION, "yield.us_10y", "US Treasury and SIFMA 2026 bond market calendar")):
+        for day in ("2026-09-30", "2026-10-30"):
+            lines.append(f"{ver},{sid},{day},true,{basis},2026-09-01,2026-10-31")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8"); return path
+
+
+def _policy_file(path, month=date(2026, 10, 1)):
+    event = pe.PolicyEvent(event_id="cn-rate-1", economy="CN", event_type="policy_rate",
+                            announced_date=date(2026, 10, 15), effective_date=date(2026, 10, 20),
+                            summary="公开市场操作利率下调", raw_source="PBOC 公告 2026-10-15")
+    manifest = pe.build_policy_events_manifest(month, [event])
+    path.write_text(json.dumps(manifest.to_dict(), ensure_ascii=False), encoding="utf-8"); return path
+
+
+def test_d9b_full_slots_official_ready_verifiable(tmp_path):
+    mod = _mod(); archive = _archive(tmp_path, with_bilateral=True, with_yield=True, verified=True); out = tmp_path / "out"
+    fxcal = _fx3_calendar(tmp_path / "fxcal.csv"); ycal = _yield2_calendar(tmp_path / "ycal.csv"); pol = _policy_file(tmp_path / "policy.json")
+    extra = ["--fx-calendar", str(fxcal), "--yield-calendar", str(ycal), "--policy-events", str(pol)]
+    assert _run(mod, archive, out, "official", extra) == 0
+    summary = json.loads((out / "build_summary.json").read_text(encoding="utf-8"))
+    assert summary["snapshot_status"] == "ready" and summary["verified_inputs_ok"] is True and summary["verified_render_ok"] is True
+    assert summary["fx_calendar_mode"] == "provided" and summary["yield_mode"] == "enabled"
+    assert len(summary["policy_events_sha256"]) == 64 and summary["policy_events_count"] >= 1 and summary["advisories"] == []
+    raw = (out / "rendered" / "report.render" / "official" / "2026-10" / "v1" / "report.md").read_text(encoding="utf-8")
+    for token in ("fx.usd_cny", "fx.usd_cnh", "cfets.rmb_index", "银行代客结售汇", "### 4.1 中美 10Y 利差",
+                  "利差：", "bp", "政策利率阶梯", "### 4.3 已冻结人工政策事件清单", "公开市场操作利率下调", "verifiable_source"):
+        assert token in raw, token
+    assert "本期含合成夹具来源数据" not in raw and "本期无可核验来源条目" not in raw
+
+
+def test_d9b_single_side_yield_omitted_without_block(tmp_path):
+    mod = _mod(); archive = _archive(tmp_path, with_bilateral=True, with_yield=True, cn_yield=False, verified=True); out = tmp_path / "out"
+    fxcal = _fx3_calendar(tmp_path / "fxcal.csv"); ycal = _yield2_calendar(tmp_path / "ycal.csv")
+    assert _run(mod, archive, out, "official", ["--fx-calendar", str(fxcal), "--yield-calendar", str(ycal)]) == 0
+    summary = json.loads((out / "build_summary.json").read_text(encoding="utf-8"))
+    assert summary["yield_mode"] == "omitted" and "YIELD_STORE_OMITTED" in summary["advisories"]
+
+
+def test_d9b_policy_events_gate_negative_and_flash_blocked(tmp_path):
+    mod = _mod(); archive = _archive(tmp_path, with_bilateral=True, with_yield=True, verified=True)
+    fxcal = _fx3_calendar(tmp_path / "fxcal.csv"); ycal = _yield2_calendar(tmp_path / "ycal.csv")
+    bad_month = _policy_file(tmp_path / "bad_month.json", month=date(2026, 9, 1)); out = tmp_path / "out_bad"
+    assert _run(mod, archive, out, "official", ["--fx-calendar", str(fxcal), "--yield-calendar", str(ycal), "--policy-events", str(bad_month)]) == 2
+    assert json.loads((out / "build_summary.json").read_text(encoding="utf-8"))["blockers"][0]["code"] == "POLICY_EVENTS_MONTH_MISMATCH"
+    assert not (out / "rendered").exists()
+    tampered = _policy_file(tmp_path / "tampered.json"); data = json.loads(tampered.read_text(encoding="utf-8")); data["manifest_sha256"] = "0" * 64
+    tampered.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8"); out2 = tmp_path / "out_tampered"
+    assert _run(mod, archive, out2, "official", ["--fx-calendar", str(fxcal), "--yield-calendar", str(ycal), "--policy-events", str(tampered)]) == 2
+    assert json.loads((out2 / "build_summary.json").read_text(encoding="utf-8"))["blockers"][0]["code"] == "POLICY_EVENTS_HASH_MISMATCH"
+    assert not (out2 / "rendered").exists()
+    good = _policy_file(tmp_path / "good.json"); out3 = tmp_path / "out_flash"
+    assert _run(mod, archive, out3, "flash", ["--fx-calendar", str(fxcal), "--policy-events", str(good)]) == 2
+    assert json.loads((out3 / "build_summary.json").read_text(encoding="utf-8"))["blockers"][0]["code"] == "POLICY_EVENTS_NOT_ALLOWED_FOR_FLASH"
+    assert not (out3 / "rendered").exists()
+
+
+def test_d9b_bilateral_missing_base_blocked(tmp_path):
+    mod = _mod(); archive = _archive(tmp_path, with_bilateral=True, wrong_bilateral_base=True, verified=True); out = tmp_path / "out"
+    fxcal = _fx3_calendar(tmp_path / "fxcal.csv")
+    assert _run(mod, archive, out, "official", ["--fx-calendar", str(fxcal)]) == 2
+    summary = json.loads((out / "build_summary.json").read_text(encoding="utf-8"))
+    assert summary["exit_code"] == 2 and summary["blockers"] and not (out / "rendered").exists()
