@@ -299,6 +299,8 @@ def _build(args) -> int:
                                                        frequency=str(meta.get("frequency")))
                     elif fmt == "cfets_lpr_json":
                         rows = ma.parse_cfets_lpr_json(art, release_id=rel.release_id)
+                    elif fmt == "nyfed_effr_json":
+                        rows = ma.parse_nyfed_effr_json(art, release_id=rel.release_id, series_id=meta.get("series_id") or "us_fed_funds_upper")
                     else:
                         rows = ma.parse_macro_observation_archive(art, release_id=rel.release_id, series_catalog=catalog)
                 except AdapterError as exc: raise BuildError(exc.code) from exc

@@ -135,7 +135,7 @@ def _load_state(path: Path) -> dict:
 
 
 def _run_fetch(python_bin: str, archive: Path, kind: str, month: str) -> None:
-    targets = "cfets" if kind == "flash" else "cfets,safe_conversion,safe_crossborder,cfets_lpr,fred_fed_upper,fred_us_cpi,us10y,cn10y"
+    targets = "cfets" if kind == "flash" else "cfets,safe_conversion,safe_crossborder,cfets_lpr,nyfed_fed_upper,fred_us_cpi,us10y,cn10y"
     archive.mkdir(parents=True, exist_ok=True)
     cmd = [python_bin, str(REPO / "scripts" / "rmb_fx_official_fetch.py"),
            "--archive-dir", str(archive), "--targets", targets, "--year", month[:4]]

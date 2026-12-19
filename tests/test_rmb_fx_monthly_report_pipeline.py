@@ -324,3 +324,25 @@ def test_d11_derived_yield_calendar_chinabond_and_us_end_to_end(tmp_path):
     assert summary["yield_mode"] == "enabled" and summary["yield_calendar_mode"] == "derived_trial"
     raw = (out / "rendered" / "report.render" / "official" / "2026-10" / "v1" / "report.md").read_text(encoding="utf-8")
     assert "bp" in raw and "YIELD_STORE_OMITTED" not in raw
+
+
+def test_d12_nyfed_effr_json_renders_policy_ladder(tmp_path):
+    mod = _mod(); archive = _archive(tmp_path, verified=True)
+    body = json.dumps({"refRates": [{"type": "EFFR", "effectiveDate": "2026-10-30", "targetRateTo": 4.0}]}).encode()
+    rel = "macro/nyfed_effr_2026.json"; (archive / rel).parent.mkdir(parents=True, exist_ok=True); (archive / rel).write_bytes(body)
+    m = json.loads((archive / "manifest.json").read_text(encoding="utf-8"))
+    m["artifacts"].append({"artifact_id": "official-nyfed-fed-upper-2026", "family": "macro_observation", "file_name": rel,
+        "media_type": "application/json", "byte_size": len(body), "raw_sha256": hashlib.sha256(body).hexdigest(),
+        "source_url": "https://markets.newyorkfed.org/", "source_vintage": "NYFed", "source_timezone": "America/New_York",
+        "availability_basis": "verified_timestamp", "published_at": NOW, "fetched_at": NOW, "first_seen_at": NOW,
+        "period_start": "2025-01-01", "period_end": "2026-12-31", "redistribution_allowed": True,
+        "parser_format": "nyfed_effr_json", "series_id": "us_fed_funds_upper", "frequency": "E"})
+    sp = archive / "macro/series_d8b3.csv"
+    sp.write_text(sp.read_text(encoding="utf-8") + "us_fed_funds_upper,美联储联邦基金利率上限,US,policy_rate,E,level,pct,NSA,NYFed,Federal Funds Target Range Upper Limit,,EFFR_TARGET_TO\n", encoding="utf-8")
+    sa = [x for x in m["artifacts"] if x["artifact_id"] == "macro-series-d8b3-2026"][0]
+    sb = sp.read_bytes(); sa["byte_size"] = len(sb); sa["raw_sha256"] = hashlib.sha256(sb).hexdigest()
+    (archive / "manifest.json").write_text(json.dumps(m), encoding="utf-8"); out = tmp_path / "out_d12"
+    fxcal = _fx3_calendar(tmp_path / "fxcal.csv")
+    assert _run(mod, archive, out, "official", ["--fx-calendar", str(fxcal), "--allow-derived-calendar-for-trial"]) == 0
+    raw = (out / "rendered" / "report.render" / "official" / "2026-10" / "v1" / "report.md").read_text(encoding="utf-8")
+    assert "us_fed_funds_upper" in raw and "政策利率阶梯" in raw

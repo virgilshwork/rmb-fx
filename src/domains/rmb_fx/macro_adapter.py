@@ -1014,6 +1014,64 @@ def parse_chinabond_yield_html(
     rows.sort(key=lambda row: row.business_key())
     return tuple(rows)
 
+def parse_nyfed_effr_json(
+    artifact: RawArtifact,
+    *,
+    release_id: str,
+    series_id: str = "us_fed_funds_upper",
+) -> tuple[MacroObservation, ...]:
+    """解析纽约联储 Markets Data API EFFR JSON 的目标区间上限（仅 EFFR 条目）。"""
+    _require_artifact(artifact)
+    release_id = _require_text(release_id, "release_id")
+    series_id = _require_text(series_id, "series_id")
+    if str(artifact.media_type).split(";", 1)[0].strip().lower() not in _JSON_MEDIA:
+        raise AdapterError(CODE_ADAPTER_FORMAT_UNSUPPORTED, "NYFed EFFR 仅支持 JSON")
+    def _reject_constant(token: str) -> Any:
+        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, f"NYFed EFFR JSON 含非法数值常量: {token}")
+
+    try:
+        payload = json.loads(artifact.content_bytes.decode("utf-8-sig"), parse_constant=_reject_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "NYFed EFFR JSON 解析失败") from exc
+    if not isinstance(payload, Mapping) or not isinstance(payload.get("refRates"), list):
+        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "NYFed EFFR JSON 缺少 refRates")
+    rows: list[MacroObservation] = []
+    seen: set[date] = set()
+    for idx, item in enumerate(payload["refRates"]):
+        if not isinstance(item, Mapping):
+            raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "NYFed EFFR refRates 条目非法")
+        kind = item.get("type")
+        if kind is not None:
+            if not isinstance(kind, str):
+                raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "NYFed EFFR type 字段非法")
+            if kind.strip().upper() != "EFFR":
+                continue
+        obs = _parse_iso_date(item.get("effectiveDate"), "effectiveDate")
+        raw = item.get("targetRateTo")
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            continue
+        if isinstance(raw, bool) or (isinstance(raw, str) and "%" in raw):
+            raise AdapterError(CODE_ADAPTER_VALUE_INVALID, "NYFed EFFR targetRateTo 非法数值")
+        value = _parse_finite_float(raw, "targetRateTo")
+        if obs in seen:
+            raise AdapterError(CODE_ADAPTER_DUPLICATE_RECORD, f"NYFed EFFR 重复生效日: {obs}")
+        seen.add(obs)
+        row = MacroObservation(
+            series_id=series_id, period_start=obs, period_end=obs,
+            release_id=release_id, status=ObservationStatus.REPORTED,
+            source_locator=f"json:refRates[{idx}]", value=value, observation_date=obs,
+        )
+        try:
+            check_macro_observation_row(row)
+        except GateError as exc:
+            raise AdapterError(CODE_ADAPTER_VALUE_INVALID, f"{exc.code}: {exc.message}") from exc
+        rows.append(row)
+    if not rows:
+        raise AdapterError(CODE_ADAPTER_PARSE_FAILED, "NYFed EFFR JSON 无有效观测行")
+    rows.sort(key=lambda row: row.business_key())
+    return tuple(rows)
+
+
 __all__ = [
     "DEFAULT_YIELD_SERIES",
     "YIELD_PCT_UNIT_ALIASES",
@@ -1024,6 +1082,7 @@ __all__ = [
     "parse_us_treasury_yield_curve_csv",
     "parse_fred_macro_csv",
     "parse_chinabond_yield_html",
+    "parse_nyfed_effr_json",
     "parse_cfets_lpr_json",
     "parse_yield_calendar_archive",
     "PublishedMacroBatches",
