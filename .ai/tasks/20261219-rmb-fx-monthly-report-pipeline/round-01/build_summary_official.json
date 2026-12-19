@@ -1,0 +1,25 @@
+{
+  "advisories": [
+    "YIELD_STORE_OMITTED"
+  ],
+  "as_of": "2026-12-19T04:56:18.345496+00:00",
+  "base_month": "2026-09-01",
+  "blockers": [],
+  "checklist_sha256": "f0e5d3391e38cf3975353dd81f7cbd60d7d8895ff5a09f0b2ce19f4db3745744",
+  "exit_code": 0,
+  "fx_calendar_mode": "derived_trial",
+  "markdown_sha256": "6cb241346f8e2fdd62dbd8ea11a0b7c4e34bed488c860503800c00ab5a7123a9",
+  "render_sha256": "6d816a539cc9ef4e347f5c82720d6e106190f4dbd41f65b7f44d008e8d56d7cc",
+  "rendered_dir": "rendered/report.render/official/2026-10/v1",
+  "report_kind": "official",
+  "report_month": "2026-10-01",
+  "report_version": 1,
+  "rules_version": "v1.1",
+  "schema_version": "d9-build-v1",
+  "snapshot_dir": "snapshots/report.snapshot/official/2026-10/v1",
+  "snapshot_manifest_sha256": "66fbf43ef1437e8b88dcadd6bcc144acc04f8516fe020d3ea9df76c7d3e2129d",
+  "snapshot_status": "ready",
+  "status": "PASS",
+  "verified_inputs_ok": true,
+  "verified_render_ok": true
+}
