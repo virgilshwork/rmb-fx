@@ -96,4 +96,4 @@
 ### Step 2（白盒预检确认后启动）
 - 在冻结候选镜像（`--network none` + `:ro`）跑完 `tests/test_rmb_fx_*.py` 与 `tests/` 全量回归；
 - 单次提交 `.ai/tasks/20261220-rmb-fx-html-report-renderer/round-01/` 交接文档并交本地 `agy` 独立只读终审；
-- 合并后，仅需拉取生产只读目录 `/srv/rmb-fx`（零镜像重建）即可让后续每月定时出刊自动附带 `report.html`，并可一键为已发布的 `2026-11` 补生成 `report.html`。
+- 合并后，仅需拉取生产只读目录 `<PROD_REPO_DIR>`（零镜像重建）即可让后续每月定时出刊自动附带 `report.html`，并可一键为已发布的 `2026-11` 补生成 `report.html`。
