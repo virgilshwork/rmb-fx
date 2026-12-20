@@ -82,3 +82,16 @@ def test_d13_deterministic(tmp_path):
 def test_d13_redaction(tmp_path):
     out = tmp_path / "redact.html"; hr.render_html_from_snapshot(_official(tmp_path), out)
     assert check_redaction(out.read_text(encoding="utf-8")) == []
+
+
+def test_d13_scan_sensitive_boundaries(tmp_path):
+    assert hr._scan_unsafe("ghp_" + "A" * 36) and hr._scan_unsafe("github_pat_" + "A" * 25)
+    assert hr._scan_unsafe("Authorization: Bearer abc") and hr._scan_unsafe(".".join(["10","1","2","3"]))
+    assert not hr._scan_unsafe("https://www.chinamoney.com.cn/home/index.html")
+    assert not hr._scan_unsafe(".".join(["10","1","2"]))
+
+
+def test_d13_symlink_snapshot_rejected(tmp_path):
+    snap = _official(tmp_path); link = tmp_path / "sym_snap"; link.symlink_to(snap, target_is_directory=True)
+    with pytest.raises(Exception, match="SYMLINK_ESCAPE"):
+        hr.render_html_from_snapshot(link, tmp_path / "link.html")
