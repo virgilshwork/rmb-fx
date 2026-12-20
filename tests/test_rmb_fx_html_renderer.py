@@ -25,7 +25,7 @@ def test_d13_official_self_contained(tmp_path):
     out = tmp_path / "r.html"; res = hr.render_html_from_snapshot(_official(tmp_path), out); text = out.read_text(encoding="utf-8")
     assert res["status"] == "PASS" and "#B91C1C" in text and "#15803D" in text and "#F7F5F0" in text
     assert "CFETS 人民币汇率指数" in text and re.search(r"\d+\.\d+%", text) and "主体" in text and re.search(r"\d{1,3}(?:,\d{3})+\.\d{2}", text)
-    assert "美国 CPI 指数" in text and "中债 10Y 国债" in text and "美债 10Y 国债" in text and "-" in text and "bp" in text
+    assert "美国 CPI 指数" in text and "已公布" in text and "中债 10Y 国债" in text and "美债 10Y 国债" in text and "-" in text and "bp" in text
     assert "fx.price_month_end/d9-fx-fx@" in text and "<svg" in text and "<details" in text and "@media print" in text
     assert res["snapshot_manifest_sha256"] in text and not any(x in text for x in ("<script src=\"http", "<link href=\"http"))
 

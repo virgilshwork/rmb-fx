@@ -61,7 +61,7 @@ def delta(v: Any, unit: str = "", digits: int = 2) -> str:
     return f"<span class='{cls}'>{mark}{num(abs(v), digits)}{esc(unit)}</span>"
 
 def state_text(s: str) -> str:
-    return {"missing": "缺失", "suppressed": "屏蔽", "withdrawn": "撤回", "value": "已公布"}.get(s, s)
+    return {"missing": "缺失", "suppressed": "屏蔽", "withdrawn": "撤回", "value": "已公布", "reported": "已公布", "pending_release": "待公布"}.get(s, s)
 
 def table(headers: list[str], rows: list[list[str]], numeric: set[int] | None = None) -> str:
     numeric = numeric or set()
@@ -105,7 +105,7 @@ def svg_safe(safe_summary: dict[str, Any]) -> str:
 def svg_rates(macro: dict[str, Any], spread_summary: dict[str, Any]) -> str:
     rows: list[tuple[str, float, str]] = []
     for k, v in (macro.get("step_rates") or {}).get("items", {}).items():
-        if isinstance(v, dict) and isinstance(v.get("value"), (int, float)) and not isinstance(v.get("value"), bool):
+        if isinstance(v, dict) and isinstance(v.get("value"), (int, float)) and not isinstance(v.get("value"), bool) and math.isfinite(v["value"]):
             rows.append((str(k), float(v["value"]), "#1E3A5F" if k.startswith("cn_") else "#B45309"))
     ms = spread_summary
     for k, v, color in (("yield.cn_10y", ms.get("cn_yield_pct"), "#1E3A5F"), ("yield.us_10y", ms.get("us_yield_pct"), "#B45309")):
@@ -156,7 +156,7 @@ def render_html_from_snapshot(snapshot_dir: Path, out_html: Path) -> dict[str, A
     sum_macro = summary.get("macro") or {}; ms = summary.get("yield_spread") or {}; sc = ms
     step_items = (macro.get("step_rates") or {}).get("items") or {}
     synth = (fx.get("provenance") or {}).get("synthetic_fixture") or []
-    is_synth = bool(synth) or any(a.get("code") == "synthetic_fixture" for a in payload.get("advisories", []) if isinstance(a, dict))
+    is_synth = bool(synth) or any(a.get("code") == "synthetic_fixture" for a in advisories if isinstance(a, dict))
     kpis: list[str] = []
     cf = fx_items.get("cfets.rmb_index")
     if isinstance(cf, dict):
@@ -205,7 +205,9 @@ def render_html_from_snapshot(snapshot_dir: Path, out_html: Path) -> dict[str, A
     for k in macro.get("series_ids", []):
         v = sum_macro.get(k) if isinstance(sum_macro.get(k), dict) else {}
         if v:
-            macro_rows.append([label(str(k)), esc(state_text(str(v.get("display_status") or v.get("state") or "missing"))), num(v.get("value"), 2), esc(v.get("release_id") or "—"), esc(v.get("available_at") or "—"), esc(v.get("prior_reference") or "—")])
+            pr = v.get("prior_reference")
+            prior_txt = esc(f"{pr.get('period_month') or '—'} = {num(pr.get('value'), 2)}") if isinstance(pr, dict) else esc(pr or "—")
+            macro_rows.append([label(str(k)), esc(state_text(str(v.get("display_status") or v.get("state") or "missing"))), num(v.get("value"), 2), esc(v.get("release_id") or "—"), esc(v.get("available_at") or "—"), prior_txt])
     step_rows = []
     for k, v in step_items.items():
         if isinstance(v, dict):
@@ -225,7 +227,7 @@ def render_html_from_snapshot(snapshot_dir: Path, out_html: Path) -> dict[str, A
         for p in prov.get(typ, []) if isinstance(prov.get(typ), list) else []:
             if isinstance(p, dict):
                 tr_rows.append([esc(typ), esc(p.get("series_id") or "—"), esc(p.get("month") or "—"), esc(p.get("release_id") or "—"), esc(p.get("raw_uri") or "—")])
-    batch_rows = [[esc(str(x)), "", ""] for x in (loaded.snapshot.inputs or ())]
+    batch_rows = [[f"<code>{esc(str(x))}</code>"] for x in (loaded.snapshot.inputs or ())]
     disclosure_rows = [[esc(a.get("section") or "—"), esc(a.get("key") or "—"), esc(a.get("code") or "—"), esc(a.get("detail") or "")] for a in advisories if isinstance(a, dict)] or [["—", "—", "—", "无披露项"]]
     title = "人民币汇率与外汇供求月报"
     header = f"""<div class='actions'><button type='button' onclick="document.body.classList.toggle('show-mn')">显示/隐藏百万原值 (mn)</button><button type='button' onclick='window.print()'>打印 / 导出 A4 PDF</button></div>
