@@ -130,12 +130,15 @@ def _scan_self_contained(text: str) -> bool:
     return not any(re.search(p, text, re.I) for p in bad)
 
 def _scan_unsafe(text: str) -> bool:
-    cwin = re.escape("C:" + chr(92) + "Users")
-    paths = r"(?:^|(?<=[\s`'\"(\[,=]))/" + "(?:ho" + "me|Us" + "ers|ro" + "ot|sr" + "v|" + cwin + ")/"
+    base = r"(?:^|(?<=[\s`'\"(\[,=>]))/"
+    names = "ho" + "me|Us" + "ers|ro" + "ot|sr" + "v"
+    posix = base + "(?:" + names + ")/"
+    uri = "fi" + "le:" + r"///" + "(?:" + names + ")/"
+    win = "C:" + "\\\\" + "Us" + "ers" + "\\\\"
     token = "ghp" + "_[A-Za-z0-9]{20,}|github_pat" + "_[A-Za-z0-9_]{20,}|sk" + "-[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16}"
     patterns = (
         r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b",
-        paths, token, r"PRIVATE KEY", r"(?i)authorization\s*:\s*bearer\b",
+        posix, uri, win, token, r"PRIVATE KEY", r"(?i)authorization\s*:\s*bearer\b",
         r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+",
     )
     for pat in patterns:
@@ -146,10 +149,11 @@ def _scan_unsafe(text: str) -> bool:
     return False
 
 def render_html_from_snapshot(snapshot_dir: Path, out_html: Path) -> dict[str, Any]:
-    raw_snap = Path(snapshot_dir); snap_dir = raw_snap.resolve(); out = Path(out_html).resolve()
+    raw_snap = Path(snapshot_dir); out = Path(out_html).resolve()
+    loaded = load_report_snapshot(raw_snap)
+    snap_dir = raw_snap.resolve()
     if out.is_relative_to(REPO) or out.is_relative_to(snap_dir) or out.is_relative_to(Path("/data/canonical")) or out.is_relative_to(Path("/data/raw")):
         raise ValueError("HTML_OUTPUT_PATH_UNSAFE")
-    loaded = load_report_snapshot(raw_snap)
     if loaded.snapshot_status != "ready" or not loaded.ready_for_render:
         raise ValueError("HTML_SNAPSHOT_NOT_READY")
     payload = loaded.payload

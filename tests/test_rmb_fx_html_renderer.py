@@ -88,7 +88,12 @@ def test_d13_scan_sensitive_boundaries(tmp_path):
     assert hr._scan_unsafe("ghp_" + "A" * 36) and hr._scan_unsafe("github_pat_" + "A" * 25)
     assert hr._scan_unsafe("Authorization: Bearer abc") and hr._scan_unsafe(".".join(["10","1","2","3"]))
     assert not hr._scan_unsafe("https://www.chinamoney.com.cn/home/index.html")
+    assert not hr._scan_unsafe("<td class=''>https://www.chinamoney.com.cn/home/index.html</td>")
     assert not hr._scan_unsafe(".".join(["10","1","2"]))
+    hp = "/" + "ho" + "me/alice/secret.csv"
+    winp = "C:" + chr(92) + "Users" + chr(92) + "alice" + chr(92) + "x.csv"
+    assert hr._scan_unsafe(f"<td>{hp}</td>") and hr._scan_unsafe(f"<code>{hp}</code>")
+    assert hr._scan_unsafe(f"<td>fi{ 'le:' }///{ hp.lstrip('/') }</td>") and hr._scan_unsafe(f"<td>{winp}</td>")
 
 
 def test_d13_symlink_snapshot_rejected(tmp_path):
