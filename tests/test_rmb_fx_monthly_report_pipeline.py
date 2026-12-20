@@ -165,6 +165,8 @@ def test_d9_official_end_to_end_macro_safe_and_synthetic_disclosure(tmp_path):
     assert _run(mod, archive, out, "official", ["--allow-derived-calendar-for-trial"]) == 0
     summary = json.loads((out / "build_summary.json").read_text(encoding="utf-8"))
     assert summary["snapshot_status"] == "ready" and summary["verified_inputs_ok"] is True and summary["verified_render_ok"] is True
+    assert summary["html_path"] == "report.html" and len(summary["html_sha256"]) == 64
+    assert (out / "report.html").is_file() and "CFETS 人民币汇率指数" in (out / "report.html").read_text(encoding="utf-8")
     assert "YIELD_STORE_OMITTED" in summary["advisories"]
     report = (out / "rendered" / "report.render" / "official" / "2026-10" / "v1" / "report.md").read_text(encoding="utf-8")
     assert "银行代客结售汇" in report and "政策利率阶梯" in report and "us_cpi_index" in report
@@ -270,6 +272,8 @@ def test_d9b_single_side_yield_omitted_without_block(tmp_path):
     assert _run(mod, archive, out, "official", ["--fx-calendar", str(fxcal), "--yield-calendar", str(ycal)]) == 0
     summary = json.loads((out / "build_summary.json").read_text(encoding="utf-8"))
     assert summary["yield_mode"] == "omitted" and "YIELD_STORE_OMITTED" in summary["advisories"]
+    assert summary["html_path"] == "report.html" and len(summary["html_sha256"]) == 64
+    assert (out / "report.html").is_file()
 
 
 def test_d9b_policy_events_gate_negative_and_flash_blocked(tmp_path):
