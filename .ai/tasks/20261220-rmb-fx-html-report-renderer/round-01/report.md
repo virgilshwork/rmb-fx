@@ -6,15 +6,15 @@
 - 基线：`main` @ `3ea0706752934d16a055d0e17fb18578782c5bd1`
 - `impl_sha_c`：`c8ddad4ad34631cff417762f9cee85991f623bfb`
 - `run_impl_c`：`50578720103`（completed / success）
-- `fix_sha`：`2926afb84846e74cfb9db4a3ef0fdf213909f859`（agy 复核后修复敏感扫描与符号链接门禁）
-- Step 2 不再修改代码、测试、规范或 `requirements.txt`；相对 `impl_sha_c` 仅新增本任务交接目录的 3 份文档。
+- `fix_sha`：`be8f5d853411284022ce136e2638157aed4bedf2`（agy 复核后修复敏感扫描与符号链接门禁）
+- Step 2 取证后按 agy 复核意见追加修复提交 `fix_sha`；交接文档同步记录整改。
 
 ## 2. 全量实测
 
 在含 `xlrd` 的冻结候选镜像内执行（`--network none`、仓库只读挂载、`PYTHONPATH=/workspace`、`PYTHONDONTWRITEBYTECODE=1`）：
 
 - `tests/test_rmb_fx_spec_traceability.py`：**12 passed**，`suggest_appendix_updates == []`
-- 定向组合（HTML 渲染器、编排器、调度器、规范追溯）：**45 passed**
+- 定向组合（HTML 渲染器、编排器、调度器、规范追溯）：**47 passed**
 - `tests/test_rmb_fx_*.py`：**492 passed**，`EXIT=0`
 - `tests/`：**517 passed**，`EXIT=0`
 - `src/domains/rmb_fx/` 与 `requirements.txt` 零改动
@@ -35,4 +35,4 @@
 
 ## 5. 本地 agy 复核整改
 
-首轮 agy 只读终审 FAIL（Must-Fix 2）：敏感扫描正则漏报 GitHub PAT、误报公网 URL/home 路径、私网 IP 缺段；以及提前 `.resolve()` 绕过快照符号链接/暂存目录拒读门禁。已按 `rmb_fx_build_monthly_report.py` 同口径修复 `_scan_unsafe`，原始未解析路径传入 `load_report_snapshot`，并补充正反边界与符号链接拒读单测（47 passed）；修复后全量回归 `tests/test_rmb_fx_*.py` 492 passed、`tests/` 517 passed。
+首轮 agy 只读终审 FAIL（Must-Fix 2）：敏感扫描正则漏报 GitHub PAT、误报公网 URL/home 路径、私网 IP 缺段；以及提前 `.resolve()` 绕过快照符号链接/暂存目录拒读门禁。已按 `rmb_fx_build_monthly_report.py` 同口径修复 `_scan_unsafe`（并覆盖 HTML 标签/URI/Windows 路径边界），原始未解析路径传入 `load_report_snapshot`，并补充正反边界与符号链接拒读单测（47 passed）；修复后全量回归 `tests/test_rmb_fx_*.py` 492 passed、`tests/` 517 passed。
